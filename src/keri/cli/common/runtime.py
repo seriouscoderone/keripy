@@ -273,7 +273,9 @@ def profile_for(path, args):
     mode = "create" if path in CREATE_SITES else "write"
     own_loop = False
     if path == ("witness", "start"):
-        alias = getattr(args, "alias", None) or "witness"
+        alias = getattr(args, "alias", None)
+        if not alias:
+            return DispatchProfile(path=path)   # --alias is required: the legacy parser reports it
         reg_claim, reg_path = _claim("reg", Reger, alias, "")
         if reg_path.exists:
             return DispatchProfile(path=path, supported=False, reason="ownership-unknown", name=name, base=base)

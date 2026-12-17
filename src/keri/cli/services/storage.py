@@ -109,24 +109,27 @@ class ReadSession:
             raise StoreMissing(klas.__name__)
         store = klas(name=name, base=base, temp=False, reopen=False, **kwa)
         store.path = sp.path
+        self._stores.append(store)        # owned before anything can open (ADR-005 §4)
+        reason = None
         try:
             store.reopen(readonly=True, reuse=True)
         except lmdb.ReadonlyError:
-            _quiet_close(store)
-            raise StoreUnsupported("readonly-write-attempt") from None
+            reason = "readonly-write-attempt"
         except DatabaseError:
-            _quiet_close(store)
-            raise StoreUnsupported("migration-required") from None
+            reason = "migration-required"
         except ConfigurationError:
-            _quiet_close(store)
-            raise StoreUnsupported("newer-store-version") from None
+            reason = "newer-store-version"
         except lmdb.Error:
-            _quiet_close(store)
-            raise StoreUnsupported("lmdb-open-failed") from None
-        if not getattr(store, "readonly", False) or store.path != sp.path:
-            _quiet_close(store)
-            raise StoreUnsupported("readonly-not-honoured")
-        self._stores.append(store)
+            reason = "lmdb-open-failed"
+        if reason is None and (not getattr(store, "readonly", False) or store.path != sp.path):
+            reason = "readonly-not-honoured"
+        if reason is not None:
+            self._stores.pop()
+            failure = _quiet_close(store)
+            exc = StoreUnsupported(reason)
+            if failure is not None:
+                exc.add_note("cleanup failed: the store did not close")
+            raise exc from None
         return store
 
     def close(self):

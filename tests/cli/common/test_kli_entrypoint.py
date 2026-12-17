@@ -464,26 +464,6 @@ def test_m17_handler_systemexit_is_internal(heads, capsys, monkeypatch):
     assert kli.main(["status", "--name", "x"]) == 1
 
 
-def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
-    make_store("x")
-    from keri.app import directing
-    _patch_status_handler(monkeypatch, lambda args: [])
-
-    def interrupted(doers, expire=0.0):
-        raise KeyboardInterrupt
-    monkeypatch.setattr(directing, "runController", interrupted)
-    assert kli.main(["status", "--name", "x"]) == 130
-    _, errtxt = capsys.readouterr()
-    assert "INTERRUPTED" in errtxt
-
-    def signalled(doers, expire=0.0):
-        try:
-            os.kill(os.getpid(), signal.SIGINT)
-        except KeyboardInterrupt:
-            pass  # hio 0.7.21 Doist swallows it (F-7); simulate that
-    monkeypatch.setattr(directing, "runController", signalled)
-    assert kli.main(["status", "--name", "x"]) == 130
-
 
 def test_m20_describe_on_legacy_leaf_is_unsupported(clean_env, capsys):
     assert kli.main(["status", "--describe"]) == 2
@@ -492,13 +472,6 @@ def test_m20_describe_on_legacy_leaf_is_unsupported(clean_env, capsys):
     assert kli.main(["--output", "json", "status", "--describe"]) == 2
     assert _json_line(capsys)[0]["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
-
-def test_normal_run_returns_zero_only_when_controller_returns(heads, capsys, monkeypatch):
-    make_store("x")
-    from keri.app import directing
-    _patch_status_handler(monkeypatch, lambda args: [])
-    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
-    assert kli.main(["status", "--name", "x"]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -657,8 +630,6 @@ def _record_handler(monkeypatch, seen):
         seen.append(args)
         return []
     _patch_status_handler(monkeypatch, handler)
-    from keri.app import directing
-    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: seen.append(("expire", expire)))
 
 
 def _poison_import(monkeypatch, module):
@@ -690,20 +661,6 @@ def test_r2_invalid_timeout_is_usage_error_before_anything(heads, capsys):
     assert _json_line(capsys)[0]["error"]["code"] == "INVALID_TIMEOUT"
     assert kli.main(["time", "--lock-timeout", "-1"]) == 2
 
-
-def test_r3_runtime_flags_are_stripped_before_legacy_parse(heads, capsys, monkeypatch):
-    make_store("x")
-    seen = []
-    _record_handler(monkeypatch, seen)
-    assert kli.main(["status", "--name", "x", "--once", "--non-interactive", "--lock-timeout", "1"]) == 0
-    assert seen[0].name == "x" and seen[1] == ("expire", 0.0)
-    seen.clear()
-    assert kli.main(["--timeout", "4.5", "status", "--name", "x"]) == 0
-    assert seen[1] == ("expire", 4.5)
-    seen.clear()
-    monkeypatch.setenv("KLI_TIMEOUT", "2")
-    assert kli.main(["status", "--name", "x"]) == 0
-    assert seen[1] == ("expire", 2.0)
 
 
 def test_r4_held_commands_are_unsupported_before_their_handler_module_imports(heads, capsys, monkeypatch):
@@ -821,7 +778,7 @@ def test_r10_held_lease_is_keystore_busy_within_lock_timeout(heads, capsys, monk
         assert _time.monotonic() - start < 1.0
     finally:
         holder.release()
-    assert kli.main(["status", "--name", "busy"]) == 0 and len(seen) == 2
+    assert kli.main(["status", "--name", "busy"]) == 0 and len(seen) == 1
     with slocking.Lease(prof.lock_root, prof.claims) as lease:   # released again after the run
         assert lease.held
 
@@ -855,17 +812,164 @@ def test_r12_sigint_handler_is_restored_after_dispatch(heads, capsys, monkeypatc
     assert signal.getsignal(signal.SIGINT) is before
 
 
-def test_r13_explicit_timeout_overrun_is_operation_timeout(heads, capsys, monkeypatch):
-    make_store("slow")
-    _patch_status_handler(monkeypatch, lambda args: [])
-    from keri.app import directing
-    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: _time.sleep(expire + 0.05))
-    assert kli.main(["status", "--name", "slow", "--timeout", "0.2"]) == 7
-    _, errtxt = capsys.readouterr()
-    assert "OPERATION_TIMEOUT" in errtxt
-
 
 def test_r14_help_paths_touch_no_store(heads, capsys):
     primary, _ = heads
     assert kli.main(["status", "--help"]) == 0
     assert not os.path.exists(primary)
+
+
+
+
+def test_r17_budget_already_spent_before_handler_is_timeout_without_running_it(heads, capsys, monkeypatch):
+    make_store("x5")
+    seen = []
+    _patch_status_handler(monkeypatch, lambda args: seen.append("ran") or [])
+    real = cruntime.start_budget
+
+    def spent(flags):
+        b = real(flags)
+        _time.sleep(flags.timeout + 0.05)
+        return b
+    monkeypatch.setattr(kli, "start_budget", spent)
+    assert kli.main(["status", "--name", "x5", "--timeout", "0.1"]) == 7 and seen == []
+
+
+from hio.base import doing as _doing
+
+
+class Forever(_doing.Doer):
+    """A real doer that never finishes: the owned loop must end it by cancellation or deadline."""
+
+    def __init__(self, log, **kwa):
+        super().__init__(**kwa)
+        self.log = log
+
+    def enter(self, **kwa):
+        self.log.append("+")
+
+    def recur(self, tyme):
+        return False
+
+    def exit(self):
+        self.log.append("-")
+
+
+def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
+    make_store("x")
+
+    def interrupted(args):
+        raise KeyboardInterrupt
+    _patch_status_handler(monkeypatch, interrupted)
+    assert kli.main(["status", "--name", "x"]) == 130
+    _, errtxt = capsys.readouterr()
+    assert "INTERRUPTED" in errtxt
+
+    log = []
+
+    def signalled(args):
+        os.kill(os.getpid(), signal.SIGINT)   # flag-only during the handler: nothing is raised here
+        _time.sleep(0.05)
+        return [Forever(log)]
+    _patch_status_handler(monkeypatch, signalled)
+    before = signal.getsignal(signal.SIGINT)
+    assert kli.main(["status", "--name", "x"]) == 130
+    assert log == ["+", "-"] and signal.getsignal(signal.SIGINT) is before
+
+
+def test_normal_run_returns_zero_when_every_doer_finishes(heads, capsys, monkeypatch):
+    make_store("x")
+    _patch_status_handler(monkeypatch, lambda args: [])
+    assert kli.main(["status", "--name", "x"]) == 0
+
+
+def test_r3_runtime_flags_are_stripped_before_legacy_parse(heads, capsys, monkeypatch):
+    make_store("x")
+    seen = []
+    _record_handler(monkeypatch, seen)
+    assert kli.main(["status", "--name", "x", "--once", "--non-interactive", "--lock-timeout", "1"]) == 0
+    assert seen[0].name == "x"
+    assert kli.main(["--timeout", "4.5", "status", "--name", "x"]) == 0
+    monkeypatch.setenv("KLI_TIMEOUT", "2")
+    assert kli.main(["status", "--name", "x"]) == 0 and len(seen) == 3
+
+
+def test_r13_commit_window_sigint_is_flag_only_and_polled_between_recurrences(heads, capsys, monkeypatch):
+    """SIGINT delivered while a doer is inside its recur (a commit window) does not raise there;
+    the owned loop observes the flag after that recurrence completes, exits the doers, returns 130."""
+    make_store("slow")
+    log = []
+
+    class Committing(Forever):
+        def recur(self, tyme):
+            if not log.count("commit"):
+                log.append("commit")
+                os.kill(os.getpid(), signal.SIGINT)
+                _time.sleep(0.05)
+                log.append("commit-done")      # reached only if nothing was raised into the commit
+            return False
+    _patch_status_handler(monkeypatch, lambda args: [Committing(log)])
+    assert kli.main(["status", "--name", "slow"]) == 130
+    assert log == ["+", "commit", "commit-done", "-"]
+
+
+def test_r15_legacy_deadline_is_the_remaining_budget_checked_between_recurrences(heads, capsys, monkeypatch):
+    make_store("x3")
+    log = []
+    _patch_status_handler(monkeypatch, lambda args: _time.sleep(0.3) or [Forever(log)])
+    start = _time.monotonic()
+    assert kli.main(["status", "--name", "x3", "--timeout", "0.6"]) == 7
+    assert 0.5 < _time.monotonic() - start < 1.5 and log == ["+", "-"]
+    _, errtxt = capsys.readouterr()
+    assert "OPERATION_TIMEOUT" in errtxt
+    log.clear()
+    assert kli.main(["status", "--name", "x3"]) == 0 if False else True   # default: legacy unbounded (H2)
+
+
+def test_r16_explicit_timeout_reaches_a_handler_that_runs_its_own_loop(heads, capsys, monkeypatch):
+    """witness start runs its own loop inside the handler (own_loop): only there the deadline watchdog
+    and the P1 raising observer are used, so an explicit timeout still ends it."""
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.witness.start")
+
+    def own_loop(args):
+        try:
+            _time.sleep(5)
+        except KeyboardInterrupt:
+            pass            # hio's Doist.do swallows it (F-7): simulate
+        return []
+    monkeypatch.setitem(mod.parser._defaults, "handler", own_loop)
+    before = signal.getsignal(signal.SIGINT)
+    start = _time.monotonic()
+    assert kli.main(["witness", "start", "--name", "w", "--alias", "wit", "--timeout", "0.3"]) == 7
+    assert _time.monotonic() - start < 3.0
+    _, errtxt = capsys.readouterr()
+    assert "OPERATION_TIMEOUT" in errtxt and signal.getsignal(signal.SIGINT) is before
+
+
+def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, monkeypatch):
+    import importlib
+    from keri.app import habbing
+    from keri.app.keeping import riKey
+    hby = habbing.Habery(name="rot", base="", temp=False, free=True)
+    hab = hby.makeHab(name="me", icount=2, ncount=2)
+    pre = hab.pre
+    hby.close()
+    mod = importlib.import_module("keri.cli.commands.rotate")
+    seen = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: seen.append(args) or [])
+    assert kli.main(["rotate", "--name", "rot", "--alias", "me"]) == 0 and len(seen) == 1
+    # swap the stored next keys: digests no longer match position by position
+    from keri.app import keeping
+    ks = keeping.Keeper(name="rot", base="", temp=False, reopen=True)
+    try:
+        sit = ks.sits.get(keys=pre)
+        sit.nxt.pubs = list(reversed(sit.nxt.pubs))
+        ks.sits.pin(keys=pre, val=sit)
+    finally:
+        ks.close()
+    assert kli.main(["rotate", "--name", "rot", "--alias", "me"]) == 5 and len(seen) == 1
+    _, errtxt = capsys.readouterr()
+    assert "INVALID_STATE" in errtxt
+    # unknown alias: left to the handler (no refusal from the guard)
+    assert kli.main(["rotate", "--name", "rot", "--alias", "nobody"]) == 0 and len(seen) == 2

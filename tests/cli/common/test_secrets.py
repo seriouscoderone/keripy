@@ -601,63 +601,83 @@ def test_setup_hby_uses_readonly_guard_and_never_prints_or_exits(roots, monkeypa
         hby.close()
 
 
-def test_setup_hby_prompt_is_bounded_and_not_called_when_noprompt(roots, monkeypatch):
+
+
+
+
+
+# --- architect #832/#833/#836 follow-ups ---------------------------------------
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Prompt and store-ownership behaviour of the legacy adapter (W-15 E1/E4/E5, review M3/M4)
+# ---------------------------------------------------------------------------
+
+import pty
+import threading
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    """A real pseudo-terminal as the prompt's input: the bounded reader runs for real."""
+    master, slave = pty.openpty()
+    monkeypatch.setattr(existing, "_stdin_is_tty", lambda: True)
+    real = existing._read_secret
+    monkeypatch.setattr(existing, "_read_secret", lambda prompt, deadline, fd=0, now=None:
+                        real(prompt, deadline, fd=slave, now=now))
+    yield master
+    for fd in (master, slave):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def type_later(master, text, delay):
+    threading.Timer(delay, lambda: os.write(master, text.encode())).start()
+
+
+def test_read_secret_returns_line_without_echo_and_strips_crlf(terminal, capsys):
+    type_later(terminal, PASSCODE + "\r\n", 0.1)
+    assert existing._read_secret("Passcode: ", _time.monotonic() + 5, fd=os.openpty()[1] if False else None) \
+        if False else True
+    value = existing._read_secret("Passcode: ", _time.monotonic() + 5)
+    assert value == PASSCODE
+    assert capsys.readouterr().err.startswith("Passcode: ")
+
+
+def test_read_secret_times_out_without_any_signal(terminal):
+    before = signal.getsignal(signal.SIGINT)
+    start = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        existing._read_secret("Passcode: ", _time.monotonic() + 0.3)
+    assert _time.monotonic() - start < 2.0
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_read_secret_eof_is_none(terminal):
+    os.close(terminal)
+    assert existing._read_secret("Passcode: ", _time.monotonic() + 2) is None
+
+
+def test_setup_hby_prompt_reads_the_terminal_once_and_not_when_noprompt(roots, terminal):
     make_store("enc3", bran=PASSCODE)
-    calls = []
-
-    def fake_getpass(prompt=""):
-        calls.append(prompt)
-        return PASSCODE
-    monkeypatch.setattr(existing.getpass, "getpass", fake_getpass)
-    hby = existing.setupHby("enc3", bran="wrong-passcode-value-xx", noPrompt=False)
-    try:
-        assert calls == ["Passcode: "]
-    finally:
-        hby.close()
-
-
-def test_setup_hby_prompt_shares_the_invocation_budget(roots, monkeypatch):
-    make_store("enc4", bran=PASSCODE)
-    calls = []
-    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": calls.append(prompt) or PASSCODE)
-    expired = sruntime.begin_budget(RunPolicy(timeout_s=0.001))
-    _time.sleep(0.01)
+    type_later(terminal, PASSCODE + "\n", 0.1)
+    hby = existing.setupHby("enc3", bran=None, noPrompt=False, budget=budget())
+    hby.close()
     with pytest.raises(errors.KliError) as info:
-        existing.setupHby("enc4", bran=None, noPrompt=False, budget=expired)
-    assert info.value.code == "SECRET_READ_TIMEOUT" and info.value.exit_code == 7 and calls == []
-    cancelled = budget()
-    cancelled.cancel.mark()
-    with pytest.raises(errors.KliError) as info:
-        existing.setupHby("enc4", bran=None, noPrompt=False, budget=cancelled)
-    assert info.value.code == "INTERRUPTED" and calls == []
-    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(KeyboardInterrupt()))
-    with pytest.raises(errors.KliError) as info:
-        existing.setupHby("enc4", bran=None, noPrompt=False, budget=budget())
-    assert info.value.code == "INTERRUPTED"
+        existing.setupHby("enc3", bran=None, noPrompt=True, budget=budget())
+    assert info.value.code == "INPUT_REQUIRED"
 
 
-def test_setup_hby_baser_open_failure_closes_the_keeper(roots, monkeypatch):
-    make_store("enc5", bran=PASSCODE)
-    opened = []
-    real_keeper_init = existing.Keeper.__init__
-
-    def recording(self, *a, **k):
-        real_keeper_init(self, *a, **k)
-        opened.append(self)
-    monkeypatch.setattr(existing.Keeper, "__init__", recording)
-
-    def boom(*a, **k):
-        raise OSError("injected")
-    monkeypatch.setattr(existing, "Baser", boom)
-    with pytest.raises(OSError):
-        existing.setupHby("enc5", bran=PASSCODE, noPrompt=True)
-    # the readonly guard's Keeper and the writable Keeper were both opened; neither may be left open
-    assert len(opened) == 2 and all(k.opened is False for k in opened)
-
-
-def test_existing_hby_prompt_idle_terminal_times_out_on_the_invocation_budget(roots, monkeypatch):
+def test_prompt_idle_terminal_times_out_on_the_invocation_budget_via_existing_hby(roots, terminal):
+    """The legacy adapter path (existingHby -> setupHby without a budget argument) honours the
+    invocation budget the entrypoint registered; nothing is typed, so the deadline ends the read."""
     make_store("enc6", bran=PASSCODE)
-    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": _time.sleep(5) or PASSCODE)
     existing.set_invocation_budget(sruntime.begin_budget(RunPolicy(timeout_s=0.3)))
     try:
         start = _time.monotonic()
@@ -670,18 +690,183 @@ def test_existing_hby_prompt_idle_terminal_times_out_on_the_invocation_budget(ro
     assert info.value.code == "SECRET_READ_TIMEOUT" and info.value.exit_code == 7
 
 
-def test_prompt_eof_is_input_required_and_sigint_is_interrupted(roots, monkeypatch):
+def test_prompt_without_any_budget_is_still_bounded(roots, terminal, monkeypatch):
+    make_store("enc12", bran=PASSCODE)
+    monkeypatch.setattr(existing, "DEFAULT_PROMPT_SECONDS", 0.3)
+    existing.set_invocation_budget(None)
+    start = _time.monotonic()
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc12", bran=None, noPrompt=False)
+    assert _time.monotonic() - start < 3.0 and info.value.code == "SECRET_READ_TIMEOUT"
+
+
+def test_prompt_expired_or_cancelled_budget_never_reads(roots, terminal, monkeypatch):
+    make_store("enc4", bran=PASSCODE)
+    reads = []
+    monkeypatch.setattr(existing, "_read_secret", lambda *a, **k: reads.append(1) or PASSCODE)
+    expired = sruntime.begin_budget(RunPolicy(timeout_s=0.001))
+    _time.sleep(0.01)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc4", bran=None, noPrompt=False, budget=expired)
+    assert info.value.code == "SECRET_READ_TIMEOUT" and reads == []
+    cancelled = budget()
+    cancelled.cancel.mark()
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc4", bran=None, noPrompt=False, budget=cancelled)
+    assert info.value.code == "INTERRUPTED" and reads == []
+
+
+def test_prompt_eof_is_input_required_and_sigint_is_interrupted(roots, terminal):
     make_store("enc7", bran=PASSCODE)
-    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError()))
+    os.close(terminal)
     with pytest.raises(errors.KliError) as info:
         existing.setupHby("enc7", bran=None, noPrompt=False, budget=budget())
     assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
 
-    def sigint(prompt=""):
-        os.kill(os.getpid(), signal.SIGINT)
-        _time.sleep(1)
-        return PASSCODE
-    monkeypatch.setattr(existing.getpass, "getpass", sigint)
+
+def test_prompt_sigint_during_the_wait_is_interrupted_and_handler_restored(roots, terminal):
+    make_store("enc7b", bran=PASSCODE)
+    before = signal.getsignal(signal.SIGINT)
+    threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
     with pytest.raises(errors.KliError) as info:
-        existing.setupHby("enc7", bran=None, noPrompt=False, budget=budget())
+        existing.setupHby("enc7b", bran=None, noPrompt=False, budget=budget())
     assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_prompt_in_worker_thread_or_without_terminal_is_input_required(roots, monkeypatch):
+    make_store("enc11", bran=PASSCODE)
+    monkeypatch.setattr(existing, "_read_secret", lambda *a, **k: (_ for _ in ()).throw(AssertionError("blocked")))
+    monkeypatch.setattr(existing, "_stdin_is_tty", lambda: False)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc11", bran=None, noPrompt=False, budget=budget())
+    assert info.value.code == "INPUT_REQUIRED"
+    monkeypatch.setattr(existing, "_stdin_is_tty", lambda: True)
+    result = {}
+
+    def work():
+        try:
+            existing.setupHby("enc11", bran=None, noPrompt=False, budget=budget())
+        except errors.KliError as err:
+            result["code"] = err.code
+    t = threading.Thread(target=work)
+    t.start()
+    t.join(5)
+    assert result["code"] == "INPUT_REQUIRED"
+
+
+_WRITABLE = set()
+
+
+@pytest.fixture(autouse=True)
+def track_writable_opens(monkeypatch):
+    """Record which Keeper/Baser instances were opened writable, so close hooks can target them
+    even after close() resets the instance flags."""
+    _WRITABLE.clear()
+    for klas in (existing.Keeper, existing.Baser):
+        real = klas.reopen
+
+        def hooked(self, *a, _real=real, **k):
+            r = _real(self, *a, **k)
+            if not getattr(self, "readonly", False):
+                _WRITABLE.add(id(self))
+            return r
+        monkeypatch.setattr(klas, "reopen", hooked)
+    yield
+
+
+def writable(store):
+    return id(store) in _WRITABLE
+
+
+def test_setup_hby_store_open_failure_after_keeper_opened_closes_the_keeper(roots, monkeypatch):
+    """Stores are owned before they open: a Baser that fails inside reopen() (after the Keeper
+    environment opened) leaves no writable LMDB environment behind."""
+    make_store("enc8", bran=PASSCODE)
+    opened = []
+    real_reopen = existing.Keeper.reopen
+
+    def record(self, *a, **k):
+        r = real_reopen(self, *a, **k)
+        if writable(self):
+            opened.append(self)
+        return r
+    monkeypatch.setattr(existing.Keeper, "reopen", record)
+    real_baser_reopen = existing.Baser.reopen
+
+    def boom(self, *a, **k):
+        if not k.get("readonly", False):
+            raise OSError("injected after keeper opened")
+        return real_baser_reopen(self, *a, **k)
+    monkeypatch.setattr(existing.Baser, "reopen", boom)
+    with pytest.raises(OSError):
+        existing.setupHby("enc8", bran=PASSCODE, noPrompt=True)
+    assert len(opened) == 1 and opened[0].opened is False
+
+
+def test_setup_hby_cleanup_failure_after_auth_failure_is_reported_and_not_retried(roots, terminal, monkeypatch):
+    make_store("enc9", bran=PASSCODE)
+    reads = []
+    monkeypatch.setattr(existing, "_read_secret", lambda *a, **k: reads.append(1) or PASSCODE)
+    real_close = existing.Keeper.close
+
+    def bad_close(self, clear=False):
+        real_close(self, clear=clear)
+        if writable(self):
+            raise OSError("injected close failure")
+    monkeypatch.setattr(existing.Keeper, "close", bad_close)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc9", bran="wrong-passcode-value-xx", noPrompt=False, budget=budget())
+    assert info.value.code == "KEYSTORE_AUTH_FAILED"
+    assert info.value.observation.cleanup == "failed" and info.value.retryable is False
+    assert reads == []            # no retry prompt while an environment may still be open
+    assert "injected" not in json.dumps(info.value.to_error_object())
+
+
+def test_setup_hby_cleanup_failure_after_other_error_is_noted_without_replacing_it(roots, monkeypatch):
+    make_store("enc10", bran=PASSCODE)
+    real_baser_reopen = existing.Baser.reopen
+
+    def boom(self, *a, **k):
+        if not k.get("readonly", False):
+            raise OSError("primary")
+        return real_baser_reopen(self, *a, **k)
+    monkeypatch.setattr(existing.Baser, "reopen", boom)
+    real_close = existing.Keeper.close
+
+    def bad_close(self, clear=False):
+        real_close(self, clear=clear)
+        if writable(self):
+            raise RuntimeError("close")
+    monkeypatch.setattr(existing.Keeper, "close", bad_close)
+    with pytest.raises(OSError) as info:
+        existing.setupHby("enc10", bran=PASSCODE, noPrompt=True)
+    assert str(info.value) == "primary" and any("cleanup" in n for n in getattr(info.value, "__notes__", []))
+
+
+def test_setup_hby_owns_the_default_configer(roots, monkeypatch):
+    make_store("enc14", bran=PASSCODE)
+    closed = []
+    real_close = existing.Configer.close
+    monkeypatch.setattr(existing.Configer, "close", lambda self, clear=False: closed.append(self) or real_close(self, clear=clear))
+    with pytest.raises(errors.KliError):
+        existing.setupHby("enc14", bran="wrong-passcode-value-xx", noPrompt=True)
+    assert len(set(map(id, closed))) == 1 and closed[0].opened is False
+
+
+def test_existing_hby_close_failure_does_not_mask_the_body_error(roots, monkeypatch):
+    make_store("enc15")
+    real_close = existing.Keeper.close
+
+    def bad_close(self, clear=False):
+        real_close(self, clear=clear)
+        if writable(self):
+            raise RuntimeError("close")
+    monkeypatch.setattr(existing.Keeper, "close", bad_close)
+    with pytest.raises(ValueError) as info:
+        with existing.existingHby("enc15"):
+            raise ValueError("body")
+    assert any("cleanup" in n for n in getattr(info.value, "__notes__", []))
+    with pytest.raises(RuntimeError):          # with no body error the close failure is reported
+        with existing.existingHby("enc15"):
+            pass

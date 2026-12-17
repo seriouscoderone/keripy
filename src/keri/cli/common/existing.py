@@ -4,16 +4,19 @@ keri.app.cli.common.existing module
 
 """
 
-import getpass
-import signal
+import getpass  # noqa: F401 - legacy tests patch keri.cli.common.existing.getpass.getpass
+import os
 import sys
+import time
 from contextlib import contextmanager
 
 from ...kering import AuthError
-from ...app import Habery, Keeper
+from ...app import Configer, Habery, Keeper
 from ...db import Baser
 from keri.kering import Version
-from .errors import Category, KliError
+from dataclasses import replace
+
+from .errors import PRISTINE_OBSERVATION, Category, KliError
 from .secrets import guard_passcode_applicability
 
 
@@ -62,90 +65,151 @@ def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, vers
         if bran:
             bran = bran.replace("-", "")
         retries += 1
-        # Own the stores so a failed authentication closes the LMDB
-        # environments instead of leaking them for the process lifetime.
-        ks = db = None
-        try:
-            ks = Keeper(name=name, base=base, temp=temp, reopen=True)
-            db = Baser(name=name, base=base, temp=temp, reopen=True)
-            hby = Habery(name=name, base=base, bran=bran, ks=ks, db=db, cf=cf, free=True, temp=temp,
-                         version=version if version is not None else Version)
+        hby, stores = _open_habery(name, base, bran, cf, temp, version)
+        if hby is not None:
             return hby
-        except (AuthError, ValueError):
-            # Never print the library error: it can carry passcode material.
-            _close_stores(ks, db, keep_primary=True)
-            if noPrompt or retries >= 3:
-                raise KliError("KEYSTORE_AUTH_FAILED", Category.AUTH,
-                               "the keystore could not be opened with the supplied passcode",
-                               resource_type="keystore") from None
-            bran = _prompt("Passcode: ", budget)
-        except BaseException:
-            _close_stores(ks, db, keep_primary=True)
-            raise
+        # Authentication failed; every store we opened is closed. Never print
+        # the library error: it can carry passcode material.
+        if stores:   # cleanup failures: non-retryable, reported as failed cleanup (E4)
+            raise KliError("KEYSTORE_AUTH_FAILED", Category.AUTH,
+                           "the keystore could not be opened with the supplied passcode",
+                           resource_type="keystore",
+                           observation=replace(PRISTINE_OBSERVATION, cleanup="failed"),
+                           suggested_action="retry in a new process; a store did not close cleanly")
+        if noPrompt or retries >= 3:
+            raise KliError("KEYSTORE_AUTH_FAILED", Category.AUTH,
+                           "the keystore could not be opened with the supplied passcode",
+                           resource_type="keystore")
+        bran = _prompt("Passcode: ", budget)
 
 
-def _close_stores(*stores, keep_primary=False):
+def _open_habery(name, base, bran, cf, temp, version):
+    """Own the Keeper, Baser and (default) Configer before they open, so a
+    failure anywhere after an environment opened closes it (W-15 E1/E4).
+    Returns (hby, ()) on success, (None, close_errors) on an authentication
+    failure, and re-raises any other failure after closing what opened,
+    noting close failures on the exception without replacing it."""
+    ks = db = conf = None
+    try:
+        ks = Keeper(name=name, base=base, temp=temp, reopen=False)
+        ks.reopen()
+        db = Baser(name=name, base=base, temp=temp, reopen=False)
+        db.reopen()
+        if cf is None:
+            conf = Configer(name=name, base=base, temp=temp, reopen=False)
+            conf.reopen()
+        hby = Habery(name=name, base=base, bran=bran, ks=ks, db=db, cf=cf if cf is not None else conf,
+                     free=True, temp=temp, version=version if version is not None else Version)
+        return hby, ()
+    except (AuthError, ValueError):
+        return None, tuple(_close_stores(ks, db, conf))
+    except BaseException as exc:
+        failures = _close_stores(ks, db, conf)
+        if failures:
+            exc.add_note(f"cleanup failed: {len(failures)} store(s) did not close")
+        raise
+
+
+def _close_stores(*stores):
     """Close whichever stores opened, in reverse order, attempting every
-    close even when one fails (W-15 E4). With keep_primary the caller's own
-    error stays the reported one and close failures are only recorded.
-    A store whose constructor raised before binding cannot be closed here."""
-    errors = []
+    close even when one fails (W-15 E4). Returns the close failures; the
+    caller decides how to report them and never loses its primary error."""
+    failures = []
     for store in reversed(stores):
-        if store is None:
+        if store is None or not getattr(store, "opened", False):
             continue
         try:
             store.close(clear=store.temp)
         except Exception as ex:  # noqa: BLE001
-            errors.append(ex)
-    if errors and not keep_primary:
-        raise errors[0]
-    return errors
+            failures.append(ex)
+    return failures
+
+
+DEFAULT_PROMPT_SECONDS = 30.0
+
+
+def _stdin_is_tty():
+    try:
+        return os.isatty(0)
+    except OSError:
+        return False
+
+
+def _read_secret(prompt, deadline, fd=0, now=None):
+    """Bounded terminal reader (ADR-003 §1a, lines 175-177): echo off, the
+    read waits with select() until a line is available or the deadline
+    passes, so the deadline never needs a signal and cannot outlive the
+    input phase. Returns the line without its newline; None at EOF; raises
+    TimeoutError at the deadline. SIGINT during the wait is left to the
+    installed observer (interrupting: input phases may raise)."""
+    import select
+    import termios
+    now = now or time.monotonic
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    old = termios.tcgetattr(fd)
+    new = list(old)
+    new[3] = new[3] & ~termios.ECHO
+    termios.tcsetattr(fd, termios.TCSADRAIN, new)
+    try:
+        buf = bytearray()
+        while True:
+            remaining = deadline - now()
+            if remaining <= 0:
+                raise TimeoutError
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return None if not buf else buf.decode("utf-8", "replace")
+            buf.extend(chunk)
+            if b"\n" in buf:
+                line, _, _ = bytes(buf).partition(b"\n")
+                return line.rstrip(b"\r").decode("utf-8", "replace")
+            if len(buf) > 4096:
+                raise ValueError("line too long")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stderr.write("\n")
+        sys.stderr.flush()
 
 
 def _prompt(prompt, budget=None):
-    """Interactive passcode prompt bounded by the invocation budget: SIGINT
-    raises to unblock the read (input phase, never a commit) and maps to
-    INTERRUPTED; an idle terminal that outruns the deadline is reported as
-    SECRET_READ_TIMEOUT (a timer delivers SIGINT to the blocked read); a
-    closed terminal (EOF) with no cancellation observed is INPUT_REQUIRED
-    (architect #802); a cancelled or expired budget never prompts."""
+    """Interactive passcode prompt, always bounded and signal-free (ADR-003
+    §1a, ADR-005 §1): the invocation budget (or a fresh default one when a
+    legacy caller gives none) is the reader's deadline -> SECRET_READ_TIMEOUT
+    7; a user SIGINT during the wait -> INTERRUPTED 130 (input phase only);
+    EOF with no cancellation -> INPUT_REQUIRED 8 (architect #802). Without a
+    terminal, or off the main thread where no observer can be installed, the
+    prompt is refused with INPUT_REQUIRED 8 instead of blocking."""
     import threading
-    from ..services.runtime import interrupting_observer
-    from ..services.types import Cancellation
+    from ..services.runtime import begin_budget, interrupting_observer
+    from ..services.types import RunPolicy
     from . import errors as cli_errors
-    cancel = budget.cancel if budget is not None else Cancellation()
-    if cancel.requested:
+    if budget is None:
+        budget = begin_budget(RunPolicy(timeout_s=DEFAULT_PROMPT_SECONDS))
+    if budget.cancel.requested:
         raise cli_errors.interrupted_error()
-    if budget is not None and budget.expired():
+    if budget.expired():
         raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
-    timed_out = threading.Event()
-    timer = None
-    if budget is not None and threading.current_thread() is threading.main_thread():
-        main_ident = threading.main_thread().ident
-
-        def fire():
-            timed_out.set()
-            signal.pthread_kill(main_ident, signal.SIGINT)   # unblock the main thread's read
-        timer = threading.Timer(max(0.0, budget.remaining()), fire)
-        timer.daemon = True
-        timer.start()
-    try:
-        with interrupting_observer(cancel):
-            try:
-                value = getpass.getpass(prompt)
-            except KeyboardInterrupt:
-                if timed_out.is_set():
-                    raise cli_errors.timeout_error("SECRET_READ_TIMEOUT") from None
-                raise cli_errors.interrupted_error() from None
-            except EOFError:
-                # no cancellation observed, no input obtainable (architect #802)
-                raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
-                               "the keystore is encrypted; a passcode is required", argument="--passcode") from None
-    finally:
-        if timer is not None:
-            timer.cancel()
-    if budget is not None and budget.expired():
-        raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
+    if threading.current_thread() is not threading.main_thread() or not _stdin_is_tty():
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                       "a passcode is required and no bounded terminal prompt is available here",
+                       argument="--passcode")
+    with interrupting_observer(budget.cancel):
+        try:
+            value = _read_secret(prompt, budget.deadline)
+        except KeyboardInterrupt:
+            raise cli_errors.interrupted_error() from None
+        except TimeoutError:
+            raise cli_errors.timeout_error("SECRET_READ_TIMEOUT") from None
+        except ValueError:
+            raise KliError("SECRET_MALFORMED", Category.USAGE, "the secret value is empty or malformed",
+                           argument="--passcode") from None
+    if value is None or value == "":
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                       "the keystore is encrypted; a passcode is required", argument="--passcode")
     return value
 
 
@@ -161,14 +225,24 @@ def existingHby(name, base="", bran=None):
         base(str): optional base directory prefix
         bran(str): optional passcode if the Habery was created encrypted
     """
-    hby = None
+    hby = setupHby(name=name, base=base, bran=bran)
     try:
-        hby = setupHby(name=name, base=base, bran=bran)
         yield hby
+    except BaseException as exc:
+        failures = _close_habery(hby)
+        if failures:
+            exc.add_note(f"cleanup failed: {len(failures)} store(s) did not close")
+        raise
+    else:
+        failures = _close_habery(hby)
+        if failures:
+            raise failures[0]
 
-    finally:
-        if hby:
-            hby.close(clear=hby.temp)
+
+def _close_habery(hby):
+    """Close every store of a Habery, attempting each even when one fails
+    (Habery.close stops at the first failure)."""
+    return _close_stores(hby.ks, hby.db, hby.cf)
 
 
 @contextmanager
