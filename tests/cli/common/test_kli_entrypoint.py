@@ -1230,3 +1230,243 @@ def test_w8_q5_runs_after_the_lease_is_held(heads, capsys, monkeypatch):
     monkeypatch.setattr(storage, "rotation_integrity", lambda ks, db, pre: (log.append("q5"), real_q5(ks, db, pre))[1])
     assert kli.main(["rotate", "--name", "rot2", "--alias", "me"]) == 0
     assert log == ["lease", "q5"]
+
+
+# ---------------------------------------------------------------------------
+# Attempt 4 fault tests (architect #944/#948/#951/#952/#955, advisor #945)
+# ---------------------------------------------------------------------------
+
+errors = err
+
+
+def _budget(seconds=5):
+    from keri.cli.services.runtime import begin_budget
+    from keri.cli.services.types import RunPolicy
+    return begin_budget(RunPolicy(timeout_s=seconds))
+
+
+def test_a1_input_gate_restores_builtins_by_installed_identity():
+    import builtins, getpass
+    orig_in, orig_gp = builtins.input, getpass.getpass
+    with kli._InputGate(_budget(), bounded=False):
+        assert builtins.input is not orig_in and getpass.getpass is not orig_gp
+    assert builtins.input is orig_in and getpass.getpass is orig_gp
+    # failure path restores too
+    try:
+        with kli._InputGate(_budget(), bounded=False):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert builtins.input is orig_in and getpass.getpass is orig_gp
+
+
+def test_a2_piped_multi_line_input_is_preserved_across_prompts(monkeypatch):
+    import builtins
+    r, w = os.pipe()
+    os.write(w, b"y\nname\n")
+    os.close(w)
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    with kli._InputGate(_budget(), bounded=False):
+        assert builtins.input("Join? ") == "y"
+        assert builtins.input("Name? ") == "name"
+
+
+def test_a3_runner_recorded_stop_beats_a_later_leaf_kli_error():
+    run = kli.LegacyRun(_budget(), bounded=True)
+    run.started, run.outcome = True, "timeout"
+    late = errors.KliError("KEYSTORE_UNREADABLE", errors.Category.CONFLICT, "close went wrong")
+    err = kli._normalize_legacy(run, late, None)
+    assert err.code == "OPERATION_TIMEOUT" and err.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+
+
+def test_a3b_runner_recorded_kli_error_is_restored_when_the_leaf_raises_generically():
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started = True
+    run.raised = errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED, "need input")
+    err = kli._normalize_legacy(run, None, RuntimeError("leaf close failed"))
+    assert err.code == "INPUT_REQUIRED" and err.exit_code == 8 and err.observation.cleanup == "failed"
+
+
+def test_a5_handler_side_effect_then_typed_failure_reports_unknown_effects(heads, capsys, monkeypatch):
+    make_store("x12")
+
+    def handler(args):
+        raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED, "need a passcode")
+    _patch_status_handler(monkeypatch, handler)
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["status", "--name", "x12"]) == 8
+    assert seen[-1].observation.local == "unknown" and seen[-1].observation.network == "unknown"
+
+
+def test_a6_idle_input_observes_cancellation_without_a_signal(monkeypatch):
+    import builtins, threading
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    budget = _budget()
+    threading.Timer(0.3, budget.cancel.mark).start()
+    start = _time.monotonic()
+    with kli._InputGate(budget, bounded=False):
+        with pytest.raises(errors.KliError) as info:
+            builtins.input("Join? ")
+    assert info.value.code == "INTERRUPTED" and _time.monotonic() - start < 3.0
+    os.close(w)
+
+
+def test_a7_secret_read_in_the_gate_uses_the_invocation_deadline(monkeypatch):
+    import getpass
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    monkeypatch.setattr("keri.cli.common.existing._read_secret",
+                        lambda prompt, deadline, fd=0, now=None: ("deadline", deadline))
+    budget = _budget(7)
+    with kli._InputGate(budget, bounded=False):
+        tag, deadline = getpass.getpass("Passcode: ")
+    assert tag == "deadline" and abs(deadline - budget.deadline) < 1e-6
+    os.close(w)
+
+
+def test_a8_nested_admission_restores_the_outer_invocation_budget(heads, capsys, monkeypatch):
+    from keri.cli.common import existing
+    make_store("x13")
+    outer = _budget(9)
+    existing.set_invocation_budget(outer)
+    try:
+        _patch_status_handler(monkeypatch, lambda args: [])
+        assert kli.main(["status", "--name", "x13"]) == 0
+        assert existing._INVOCATION_BUDGET is outer
+    finally:
+        existing.set_invocation_budget(None)
+
+
+def test_a4_pre_entry_stop_closes_only_pure_close_owners_and_never_enters(heads, capsys, monkeypatch):
+    """Cancel already set when the runner is called: no doer is entered; the Reger (BaserDoer) and both
+    hio servers (ServerDoer) are closed through their exit(), newest first; other doers untouched."""
+    from hio.core.tcp import serving as tcp_serving
+    from hio.core.http import serving as http_serving
+    from keri.db.basing import BaserDoer
+    from keri.vdr import eventing as viring
+    log = []
+    reger = viring.Reger(name="pre", temp=True, reopen=True)
+    tcp = tcp_serving.Server(host="127.0.0.1", port=0)
+    tcp.reopen()
+    import socket
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    http = http_serving.Server(host="127.0.0.1", port=port)
+    assert http.reopen() and http.servant.opened
+    entered = []
+
+    class Plain(Forever):
+        def enter(self, **kwa):
+            entered.append(self)
+
+        def exit(self):
+            log.append("plain-exit")        # must NOT be called: never entered
+    doers = [BaserDoer(baser=reger), tcp_serving.ServerDoer(server=tcp), Plain(log),
+             http_serving.ServerDoer(server=http)]
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.budget.cancel.mark()
+    run.runner(doers, expire=0.0)
+    assert run.outcome == "interrupted" and entered == [] and log == []
+    assert reger.opened is False and tcp.opened is False and http.servant.opened is False
+    assert run.cleanup_failures == []
+    # an owner whose exit raises is recorded as a cleanup failure and the others are still closed
+    reger2 = viring.Reger(name="pre2", temp=True, reopen=True)
+    tcp2 = tcp_serving.Server(host="127.0.0.1", port=0)
+    tcp2.reopen()
+
+    class BadServerDoer(tcp_serving.ServerDoer):
+        def exit(self):
+            raise RuntimeError("close failed")
+    run2 = kli.LegacyRun(_budget(), bounded=False)
+    run2.budget.cancel.mark()
+    run2.runner([BaserDoer(baser=reger2), BadServerDoer(server=tcp2)], expire=0.0)
+    assert reger2.opened is False and len(run2.cleanup_failures) == 1
+    tcp2.close()
+
+
+# ---- reviewer findings on bc9ab5cb (W-6-review-bc9ab5cb.md) ----
+
+def test_rv_m1_runner_exception_re_raised_is_the_primary_not_a_cleanup_failure():
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started = True
+    exc = RuntimeError("doer failed")
+    run.raised = exc
+    err = kli._normalize_legacy(run, None, exc)       # the dispatcher sees the same re-raised object
+    assert err.code == "INTERNAL_ERROR" and err.exit_code == 1
+    assert err.observation.cleanup == "complete" and not err.warnings
+
+
+def test_rv_m2_finished_run_with_a_failing_leaf_close_is_internal_with_failed_cleanup():
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started, run.outcome = True, "finished"
+    err = kli._normalize_legacy(run, None, RuntimeError("close failed"))
+    assert err.code == "CLEANUP_FAILED" and err.exit_code == 1        # advisor #978, reviewer #980
+    assert err.observation.cleanup == "failed" and err.retryable is False
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+    assert "close failed" not in json.dumps(err.warnings)
+
+
+def test_rv_m3_cancel_that_lands_during_a_successful_read_is_seen_before_the_line_is_returned(monkeypatch):
+    import builtins
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    budget = _budget()
+    real_read = os.read
+
+    def read_then_cancel(fd, n):
+        data = real_read(fd, n)
+        budget.cancel.mark()                      # the race: cancel arrives as the read completes
+        return data
+    monkeypatch.setattr(os, "read", read_then_cancel)
+    os.write(w, b"answer\n")
+    with kli._InputGate(budget, bounded=False):
+        with pytest.raises(errors.KliError) as info:
+            builtins.input("Q? ")
+    assert info.value.code == "INTERRUPTED"
+    os.close(w)
+
+
+def test_rv_m3b_deadline_that_passes_during_a_secret_read_is_seen_before_it_is_returned(monkeypatch):
+    import getpass
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    budget = _budget(2)
+    os.write(w, b"s3cret\n")
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    clock = {"now": _time.monotonic()}
+    monkeypatch.setattr(kli.time, "monotonic", lambda: clock["now"])
+
+    def read_then_expire(prompt, deadline, fd=0, now=None):
+        clock["now"] = deadline + 1.0            # the deadline passes as the read completes
+        return "s3cret"
+    monkeypatch.setattr("keri.cli.common.existing._read_secret", read_then_expire)
+    with kli._InputGate(budget, bounded=True):
+        with pytest.raises(errors.KliError) as info:
+            getpass.getpass("Passcode: ")
+    assert info.value.code in ("OPERATION_TIMEOUT", "SECRET_READ_TIMEOUT") and "s3cret" not in str(info.value)
+    os.close(w)
+
+
+def test_rv_mn1_close_all_skips_doist_markers():
+    from hio.base import doing
+    run = kli.LegacyRun(_budget(), bounded=False)
+    doist = doing.Doist(tock=0.03125, real=True)
+    doist.deeds.append((None, None, None))       # the marker Doist.exit itself skips
+    run._close_all(doist)
+    assert run.cleanup_failures == [] and list(doist.deeds) == []
+
+
+def test_rv_mn2_piped_secret_reads_keep_the_remainder_for_the_next_prompt(monkeypatch):
+    import builtins, getpass
+    r, w = os.pipe()
+    os.write(w, b"p4ss\nalias\n")
+    os.close(w)
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    with kli._InputGate(_budget(), bounded=False):
+        assert getpass.getpass("Passcode: ") == "p4ss"
+        assert builtins.input("Alias? ") == "alias"
