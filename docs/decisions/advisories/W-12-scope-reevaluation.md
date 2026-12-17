@@ -22,6 +22,12 @@ Q4/I1 removes `taes` membership and observes no accepted event after one later
 issuer escrow pass. Source removes that index at
 [eventing.py:2224](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/vdr/eventing.py:2224).
 It does **not** prove raw event/anchor bytes were erased or recovery is impossible.
+[Q4's addendum](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-addendum.md)
+supersedes the original stronger claim: it reports preserved records, no automatic
+retry after Regery reopen over the retained Habery, and recovery by resubmission
+of the retained fixture event through issuer checks. It also
+withdraws post-open `.path` admission and prefers investigating dedicated storage.
+This confirms the scope gates; it does not approve that namespace or a recovery tool.
 
 ## Namespace alternatives before freezing ADR-009
 
@@ -37,8 +43,10 @@ It does **not** prove raw event/anchor bytes were erased or recovery is impossib
    routing, coordinated preservation, exact opening, tests, review and human
    approval. No class, module or path spelling is frozen by this memo.
 
-Supervisor should record which scope to develop, then Architect can consult on
-concrete library interfaces and prepare one reviewable ADR/decision page. The
+Supervisor should record which candidate scope to develop for human review,
+then Architect can consult on concrete interfaces and prepare one reviewable
+ADR/decision page. Supervisor's assignment cannot approve namespace adoption;
+the human retains that choice. The
 eventual namespace choice remains distinct from Path2A/2B inspection ordering.
 No change to Decision B, ADR-001..008 or the accepted W-13 packet is proposed.
 

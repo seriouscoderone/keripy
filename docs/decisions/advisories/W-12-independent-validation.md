@@ -123,3 +123,24 @@ These checks do not accept a finished guard, opener, migration or retirement
 tool. Q4 answers the consultation; namespace/coexistence, exact opening and
 coordinated cutover now require scope re-evaluation rather than another claim
 that the narrow path edits deliver operational availability.
+
+## Q4 addendum: Narrow resubmission recovery
+
+Q4a passed unchanged: **4 PASS**, D0 and A1–A3, exit 0 in 1.756 seconds, empty
+stderr. Same pinned source/interpreter/dependencies and scratch harness; input
+hashes unchanged, no timeout or surviving process group. The
+[Q4a report](/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-12-validation/Q4a/report.json),
+runner, logs and input snapshots are archived together. Original evidence is in
+`/private/tmp/w12-q4a-validation-l0v0ih6t`.
+
+A1 confirms event/anchor presence after the queue entry is removed, without byte
+comparison or inventorying other tables. A2 reopens Regery over the **same live
+Habery**, not a fresh process or full service restart. A3 uses the retained
+in-memory `r.vcp`, `sn` and `said`; it reconstructs nothing from stored records
+and exercises no shipped recovery command. Its predicate checks accepted count,
+not the result variable; this run printed `ok`.
+
+This demonstrates recovery by narrow resubmission for one v1 registry-inception
+fixture, not an implemented recovery-from-store tool. The addendum's corrected
+silent-stall characterization is adopted; its namespace/opener/cutover advice
+remains unapproved scope research.

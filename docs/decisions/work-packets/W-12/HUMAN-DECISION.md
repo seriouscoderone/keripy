@@ -42,6 +42,10 @@ process fails instead. The proposed shared namespace needs a compatibility
 decision; a dedicated witness namespace avoids that default overlap but moves
 every witness registry. Neither design is frozen or approved.
 
+The pending event and anchor remain stored: this is a silent stall, not proven
+data loss. The advisor reproduced acceptance after resubmission through issuer
+checks; no recovery command is delivered by this repair proposal.
+
 The proposed restoration copies, verifies and archives the old folder by rename.
 That needs approval and coordinated cutover for every owner of a shared source.
 Retiring it for the first owner alone could leave another witness starting empty.

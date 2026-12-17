@@ -21,6 +21,13 @@ The source baseline is `c8c1870c60744d505eba82602c83cb4796085f31`, with Python
 Compatibility analysis is restricted to keripy and weboftrust/keri-foundation
 projects. No deployment inventory is inferred from source call sites.
 
+[Q4's addendum](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-addendum.md)
+takes precedence over the unchanged Q4 snapshot: the pending-event hazard is a
+recoverable silent stall, and post-open path checking is withdrawn as an admission
+solution. An exact-path library hook remains required. The advisor now prefers
+investigating dedicated witness storage, with every data-bearing witness needing
+transition and `kli migrate`/inspection coverage. That advice is not scope approval.
+
 | Source | Present behavior and consequence |
 | --- | --- |
 | [escrow/list.py:50](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/cli/commands/escrow/list.py:50) | Opens a separate Reger with the Habery name but no base, and does not close it. Based escrow inspection can select the wrong registry. |
@@ -87,7 +94,10 @@ changes, not just CLI path corrections. No alias-equals-name requirement is adde
 Q4 reproduces that the issuer-owned handle and fresh Reger are **not**
 interchangeable. A nonlocal witness using the issuer handle removes pending
 anchor-escrow membership; a fresh handle processes that fixture normally. This
-does not prove raw event/anchor erasure or impossible recovery. A default witness
+leaves raw event/anchor records in place. Q4a reports that a subsequent issuer
+pass or Regery reopen over the retained Habery does not retry automatically;
+resubmitting the retained fixture event through issuer checks accepts it.
+This packet supplies no recovery command or operation. A default witness
 cannot coexist in one process with the open issuer environment at the same path.
 That limitation needs explicit approval or another namespace. A dedicated witness
 storage family is an alternative, not an allocated patch; it moves currently
@@ -143,7 +153,8 @@ roots. A skipped `__version__` value is metadata, not evidence of ownership.
 Q4 sketches one-transaction table counts and malformed/main-record checks. Empty
 folders or only `lock.mdb` are no-data candidates; unexpected content must fail.
 Its code does not consistently reject extra files beside a valid `data.mdb`, so
-it is not the finished guard. The probe cannot establish that old
+it is not the finished guard. The addendum requires allowing only `data.mdb` and
+`lock.mdb` in a nonempty store folder. The probe cannot establish that old
 noncooperating writers stopped. Operator quiescence remains a prerequisite.
 
 Q4 confirms another library gate: existing openers can silently select a fallback
