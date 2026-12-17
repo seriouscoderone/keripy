@@ -85,6 +85,12 @@ def launch(args):
     logger.info("\n******* Starting Witness for %s listening: http/%s, tcp/%s "
                 ".******\n\n", args.name, args.http, args.tcp)
 
+    # W-16 choice A: the kli entrypoint may supply an invocation-owned controller through a private
+    # Namespace attribute; an ordinary Namespace supplies none and the default runController is used.
+    extra = {}
+    runner = getattr(args, "_kli_witness_runner", None)
+    if runner is not None:
+        extra["runner"] = runner
     runWitness(name=args.name,
                base=args.base,
                alias=args.alias,
@@ -96,7 +102,8 @@ def launch(args):
                keypath=args.keypath,
                certpath=args.certpath,
                cafilepath=args.cafilepath,
-               noPrompt=args.noPrompt)
+               noPrompt=args.noPrompt,
+               **extra)
 
     logger.info("\n******* Ended Witness for %s listening: http/%s, tcp/%s"
                 ".******\n\n", args.name, args.http, args.tcp)
@@ -104,9 +111,14 @@ def launch(args):
 
 def runWitness(name="witness", base="", alias="witness", bran="", tcp=5631, http=5632, expire=0.0,
                configDir="", configFile=None, keypath=None, certpath=None, cafilepath=None,
-               noPrompt=None):
+               noPrompt=None, *, runner=None):
     """
     Setup and run one witness
+
+    Parameters:
+        runner (callable | None): optional controller with runController's call shape
+            ``runner(doers=..., expire=...)``. None selects the module's runController,
+            looked up at call time (W-16 choice A).
     """
     noPrompt = noPrompt if noPrompt is not None else not sys.stdin.isatty()  # When not TTY then do not prompt
 
@@ -144,7 +156,8 @@ def runWitness(name="witness", base="", alias="witness", bran="", tcp=5631, http
                                   certpath=certpath,
                                   cafilepath=cafilepath))
 
-        runController(doers=doers, expire=expire)
+        selected_runner = runController if runner is None else runner
+        selected_runner(doers=doers, expire=expire)
     except Exception:
         # Log startup failures at CRITICAL with traceback.
         logger.critical("Witness %r failed to start", name, exc_info=True)

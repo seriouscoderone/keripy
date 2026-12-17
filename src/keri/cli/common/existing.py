@@ -16,7 +16,7 @@ from ...db import Baser
 from keri.kering import Version
 from dataclasses import replace
 
-from .errors import PRISTINE_OBSERVATION, Category, KliError
+from .errors import PRISTINE_OBSERVATION, UNKNOWN_OBSERVATION, Category, KliError
 from .secrets import guard_passcode_applicability
 
 
@@ -236,7 +236,11 @@ def existingHby(name, base="", bran=None):
     else:
         failures = _close_habery(hby)
         if failures:
-            raise failures[0]
+            # ADR-005 §4: apparent completion plus a failed close is CLEANUP_FAILED / 1, never the raw error.
+            raise KliError("CLEANUP_FAILED", Category.INTERNAL,
+                           "the command completed but a store did not close cleanly",
+                           observation=replace(UNKNOWN_OBSERVATION, cleanup="failed"),
+                           suggested_action="inspect the keystore with the previous kli before retrying")
 
 
 def _close_habery(hby):

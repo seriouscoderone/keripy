@@ -152,10 +152,13 @@ class ReadSession:
 
 
 def _quiet_close(store):
+    """Close after a failed open; the failure (if any) is returned, never
+    raised, so the caller keeps its primary error and records cleanup."""
     try:
         store.close(clear=False)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as ex:  # noqa: BLE001 - the primary failure is what the caller reports
+        return ex
+    return None
 
 
 def read_aeid(name, base=""):

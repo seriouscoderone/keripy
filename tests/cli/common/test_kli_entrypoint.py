@@ -874,7 +874,7 @@ def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
     _patch_status_handler(monkeypatch, signalled)
     before = signal.getsignal(signal.SIGINT)
     assert kli.main(["status", "--name", "x"]) == 130
-    assert log == ["+", "-"] and signal.getsignal(signal.SIGINT) is before
+    assert log == [] and signal.getsignal(signal.SIGINT) is before   # cancelled before any deed is entered
 
 
 def test_normal_run_returns_zero_when_every_doer_finishes(heads, capsys, monkeypatch):
@@ -926,27 +926,6 @@ def test_r15_legacy_deadline_is_the_remaining_budget_checked_between_recurrences
     assert kli.main(["status", "--name", "x3"]) == 0 if False else True   # default: legacy unbounded (H2)
 
 
-def test_r16_explicit_timeout_reaches_a_handler_that_runs_its_own_loop(heads, capsys, monkeypatch):
-    """witness start runs its own loop inside the handler (own_loop): only there the deadline watchdog
-    and the P1 raising observer are used, so an explicit timeout still ends it."""
-    import importlib
-    mod = importlib.import_module("keri.cli.commands.witness.start")
-
-    def own_loop(args):
-        try:
-            _time.sleep(5)
-        except KeyboardInterrupt:
-            pass            # hio's Doist.do swallows it (F-7): simulate
-        return []
-    monkeypatch.setitem(mod.parser._defaults, "handler", own_loop)
-    before = signal.getsignal(signal.SIGINT)
-    start = _time.monotonic()
-    assert kli.main(["witness", "start", "--name", "w", "--alias", "wit", "--timeout", "0.3"]) == 7
-    assert _time.monotonic() - start < 3.0
-    _, errtxt = capsys.readouterr()
-    assert "OPERATION_TIMEOUT" in errtxt and signal.getsignal(signal.SIGINT) is before
-
-
 def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, monkeypatch):
     import importlib
     from keri.app import habbing
@@ -973,3 +952,281 @@ def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, 
     assert "INVALID_STATE" in errtxt
     # unknown alias: left to the handler (no refusal from the guard)
     assert kli.main(["rotate", "--name", "rot", "--alias", "nobody"]) == 0 and len(seen) == 2
+
+
+
+def test_r19_sigint_at_a_prompt_inside_a_doer_ends_it_as_interrupted(heads, capsys, monkeypatch):
+    """Legacy doers block in input() (multisig join etc.). SIGINT raises only at that read point."""
+    make_store("x6")
+    import builtins
+    log = []
+
+    class Prompting(Forever):
+        def recur(self, tyme):
+            log.append("ask")
+            builtins.input("Join [Y|n]? ")
+            log.append("answered")
+            return True
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
+    import threading
+    threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+    start = _time.monotonic()
+    assert kli.main(["status", "--name", "x6"]) == 130
+    assert _time.monotonic() - start < 3.0 and log == ["+", "ask", "-"]
+    os.close(w)
+
+
+def test_r20_timeout_at_a_prompt_inside_a_doer_is_operation_timeout(heads, capsys, monkeypatch):
+    make_store("x7")
+    import builtins
+    log = []
+
+    class Prompting(Forever):
+        def recur(self, tyme):
+            builtins.input("Approve [Y|n]? ")
+            return True
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
+    start = _time.monotonic()
+    assert kli.main(["status", "--name", "x7", "--timeout", "0.3"]) == 7
+    assert _time.monotonic() - start < 3.0 and log == ["+", "-"]
+    os.close(w)
+
+
+def test_r21_eof_at_a_prompt_inside_a_doer_is_input_required(heads, capsys, monkeypatch):
+    make_store("x8")
+    import builtins
+
+    class Prompting(Forever):
+        def recur(self, tyme):
+            builtins.input("Approve [Y|n]? ")
+            return True
+    r, w = os.pipe()
+    os.close(w)
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    _patch_status_handler(monkeypatch, lambda args: [Prompting([])])
+    assert kli.main(["status", "--name", "x8"]) == 8
+    _, errtxt = capsys.readouterr()
+    assert "INPUT_REQUIRED" in errtxt
+
+
+def test_r22_sigint_outside_a_prompt_stays_flag_only_even_with_the_input_shim(heads, capsys, monkeypatch):
+    make_store("x9")
+    log = []
+
+    class Committing(Forever):
+        def recur(self, tyme):
+            if "commit" not in log:
+                log.append("commit")
+                os.kill(os.getpid(), signal.SIGINT)
+                _time.sleep(0.05)
+                log.append("commit-done")
+            return False
+    _patch_status_handler(monkeypatch, lambda args: [Committing(log)])
+    assert kli.main(["status", "--name", "x9"]) == 130
+    assert log == ["+", "commit", "commit-done", "-"]
+
+
+def test_r23_every_deed_is_closed_when_one_exit_raises_and_the_primary_result_is_kept(heads, capsys, monkeypatch):
+    make_store("x10")
+    log = []
+
+    class BadExit(Forever):
+        def exit(self):
+            log.append("bad-exit")
+            raise RuntimeError("exit failed")
+
+    class Finishing(_doing.Doer):
+        def recur(self, tyme):
+            return True
+    # success path: both deeds closed, cleanup failure reported as CLEANUP_FAILED (ADR-005 §4)
+    _patch_status_handler(monkeypatch, lambda args: [Forever(log), BadExit(log), Forever(log)])
+    import threading
+    threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+    assert kli.main(["status", "--name", "x10"]) == 130
+    assert log.count("-") == 2 and log.count("bad-exit") == 1
+    _, errtxt = capsys.readouterr()
+    assert "INTERRUPTED" in errtxt and "cleanup" in errtxt.lower()
+    # apparent completion plus a close failure is internal/1 CLEANUP_FAILED (W-16 c)
+    from keri.cli.services.runtime import begin_budget
+    from keri.cli.services.types import RunPolicy
+    run = kli.LegacyRun(begin_budget(RunPolicy(timeout_s=5)), bounded=False)
+    run.started, run.outcome = True, "finished"
+    run.cleanup_failures.append(RuntimeError("exit failed"))
+    err = kli._normalize_legacy(run, None, None)
+    assert err.code == "CLEANUP_FAILED" and err.exit_code == 1 and err.observation.cleanup == "failed"
+    assert err.retryable is False and "exit failed" not in json.dumps(err.to_error_object())
+
+
+def test_r24_interrupted_and_timeout_after_the_handler_started_say_state_is_unknown(heads, capsys, monkeypatch):
+    make_store("x11")
+    log = []
+    _patch_status_handler(monkeypatch, lambda args: [Forever(log)])
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["status", "--name", "x11", "--timeout", "0.2"]) == 7
+    assert seen[-1].observation.local == "unknown" and seen[-1].observation.network == "unknown"
+    assert seen[-1].observation.cleanup == "complete"
+
+
+
+# ---------------------------------------------------------------------------
+# W-16 choice A: witness start through the real parser handler -> launch -> runWitness -> injected runner
+# ---------------------------------------------------------------------------
+
+import importlib
+witness_start = importlib.import_module("keri.cli.commands.witness.start")
+
+
+@pytest.fixture
+def witness_chain(heads, monkeypatch):
+    """Stub servers only: setupWitness returns the given doers; Habery.close and lease release are logged."""
+    log = []
+    from keri.app import habbing
+
+    class LoggedHabery(habbing.Habery):
+        def close(self, clear=False):
+            log.append("hby-close")
+            super().close(clear=clear)
+    monkeypatch.setattr(witness_start, "Habery", LoggedHabery)
+    monkeypatch.setattr(witness_start, "setupWitness", lambda **kw: list(log_doers))
+    real_acquire = kli.acquire_lease
+
+    def acquire(profile, **kw):
+        lease = real_acquire(profile, **kw)
+        if lease is not None:
+            real_release = lease.release
+            lease.release = lambda: (log.append("lease-release"), real_release())[1]
+        return lease
+    monkeypatch.setattr(kli, "acquire_lease", acquire)
+    log_doers = []
+    yield log, log_doers
+
+
+def test_w1_explicit_timeout_reaches_the_witness_loop_cooperatively(witness_chain, capsys):
+    log, doers = witness_chain
+    doers.append(Forever(log))
+    before = signal.getsignal(signal.SIGINT)
+    start = _time.monotonic()
+    # Habery creation (Argon2 stretching) can take a good part of a second: the budget must outlast it
+    assert kli.main(["witness", "start", "--name", "w", "--alias", "wit", "--timeout", "2"]) == 7
+    assert _time.monotonic() - start < 6.0
+    assert log == ["+", "-", "hby-close", "lease-release"]
+    assert signal.getsignal(signal.SIGINT) is before
+    assert witness_start.runController is __import__("keri.app.directing", fromlist=["x"]).runController
+    _, errtxt = capsys.readouterr()
+    assert "OPERATION_TIMEOUT" in errtxt
+
+
+def test_w2_witness_loop_receives_only_the_remaining_budget(witness_chain, capsys, monkeypatch):
+    log, doers = witness_chain
+    doers.append(Forever(log))
+    real = cruntime.start_budget
+    monkeypatch.setattr(kli, "start_budget", lambda flags: (_time.sleep(0.5), real(flags))[1])
+    start = _time.monotonic()
+    assert kli.main(["witness", "start", "--name", "w2", "--alias", "wit", "--timeout", "2"]) == 7
+    assert 1.8 < _time.monotonic() - start < 4.0 and log[:2] == ["+", "-"]   # entered, then ended at the deadline
+
+
+def test_w3_no_explicit_timeout_keeps_the_witness_unbounded_and_sigint_is_flag_only(witness_chain, capsys):
+    log, doers = witness_chain
+
+    class Committing(Forever):
+        def recur(self, tyme):
+            if "commit" not in log:
+                log.append("commit")
+                os.kill(os.getpid(), signal.SIGINT)
+                _time.sleep(0.05)
+                log.append("commit-done")
+            return False
+    doers.append(Committing(log))
+    assert kli.main(["witness", "start", "--name", "w3", "--alias", "wit"]) == 130
+    assert log == ["+", "commit", "commit-done", "-", "hby-close", "lease-release"]
+
+
+def test_w4_cancel_during_leaf_setup_is_seen_at_the_first_poll(witness_chain, capsys, monkeypatch):
+    """A cancel that lands after admission but before the leaf reaches the runner (Keeper probe,
+    Habery open) is observed at the closure's first poll: 130, stores closed, lease released after."""
+    log, doers = witness_chain
+    doers.append(Forever(log))
+    budgets = []
+    real = cruntime.start_budget
+    monkeypatch.setattr(kli, "start_budget", lambda flags: budgets.append(real(flags)) or budgets[-1])
+    monkeypatch.setattr(witness_start, "setupWitness", lambda **kw: (budgets[-1].cancel.mark(), list(doers))[1])
+    assert kli.main(["witness", "start", "--name", "w4", "--alias", "wit"]) == 130
+    assert log == ["hby-close", "lease-release"]        # never entered: no "+"/"-"
+
+
+def _capture_error(monkeypatch):
+    seen = []
+    real = kli.Renderer.error
+
+    def spy(self, error):
+        seen.append(error)
+        return real(self, error)
+    monkeypatch.setattr(kli.Renderer, "error", spy)
+    return seen
+
+
+def test_w5_habery_close_failure_after_timeout_is_reported_as_cleanup_not_internal(witness_chain, capsys, monkeypatch):
+    log, doers = witness_chain
+    doers.append(Forever(log))
+    real_close = witness_start.Habery.close
+
+    def bad_close(self, clear=False):
+        real_close(self, clear=clear)
+        raise RuntimeError("close failed")
+    monkeypatch.setattr(witness_start.Habery, "close", bad_close)
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["witness", "start", "--name", "w5", "--alias", "wit", "--timeout", "0.3"]) == 7
+    err = seen[-1]
+    assert err.code == "OPERATION_TIMEOUT"
+    assert err.observation.cleanup == "failed" and err.retryable is False
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+    out, errtxt = capsys.readouterr()
+    assert "close failed" not in out + errtxt
+    assert log[-1] == "lease-release"
+
+
+def test_w6_run_witness_default_runner_still_honours_a_monkeypatch_and_expire(heads, monkeypatch):
+    seen = []
+    monkeypatch.setattr(witness_start, "runController", lambda doers, expire=0.0: seen.append(expire))
+    monkeypatch.setattr(witness_start, "setupWitness", lambda **kw: [])
+    witness_start.runWitness(name="w6", base="", bran="", tcp=5631, http=5632, expire=0.25, noPrompt=True)
+    assert seen == [0.25]
+    witness_start.runWitness(name="w6b", base="", bran="", tcp=5631, http=5632, noPrompt=True,
+                             runner=lambda doers, expire=0.0: seen.append(("runner", expire)))
+    assert seen == [0.25, ("runner", 0.0)]
+
+
+def test_w7_injected_positive_expire_only_tightens_the_deadline(heads):
+    from keri.cli.services.runtime import begin_budget
+    from keri.cli.services.types import RunPolicy
+    log = []
+    run = kli.LegacyRun(begin_budget(RunPolicy(timeout_s=5)), bounded=True)
+    start = _time.monotonic()
+    run.runner([Forever(log)], expire=0.2)
+    assert _time.monotonic() - start < 1.5 and log == ["+", "-"]
+    assert run.outcome == "finished"            # legacy expire semantics: not a timeout
+    run2 = kli.LegacyRun(begin_budget(RunPolicy(timeout_s=0.2)), bounded=True)
+    run2.runner([Forever(log)], expire=30.0)    # cannot extend the invocation deadline
+    assert run2.outcome == "timeout"
+
+
+def test_w8_q5_runs_after_the_lease_is_held(heads, capsys, monkeypatch):
+    from keri.app import habbing
+    hby = habbing.Habery(name="rot2", base="", temp=False, free=True)
+    hby.makeHab(name="me", icount=2, ncount=2)
+    hby.close()
+    mod = importlib.import_module("keri.cli.commands.rotate")
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: [])
+    log = []
+    real_acquire = kli.acquire_lease
+    monkeypatch.setattr(kli, "acquire_lease", lambda profile, **kw: (log.append("lease"), real_acquire(profile, **kw))[1])
+    from keri.cli.services import storage
+    real_q5 = storage.rotation_integrity
+    monkeypatch.setattr(storage, "rotation_integrity", lambda ks, db, pre: (log.append("q5"), real_q5(ks, db, pre))[1])
+    assert kli.main(["rotate", "--name", "rot2", "--alias", "me"]) == 0
+    assert log == ["lease", "q5"]

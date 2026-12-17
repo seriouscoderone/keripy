@@ -755,7 +755,7 @@ def test_prompt_in_worker_thread_or_without_terminal_is_input_required(roots, mo
     assert result["code"] == "INPUT_REQUIRED"
 
 
-_WRITABLE = set()
+_WRITABLE = []   # the objects themselves: ids are reused after collection
 
 
 @pytest.fixture(autouse=True)
@@ -769,14 +769,14 @@ def track_writable_opens(monkeypatch):
         def hooked(self, *a, _real=real, **k):
             r = _real(self, *a, **k)
             if not getattr(self, "readonly", False):
-                _WRITABLE.add(id(self))
+                _WRITABLE.append(self)
             return r
         monkeypatch.setattr(klas, "reopen", hooked)
     yield
 
 
 def writable(store):
-    return id(store) in _WRITABLE
+    return any(s is store for s in _WRITABLE)
 
 
 def test_setup_hby_store_open_failure_after_keeper_opened_closes_the_keeper(roots, monkeypatch):
@@ -867,6 +867,8 @@ def test_existing_hby_close_failure_does_not_mask_the_body_error(roots, monkeypa
         with existing.existingHby("enc15"):
             raise ValueError("body")
     assert any("cleanup" in n for n in getattr(info.value, "__notes__", []))
-    with pytest.raises(RuntimeError):          # with no body error the close failure is reported
+    with pytest.raises(errors.KliError) as info:   # no body error: normalized to CLEANUP_FAILED / 1
         with existing.existingHby("enc15"):
             pass
+    assert info.value.code == "CLEANUP_FAILED" and info.value.exit_code == 1
+    assert info.value.observation.cleanup == "failed" and info.value.retryable is False

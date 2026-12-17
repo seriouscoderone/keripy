@@ -266,3 +266,16 @@ def test_rotation_integrity_detects_mismatch_and_residue(roots):
         ks = session.open(keeping.Keeper, name="rot3")
         db = session.open(basing.Baser, name="rot3")
         assert storage.rotation_integrity(ks, db, pre) == storage.Integrity(True, True, True)
+
+
+def test_readonly_reopen_failure_with_failing_close_keeps_primary_and_notes_cleanup(roots, monkeypatch):
+    from keri.app.keeping import Keeper
+    make_habery("m1")
+    import lmdb
+    monkeypatch.setattr(Keeper, "reopen", lambda self, *a, **k: (_ for _ in ()).throw(lmdb.Error("open")))
+    monkeypatch.setattr(Keeper, "close", lambda self, clear=False: (_ for _ in ()).throw(RuntimeError("close")))
+    with pytest.raises(storage.StoreUnsupported) as info:
+        with storage.ReadSession() as session:
+            session.open(Keeper, name="m1")
+    assert info.value.reason == "lmdb-open-failed"
+    assert any("cleanup" in n for n in getattr(info.value, "__notes__", []))

@@ -99,12 +99,213 @@ def _classify_parse_failure(failure, flags):
     return errors.usage_error("INVALID_ARGUMENT", argument=argument)
 
 
-class _SigintObserver:
-    """Records SIGINT delivery even when a downstream loop swallows the
-    KeyboardInterrupt (hio 0.7.21 Doist, F-7)."""
+LEGACY_TOCK = 0.03125
 
-    def __init__(self):
-        self.seen = False
+
+class LegacyRun:
+    """Invocation-owned controller for legacy doers (ADR-005 §3, W-16).
+
+    ``runner(doers, expire=0.0)`` has runController's call shape so a leaf
+    that runs its own loop (witness start) can be handed it. It drives the
+    same real-time Doist (same tock) and, between recurrences only, checks
+    the one invocation cancellation flag and, when the invocation is bounded,
+    the one remaining budget. A positive legacy ``expire`` can only tighten
+    that: it ends the loop the way runController's limit does ("finished"),
+    never extends the deadline, and 0.0 disables nothing. Every root deed is
+    closed in its own try; the outcome is recorded before returning so a
+    leaf's later cleanup or an empty outer doer list cannot erase it."""
+
+    def __init__(self, budget, *, bounded):
+        self.budget = budget
+        self.bounded = bounded
+        self.outcome = None          # "finished" | "timeout" | "interrupted"
+        self.raised = None           # exception that left recur()/enter()
+        self.cleanup_failures = []   # exceptions raised by deed closes
+        self.started = False
+
+    def runner(self, doers, expire=0.0):
+        from hio.base import doing
+        self.started = True
+        doist = doing.Doist(tock=LEGACY_TOCK, real=True)
+        doist.doers = list(doers or [])
+        legacy_deadline = (time.monotonic() + expire) if expire and expire > 0 else None
+        try:
+            # A cancel or deadline that already arrived (during admission, the leaf's Keeper probe or
+            # Habery open) is honoured before any deed is entered.
+            if self.budget.cancel.requested:
+                self.outcome = "interrupted"
+                return
+            if self.bounded and self.budget.expired():
+                self.outcome = "timeout"
+                return
+            doist.enter()
+            doist.timer.start()
+            while doist.deeds:
+                if self.budget.cancel.requested:
+                    self.outcome = "interrupted"
+                    return
+                if self.bounded and self.budget.expired():
+                    self.outcome = "timeout"
+                    return
+                if legacy_deadline is not None and time.monotonic() >= legacy_deadline:
+                    self.outcome = "finished"
+                    return
+                doist.recur()
+                while not doist.timer.expired:
+                    time.sleep(max(0.0, min(doist.timer.remaining, LEGACY_TOCK)))
+                doist.timer.restart()
+            self.outcome = "finished"
+        except BaseException as exc:
+            self.raised = exc
+            raise
+        finally:
+            self._close_all(doist)
+
+    def _close_all(self, doist):
+        while doist.deeds:
+            dog, retyme, doer = doist.deeds.pop()
+            try:
+                dog.close()
+            except Exception as ex:  # noqa: BLE001 - every deed is still attempted
+                self.cleanup_failures.append(ex)
+        for doer in doist.doers:
+            if getattr(doer, "done", None) is None:
+                try:
+                    doer.done = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+class _InputGate:
+    """Legacy input adaptation for one dispatch window (W-16 b).
+
+    builtins.input and getpass.getpass are bound, on the main thread of the
+    installing invocation only, to bounded readers. A read is interruptible
+    by SIGINT only while it is in progress (``waiting``), so the raising
+    path can never reach a commit; the deadline is checked inside the read
+    loop with select(), never by a timer. Ordinary input receives the
+    invocation deadline only when the invocation is bounded (human #800 H2);
+    a secret read is always bounded. EOF without cancellation at a required
+    input is INPUT_REQUIRED/8; cancellation is 130; deadline is 7. An empty
+    line is returned as such (defaults keep working). Other threads and
+    callers outside the window keep the original functions."""
+
+    def __init__(self, budget, *, bounded):
+        self.budget = budget
+        self.bounded = bounded
+        self.waiting = False
+        self._main = threading.current_thread()
+        self._orig_input = None
+        self._orig_getpass = None
+
+    def __enter__(self):
+        import builtins
+        import getpass
+        self._orig_input = builtins.input
+        self._orig_getpass = getpass.getpass
+        builtins.input = self._input
+        getpass.getpass = self._getpass
+        return self
+
+    def __exit__(self, *exc):
+        import builtins
+        import getpass
+        if builtins.input is self._input:
+            builtins.input = self._orig_input
+        if getpass.getpass is self._getpass:
+            getpass.getpass = self._orig_getpass
+        self.waiting = False
+        return False
+
+    def _mine(self):
+        return threading.current_thread() is self._main
+
+    def _deadline(self, *, secret):
+        if self.bounded:
+            return self.budget.deadline
+        if secret:
+            from .common.existing import DEFAULT_PROMPT_SECONDS
+            return time.monotonic() + DEFAULT_PROMPT_SECONDS
+        return None
+
+    def _input(self, prompt=""):
+        if not self._mine():
+            return self._orig_input(prompt)
+        return self._read(str(prompt), secret=False)
+
+    def _getpass(self, prompt="Password: ", stream=None):
+        if not self._mine():
+            return self._orig_getpass(prompt, stream)
+        return self._read(str(prompt), secret=True)
+
+    def _read(self, prompt, *, secret):
+        import select
+        if self.budget.cancel.requested:
+            raise errors.interrupted_error()
+        deadline = self._deadline(secret=secret)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise errors.timeout_error("SECRET_READ_TIMEOUT" if secret else "OPERATION_TIMEOUT")
+        try:
+            fd = sys.stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        if fd is None:
+            raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                  "input is required and no bounded reader is available here")
+        if secret:
+            from .common.existing import _read_secret
+            try:
+                self.waiting = True
+                try:
+                    value = _read_secret(prompt, deadline if deadline is not None else time.monotonic() + 3600, fd=fd)
+                finally:
+                    self.waiting = False
+            except KeyboardInterrupt:
+                raise errors.interrupted_error() from None
+            except TimeoutError:
+                raise errors.timeout_error("SECRET_READ_TIMEOUT") from None
+            if value is None or value == "":
+                raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                      "a passcode is required", argument="--passcode")
+            return value
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        buf = bytearray()
+        try:
+            self.waiting = True
+            try:
+                while True:
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise errors.timeout_error()
+                    ready, _, _ = select.select([fd], [], [], 0.5 if remaining is None else min(remaining, 0.5))
+                    if not ready:
+                        continue
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        if self.budget.cancel.requested:
+                            raise errors.interrupted_error()
+                        raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                              "input is required but the input stream ended")
+                    buf.extend(chunk)
+                    if b"\n" in buf:
+                        line, _, _ = bytes(buf).partition(b"\n")
+                        return line.rstrip(b"\r").decode("utf-8", "replace")
+            finally:
+                self.waiting = False
+        except KeyboardInterrupt:
+            raise errors.interrupted_error() from None
+
+
+class _GatedSigintObserver:
+    """SIGINT sets the invocation's cancellation flag; it raises
+    KeyboardInterrupt only while an input read is in progress, so the
+    legacy loop (and every commit inside it) is never interrupted
+    asynchronously (ADR-005 §3, W-16 b). Main thread only; restored on exit."""
+
+    def __init__(self, cancel, gate):
+        self.cancel = cancel
+        self.gate = gate
         self._previous = None
 
     def __enter__(self):
@@ -121,76 +322,52 @@ class _SigintObserver:
         return False
 
     def _handle(self, signum, frame):
-        self.seen = True
-        raise KeyboardInterrupt
+        self.cancel.mark()
+        if self.gate.waiting:
+            raise KeyboardInterrupt
 
 
-LEGACY_TOCK = 0.03125
+def _normalize_legacy(run, primary, late):
+    """Decide the reported outcome of a legacy dispatch (W-16 c/d).
 
-
-def _run_legacy(doers, *, budget, bounded):
-    """Run legacy doers the way directing.runController does (real time, the
-    same tock) inside an owned loop: cancellation and, when bounded, the
-    remaining budget are checked between recurrences only, so a commit in
-    progress is never interrupted (ADR-005 §3). Every doer is exited before
-    returning. Returns "finished", "interrupted" or "timeout"."""
-    from hio.base import doing
-    doist = doing.Doist(tock=LEGACY_TOCK, real=True)
-    doist.doers = list(doers or [])
-    try:
-        doist.enter()
-        doist.timer.start()
-        while doist.deeds:
-            if budget.cancel.requested:
-                return "interrupted"
-            if bounded and budget.expired():
-                return "timeout"
-            doist.recur()
-            while not doist.timer.expired:
-                time.sleep(max(0.0, min(doist.timer.remaining, LEGACY_TOCK)))
-            doist.timer.restart()
-        return "finished"
-    finally:
-        while doist.deeds:
-            doist.exit()
-
-
-class _LegacyWatchdog:
-    """Ends a legacy handler at the invocation deadline by delivering SIGINT
-    to the main thread (the P1 observer turns it into KeyboardInterrupt, or
-    records it when hio swallows it). Only armed for an explicit timeout.
-    Disarmed and joined before the observer is removed, so no late SIGINT
-    escapes the dispatch window."""
-
-    def __init__(self, budget, *, armed):
-        self.budget = budget
-        self.armed = armed and threading.current_thread() is threading.main_thread()
-        self.fired = False
-        self._done = False
-        self._gate = threading.Lock()
-        self._timer = None
-
-    def _fire(self):
-        with self._gate:
-            if self._done:
-                return
-            self.fired = True
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-
-    def __enter__(self):
-        if self.armed:
-            self._timer = threading.Timer(max(0.0, self.budget.remaining()), self._fire)
-            self._timer.daemon = True
-            self._timer.start()
-        return self
-
-    def __exit__(self, *exc):
-        if self._timer is not None:
-            with self._gate:
-                self._done = True
-            self._timer.cancel()
-            self._timer.join()
-        return False
+    A stop recorded by the owned loop (timeout/interrupted) is authoritative
+    over a normal return, an empty outer doer list and any exception raised
+    afterwards by the leaf's own cleanup. Once legacy execution has started,
+    an interruption or timeout reports local/network effects as unknown.
+    Deed-close failures and post-stop exceptions are cleanup failures:
+    appended as a redacted CLEANUP_FAILED warning with cleanup=failed and
+    retryable=False; apparent completion with such a failure is internal/1.
+    Returns a KliError, or None for success."""
+    from dataclasses import replace
+    if primary is None:
+        if run.outcome == "timeout":
+            primary = errors.timeout_error()
+        elif run.outcome == "interrupted" or run.budget.cancel.requested:
+            primary = errors.interrupted_error()
+    cleanup_failed = bool(run.cleanup_failures)
+    if late is not None:
+        if run.outcome in ("timeout", "interrupted") or run.raised is not None or primary is not None:
+            cleanup_failed = True       # the stop/primary was already recorded; this is the leaf's teardown
+        elif isinstance(late, SystemExit):
+            primary = errors.internal_error()   # ADR-001 §4: a legacy SystemExit is not proof of success
+        else:
+            primary = errors.internal_error()
+    if primary is not None and run.started:
+        obs = primary.observation
+        if obs.local == "unchanged" and obs.network == "not-started":
+            obs = replace(obs, local="unknown", network="unknown")
+        if obs.cleanup == "unknown" and not cleanup_failed:
+            obs = replace(obs, cleanup="complete")
+        primary = primary.with_observation(obs)
+    if cleanup_failed:
+        warning = {"code": "CLEANUP_FAILED", "message": "a resource did not close cleanly; inspect before retrying"}
+        if primary is None:
+            return errors.internal_error("CLEANUP_FAILED",
+                                         observation=replace(errors.UNKNOWN_OBSERVATION, cleanup="failed"),
+                                         warnings=(warning,))
+        return primary.with_observation(replace(primary.observation, cleanup="failed"), retryable=False,
+                                        warnings=primary.warnings + (warning,))
+    return primary
 
 
 def _debug_diagnostics(renderer, exc):
@@ -241,9 +418,15 @@ def _admit(renderer, lexed, flags, budget):
     interactive = not flags.non_interactive and sys.stdin.isatty()
     guard_passcode_applicability(profile.name, profile.base, passcode_selected=passcode is not None,
                                  creating=profile.mode == "create", interactive=interactive)
-    if profile.rotation_guard:
-        _rotation_precheck(renderer, profile, getattr(pre, "alias", None))
     lease = acquire_lease(profile, budget=budget, lock_timeout=flags.lock_timeout)
+    if profile.rotation_guard:
+        # ADR-005 lines 243-244: revalidate after the move to the exclusive lease, before any writable access.
+        try:
+            _rotation_precheck(renderer, profile, getattr(pre, "alias", None))
+        except BaseException:
+            if lease is not None:
+                lease.release()
+            raise
     from .common import existing
     existing.set_invocation_budget(budget)   # legacy prompts (existingHby/setupHby) share the budget
     return profile, passcode, lease
@@ -331,37 +514,29 @@ def _dispatch_legacy(renderer, lexed, flags):
 
         if flags.explicit_timeout and budget.expired():
             return renderer.error(errors.timeout_error())   # admission/input/lock consumed the budget
-        own_loop = profile is not None and profile.own_loop
-        from .services.runtime import sigint_observer
-        # ADR-005 §3: SIGINT during the handler and its commits only sets the flag; the owned loop below
-        # polls it between recurrences (never inside a commit). A handler that runs its own nested loop
-        # (witness start) cannot be polled: it keeps the P1 raising observer and the deadline watchdog,
-        # documented as the own_loop exception (W-15 E1).
-        observer = _SigintObserver() if own_loop else sigint_observer(budget.cancel)
-        with observer, _LegacyWatchdog(budget, armed=flags.explicit_timeout and own_loop) as watchdog:
+        run = LegacyRun(budget, bounded=flags.explicit_timeout)
+        if profile is not None and profile.own_loop:
+            args._kli_witness_runner = run.runner      # W-16 choice A: the leaf's nested loop is ours
+        gate = _InputGate(budget, bounded=flags.explicit_timeout)
+        primary = None
+        late = None
+        with _GatedSigintObserver(budget.cancel, gate), gate:
             try:
                 doers = args.handler(args)
-                outcome = _run_legacy(doers, budget=budget, bounded=flags.explicit_timeout)
+                if run.outcome is None and run.raised is None:
+                    run.runner(doers, 0.0)
             except KeyboardInterrupt:
-                if watchdog.fired:
-                    return renderer.error(errors.timeout_error())
-                return renderer.error(errors.interrupted_error())
+                primary = errors.interrupted_error()
             except errors.KliError as error:
-                return renderer.error(error)
+                primary = error
             except SystemExit as leave:
-                # ADR-001 §4: a legacy SystemExit (even code 0) is not proof of success.
                 _debug_diagnostics(renderer, leave)
-                return renderer.error(errors.internal_error())
+                late = leave
             except Exception as exc:  # noqa: BLE001 - central boundary, never re-raised
                 _debug_diagnostics(renderer, exc)
-                return renderer.error(errors.internal_error())
-            if watchdog.fired or outcome == "timeout":
-                return renderer.error(errors.timeout_error())
-            if budget.cancel.requested or getattr(observer, "seen", False) or outcome == "interrupted":
-                return renderer.error(errors.interrupted_error())
-        if flags.explicit_timeout and budget.expired():
-            return renderer.error(errors.timeout_error())
-        return 0
+                late = exc
+        result = _normalize_legacy(run, primary, late)
+        return renderer.error(result) if result is not None else 0
     finally:
         from .common import existing
         existing.set_invocation_budget(None)
