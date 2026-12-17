@@ -39,7 +39,11 @@
     "unencrypted_to_encrypted_existing_store": "gated LC-ENC/H-12",
     "next_keys_in_output": "committed digests only; no unrevealed public keys",
     "v2_identifier_registry": "gated H-8; no silent downgrade",
-    "race_safe_no_create": "requires H-6e / H-13 approved hook"
+    "race_safe_no_create": "requires H-6e / H-13 approved hook",
+    "rotation_replay_without_H5": "retain current rotate; warn accepted next count may differ; no standalone blanket refusal",
+    "rotation_digest_mismatch": "INVALID_STATE/5 may ship independently",
+    "H5_acceptance": "failed rotate; different-count retry accepted by KEL; further rotate succeeds; never delete committed keys; no override",
+    "Habery_readonly_candidate": "False retains writable behavior; no-write skips only when True"
   },
   "human_reserved": [
     "v1 preview/token and inherited exit10 freeze",
@@ -97,7 +101,7 @@
     {
       "snapshot": "work-packets/W-3/P2-execution.md",
       "published": "/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-3-P2-execution.md",
-      "sha256": "943d6f4b16d67ce8b109c73c84313404af9bb0e48f5c2acd007f408379dce99e"
+      "sha256": "4f5a07cc2db07768cd83cda8d78ad2c55c126bd3958c71eef4c7e8f02e76fbba"
     },
     {
       "snapshot": "work-packets/W-3/P3-discovery-planning.md",
@@ -109,5 +113,13 @@
   "approval": {
     "reviewer": null,
     "human": null
-  }
+  },
+  "corrections": [
+    {
+      "review_base": "271ff11739b61a5e840989514fe4dbe7f7e995e2",
+      "finding": "M1 plus m1",
+      "snapshot": "advisories/W-3-Q5-clarification.md",
+      "sha256": "011355b35d959fd07f9138aa4bae9c50d7dae7d78e8eb63c2842da2ebdfbd984"
+    }
+  ]
 }

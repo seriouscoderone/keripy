@@ -10,6 +10,8 @@
 
 ## Context
 
+Revision evidence: [W-3/Q5 clarification](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q5-clarification.md) records the M1 availability correction and readonly-default scope; the original hashed memos are unchanged.
+
 Consulted evidence snapshots: [Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q1-response.md), [Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q2-response.md). The safety manifest records their SHA-256 values. Advisor reproduction claims are attributed to those memos; the architect checked the cited sources and the independent W-2 HIO probes, but does not claim to have executed the W-3 CLI/LMDB reproduction suites.
 
 
@@ -112,11 +114,18 @@ do not bind a changing receipt count to the token; rollback eligibility includes
 its observed receipt state and escrow selection binds the selected key set.
 
 Before planning or executing rotation, verify digests of stored next public keys
-match the accepted KEL next commitments, without disclosing those keys. Refuse
-any unexpected replay `pubs` row at `riKey(pre, sits.nxt.ridx + 1)` with
-`INVALID_STATE`/5 pending library-owned repair (H-5). Equal key counts alone do
-not prove every requested algorithm/curve/generation policy agrees. The CLI
-detects and refuses; it does not edit private key rows.
+match the accepted KEL next commitments, without disclosing those keys. Digest
+mismatch may independently refuse with `INVALID_STATE`/5. A leftover replay
+`pubs` row at `riKey(pre, sits.nxt.ridx + 1)` is different: until approved H-5
+repair ships, do not refuse rotation solely for its presence. Keep current rotate
+available, including after compromise, and issue a fixed public warning that the
+accepted next-key count may differ from the requested count. Do not repair private
+rows or automatically retry. Blanket replay-residue refusal must not ship alone;
+any stronger guard ships only with the approved repair. No emergency override.
+H-5 must demonstrate a failed rotate followed by a different-count retry whose
+accepted KEL commits the requested count, then a further successful rotation.
+Repair must never delete keys the KEL has committed to. This availability gate
+corrects the original W-3 policy (review M1 and advisor board176).
 
 Display-only aliases are outside `plan` and cannot redirect its AID targets.
 Public parameters include any input whose meaning changes the operation, such

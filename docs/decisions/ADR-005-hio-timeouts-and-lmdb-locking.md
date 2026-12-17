@@ -10,6 +10,8 @@
 
 ## Context
 
+Revision evidence: [W-3/Q5 clarification](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q5-clarification.md) records the M1 availability correction and readonly-default scope; the original hashed memos are unchanged.
+
 Consulted evidence snapshots: [Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q1-response.md), [Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q2-response.md), [Q3](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-3-Q3-response.md). The safety manifest records their SHA-256 values. Advisor reproduction claims are attributed to those memos; the architect checked the cited sources and the independent W-2 HIO probes, but does not claim to have executed the W-3 CLI/LMDB reproduction suites.
 
 
@@ -107,10 +109,13 @@ one escrow processing pass can accept/remove records and is a write, never a rea
 Before planning or executing rotation, readonly integrity checks verify stored `sits.nxt.pubs` against the accepted
 KEL's next-key digests using the commitment's digest codes/order, and inspect `pubs` at `riKey(pre, sits.nxt.ridx + 1)`
 for residue ([keeping.py:1713-1720](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/keeping.py:1713)).
-Mismatch or **any** leftover replay row is `INVALID_STATE`/5 before writable access. This v1 policy is narrower than
-Q1's equal-count exception: equal count alone does not prove algorithm/curve/generation-policy equivalence. Safe output
-may report residue count and committed digests, never stored future public keys. Do not repair private rows or
-automatically retry; continuation/repair needs its own human-approved policy and library candidate.
+A digest mismatch may independently return `INVALID_STATE`/5 before writable access. Do not apply that refusal merely
+because a replay row exists. Until approved H-5 repair ships, keep current rotate available and emit a fixed public
+warning that the accepted next-key count may differ from the requested count. Blanket residue refusal alone would
+remove the current replay recovery path, including after compromise; any stronger guard must ship with the repair.
+Safe output may report residue count and committed digests, never stored future public keys. No private-row repair,
+automatic retry or emergency override. H-5 evidence must fail a rotate, retry with a different next-key count, verify
+that the accepted KEL commits that count, and then rotate again successfully. Never delete KEL-committed keys.
 
 ### 3. Resource ownership and cleanup that continues after errors
 
@@ -303,4 +308,4 @@ implementation packets.
 4. T4: Real readonly writes fail. Stable-path/reuse avoids chmod; preflight-to-open disappearance demonstrates the existing limitation, and full no-create claims stay gated on LC-RO race tests. Include config/OOBI/signator and failed injected-open cleanup, missing/migrating/damaged stores, and separate coordination metadata from cryptographic data.
 5. T6: Two processes targeting equivalent keystore paths serialize or return6; independent keystores proceed. Test contention0, deadlines, cancellation, permissions, symlink/inode replacement, process death and persistent lockfile reuse before any writable open.
 6. T6/T7: Concurrent readers use no exclusive lease; cross-store coherence is proved or not claimed. Catalog features reflect implemented hooks/platforms, not the proposed H6 coverage.
-7. T8/T9: Require next-key digest consistency and refuse any replay residue without exposing next public keys; count/algorithm mismatch cases remain write-free. Receipt/ctel/ccrd/once tests distinguish accepted state, write effects and delivery under actual policy. No library change or live-witness success is asserted here.
+7. T8/T9: Next-key digest mismatch may refuse independently without exposing next public keys. Until approved H-5, leftover replay rows alone must not block current rotate; test the public count-mismatch warning. H-5 must prove different-count retry, accepted requested count and a further successful rotate without deleting KEL-committed keys; no emergency override. Receipt/ctel/ccrd/once tests distinguish accepted state, effects and delivery. No runtime/library change is asserted here.
