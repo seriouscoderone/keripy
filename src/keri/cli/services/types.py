@@ -163,3 +163,144 @@ class ServiceOutcome:
             object.__setattr__(self, "value", freeze(self.value))
         object.__setattr__(self, "public_warnings",
                            tuple(_freeze_warning(w) for w in self.public_warnings))
+
+
+# ---------------------------------------------------------------------------
+# P2 additions (ADR-005/006 §2, ADR-008 Decision A). The four P1 types above
+# are frozen; everything below is appended by W-6.
+# ---------------------------------------------------------------------------
+
+import threading as _threading
+from collections.abc import Callable
+from enum import Enum
+
+_HEX_RE = re.compile(r"^[0-9a-f]{8,128}$")
+
+
+class Cancellation:
+    """Caller-owned cooperative cancellation observation. Mutable by design:
+    observers mark it, runners poll it. Never raises into library commits."""
+
+    __slots__ = ("_event",)
+
+    def __init__(self):
+        self._event = _threading.Event()
+
+    def mark(self):
+        self._event.set()
+
+    @property
+    def requested(self):
+        return self._event.is_set()
+
+    def __repr__(self):
+        return f"Cancellation(requested={self.requested})"
+
+
+@dataclass(frozen=True)
+class ExecutionBudget:
+    """One immutable monotonic start/deadline plus the cancellation observation.
+    Passing a budget through loaders and execution never resets it."""
+    started: float
+    deadline: float
+    cancel: Cancellation
+
+    def __post_init__(self):
+        _finite("started", self.started)
+        _finite("deadline", self.deadline)
+        if self.deadline < self.started:
+            raise ValueError("deadline must be >= started")
+        if not isinstance(self.cancel, Cancellation):
+            raise TypeError("cancel must be a Cancellation")
+
+    def remaining(self, now=None):
+        import time
+        now = time.monotonic() if now is None else now
+        return self.deadline - now
+
+    def expired(self, now=None):
+        return self.remaining(now) <= 0
+
+
+class AccessMode(str, Enum):
+    READ = "read"
+    WRITE = "write"
+
+
+@dataclass(frozen=True)
+class ResourceClaim:
+    """One physical resource the operation declares before any constructor
+    runs: kind (ks/db/cf/reg/not/mbx/keystore), resolved path, access mode and
+    the canonical lock identity digest (hex)."""
+    kind: str
+    path: str
+    mode: AccessMode
+    identity: str
+
+    def __post_init__(self):
+        if not isinstance(self.kind, str) or not self.kind:
+            raise ValueError("kind must be a nonempty string")
+        if not isinstance(self.path, str) or not self.path:
+            raise ValueError("path must be a nonempty string")
+        if not isinstance(self.mode, AccessMode):
+            raise TypeError("mode must be an AccessMode")
+        if not isinstance(self.identity, str) or not _HEX_RE.match(self.identity):
+            raise ValueError("identity must be a lowercase hex digest")
+
+
+@dataclass(frozen=True)
+class AccessProfile:
+    """Deduplicated, globally ordered claim set. Exclusive (WRITE) wins over
+    shared (READ) for the same identity; order is by identity bytes so every
+    process acquires in the same order."""
+    claims: tuple = ()
+    supported: bool = True
+    reason: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.supported, bool):
+            raise TypeError("supported must be a bool")
+        if not self.supported and not self.reason:
+            raise ValueError("an unsupported profile must carry a public reason")
+        _opt_str("reason", self.reason)
+        merged = {}
+        for claim in self.claims:
+            if not isinstance(claim, ResourceClaim):
+                raise TypeError("claims must be ResourceClaim instances")
+            prior = merged.get(claim.identity)
+            if prior is None or (prior.mode is AccessMode.READ and claim.mode is AccessMode.WRITE):
+                merged[claim.identity] = claim
+        ordered = tuple(merged[key] for key in sorted(merged, key=lambda k: k.encode("ascii")))
+        object.__setattr__(self, "claims", ordered)
+
+
+@dataclass(frozen=True)
+class OperationRequest:
+    """Base of operation-specific frozen request types (ADR-006 §2)."""
+    operation: str
+
+    def __post_init__(self):
+        if not isinstance(self.operation, str) or not self.operation:
+            raise ValueError("operation must be a nonempty string")
+
+
+@dataclass(frozen=True)
+class Operation:
+    """Side-effect-free operation specification: typed request, declared
+    access, lazy root-doer factory and the goal check. Construction opens
+    nothing; the runner calls factory(scope) only after admission."""
+    request: OperationRequest
+    access: AccessProfile
+    factory: Callable
+    finish: Callable
+    planner: Callable | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.request, OperationRequest):
+            raise TypeError("request must be an OperationRequest")
+        if not isinstance(self.access, AccessProfile):
+            raise TypeError("access must be an AccessProfile")
+        if not callable(self.factory) or not callable(self.finish):
+            raise TypeError("factory and finish must be callable")
+        if self.planner is not None and not callable(self.planner):
+            raise TypeError("planner must be callable or None")
