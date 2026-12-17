@@ -41,7 +41,7 @@ def printIdentifier(hby, pre, label="Identifier"):
 
         if isinstance(hab, GroupHab):
             print("Group Identifier")
-            sys.stdout.write(f"    Local Indentifier:  {hab.mhab.pre} ")
+            sys.stdout.write(f"    Local Identifier:  {hab.mhab.pre} ")
             if hab.accepted:
                 print(f"{Colors.OKGREEN}{Symbols.CHECKMARK} Fully Signed{Colors.ENDC}")
             else:
@@ -61,7 +61,7 @@ def printIdentifier(hby, pre, label="Identifier"):
 
         if isinstance(hab, GroupHab):
             print("Group Identifier")
-            sys.stdout.write(f"    Local Indentifier:  {hab.mhab.pre} ")
+            sys.stdout.write(f"    Local Identifier:  {hab.mhab.pre} ")
             if hab.accepted:
                 print(f"{Colors.OKGREEN}{Symbols.CHECKMARK} Anchored{Colors.ENDC}")
             else:
