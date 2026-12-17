@@ -1319,7 +1319,7 @@ def test_a7_secret_read_in_the_gate_uses_the_invocation_deadline(monkeypatch):
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     monkeypatch.setattr(os, "isatty", lambda fd: True)
     monkeypatch.setattr("keri.cli.common.existing._read_secret",
-                        lambda prompt, deadline, fd=0, now=None: ("deadline", deadline))
+                        lambda prompt, deadline, fd=0, now=None, **kw: ("deadline", deadline))
     budget = _budget(7)
     with kli._InputGate(budget, bounded=False):
         tag, deadline = getpass.getpass("Passcode: ")
@@ -1335,7 +1335,7 @@ def test_a8_nested_admission_restores_the_outer_invocation_budget(heads, capsys,
     try:
         _patch_status_handler(monkeypatch, lambda args: [])
         assert kli.main(["status", "--name", "x13"]) == 0
-        assert existing._INVOCATION_BUDGET is outer
+        assert existing.get_invocation_budget() is outer
     finally:
         existing.set_invocation_budget(None)
 
@@ -1441,7 +1441,7 @@ def test_rv_m3b_deadline_that_passes_during_a_secret_read_is_seen_before_it_is_r
     clock = {"now": _time.monotonic()}
     monkeypatch.setattr(kli.time, "monotonic", lambda: clock["now"])
 
-    def read_then_expire(prompt, deadline, fd=0, now=None):
+    def read_then_expire(prompt, deadline, fd=0, now=None, **kw):
         clock["now"] = deadline + 1.0            # the deadline passes as the read completes
         return "s3cret"
     monkeypatch.setattr("keri.cli.common.existing._read_secret", read_then_expire)
@@ -1470,3 +1470,105 @@ def test_rv_mn2_piped_secret_reads_keep_the_remainder_for_the_next_prompt(monkey
     with kli._InputGate(_budget(), bounded=False):
         assert getpass.getpass("Passcode: ") == "p4ss"
         assert builtins.input("Alias? ") == "alias"
+
+
+# ---- attempt 5 (architect #991/#992/#993/#996, advisor #1006) ----
+
+def test_a9_finished_run_then_a_typed_leaf_close_error_is_cleanup_failed():
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started, run.outcome = True, "finished"
+    close_error = errors.KliError("KEYSTORE_UNREADABLE", errors.Category.CONFLICT, "close went wrong")
+    err = kli._normalize_legacy(run, close_error, None)          # dispatch caught the close KliError as primary
+    assert err.code == "CLEANUP_FAILED" and err.exit_code == 1
+    assert err.observation.cleanup == "failed" and err.retryable is False
+
+
+def test_a10_failed_entry_closes_the_owners_that_never_entered(heads):
+    """Architect #992/advisor #998: Doist.enter() raises on the second doer; the Reger before it and the
+    tcp server after it are both closed, and the runner's exception is recorded."""
+    from hio.base import doing
+    from hio.core.tcp import serving as tcp_serving
+    from keri.db.basing import BaserDoer
+    from keri.vdr import eventing as viring
+    reger = viring.Reger(name="fe", temp=True, reopen=True)
+    tcp = tcp_serving.Server(host="127.0.0.1", port=0)
+    tcp.reopen()
+
+    class BadEnter(doing.Doer):
+        def enter(self, **kwa):
+            raise RuntimeError("bind failed")
+    run = kli.LegacyRun(_budget(), bounded=False)
+    with pytest.raises(RuntimeError):
+        run.runner([BaserDoer(baser=reger), BadEnter(), tcp_serving.ServerDoer(server=tcp)], expire=0.0)
+    assert reger.opened is False and tcp.opened is False
+    assert isinstance(run.raised, RuntimeError)
+
+
+def test_a11_overlapping_gates_on_two_threads_restore_the_original_functions():
+    """Architect #993: A-enter, B-enter, A-exit, B-exit leaves no stale wrapper."""
+    import builtins, getpass, threading
+    orig_in, orig_gp = builtins.input, getpass.getpass
+    steps = {name: threading.Event() for name in ("a_in", "b_in", "a_out", "b_out")}
+    failures = []
+
+    def worker(name, enter_after, exit_after, done):
+        try:
+            if enter_after:
+                steps[enter_after].wait(5)
+            gate = kli._InputGate(_budget(), bounded=False)
+            gate.__enter__()
+            steps[name + "_in"].set()
+            if exit_after:
+                steps[exit_after].wait(5)
+            gate.__exit__(None, None, None)
+            steps[name + "_out"].set()
+        except Exception as ex:  # noqa: BLE001
+            failures.append(ex)
+    a = threading.Thread(target=worker, args=("a", None, "b_in", None))
+    b = threading.Thread(target=worker, args=("b", "a_in", "a_out", None))
+    a.start()
+    b.start()
+    a.join(10)
+    b.join(10)
+    assert not failures and builtins.input is orig_in and getpass.getpass is orig_gp
+
+
+def test_a12_threads_without_a_gate_keep_the_original_functions_while_a_gate_is_active(monkeypatch):
+    import builtins, threading
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "original")
+    seen = []
+    with kli._InputGate(_budget(), bounded=False):
+        t = threading.Thread(target=lambda: seen.append(builtins.input("x")))
+        t.start()
+        t.join(5)
+    assert seen == ["original"]
+
+
+def test_a13_sigint_marks_only_the_main_thread_invocation_and_a_worker_polls_its_own_token(monkeypatch):
+    """Architect #1004/advisor #1006: Ctrl-C reaches the main-thread invocation only; a worker gate idle in
+    input() is ended by its own caller's token, and that token is untouched by the signal."""
+    import builtins, signal, threading
+    r, w = os.pipe()
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    main_budget, worker_budget = _budget(), _budget()
+    result = {}
+
+    def worker():
+        with kli._InputGate(worker_budget, bounded=False):
+            try:
+                builtins.input("w? ")
+            except errors.KliError as ex:
+                result["code"] = ex.code
+    gate = kli._InputGate(main_budget, bounded=False)
+    with kli._GatedSigintObserver(main_budget.cancel, gate), gate:
+        t = threading.Thread(target=worker)
+        t.start()
+        _time.sleep(0.3)
+        os.kill(os.getpid(), signal.SIGINT)          # main thread is not waiting: flag-only
+        _time.sleep(0.3)
+        assert main_budget.cancel.requested and not worker_budget.cancel.requested
+        assert t.is_alive()
+        worker_budget.cancel.mark()
+        t.join(5)
+    os.close(w)
+    assert result == {"code": "INTERRUPTED"}

@@ -627,8 +627,8 @@ def terminal(monkeypatch):
     master, slave = pty.openpty()
     monkeypatch.setattr(existing, "_stdin_is_tty", lambda: True)
     real = existing._read_secret
-    monkeypatch.setattr(existing, "_read_secret", lambda prompt, deadline, fd=0, now=None:
-                        real(prompt, deadline, fd=slave, now=now))
+    monkeypatch.setattr(existing, "_read_secret", lambda prompt, deadline, fd=0, now=None, **kw:
+                        real(prompt, deadline, fd=slave, now=now, **kw))
     yield master
     for fd in (master, slave):
         try:
@@ -872,3 +872,46 @@ def test_existing_hby_close_failure_does_not_mask_the_body_error(roots, monkeypa
             pass
     assert info.value.code == "CLEANUP_FAILED" and info.value.exit_code == 1
     assert info.value.observation.cleanup == "failed" and info.value.retryable is False
+
+
+def test_prompt_idle_terminal_observes_a_caller_cancellation_without_any_signal(terminal):
+    """Architect #996: the terminal reader polls the caller's token on every wakeup, so an idle
+    secret read ends with INTERRUPTED when the caller cancels, with no signal and before the deadline."""
+    budget = sruntime.begin_budget(RunPolicy(timeout_s=10))
+    threading.Timer(0.3, budget.cancel.mark).start()
+    start = _time.monotonic()
+    with pytest.raises(errors.KliError) as info:
+        existing._prompt("Passcode: ", budget)
+    assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130
+    assert _time.monotonic() - start < 3.0
+
+
+def test_prompt_cancel_that_lands_as_the_secret_read_completes_is_seen_before_it_is_returned(terminal, monkeypatch):
+    """Architect #996: the same cancel/deadline check runs after the read as before it."""
+    budget = sruntime.begin_budget(RunPolicy(timeout_s=10))
+    real = existing._read_secret
+
+    def read_then_cancel(prompt, deadline, **kw):
+        value = real(prompt, deadline, **kw)
+        budget.cancel.mark()
+        return value
+    monkeypatch.setattr(existing, "_read_secret", read_then_cancel)
+    type_later(terminal, PASSCODE + "\n", 0.1)
+    with pytest.raises(errors.KliError) as info:
+        existing._prompt("Passcode: ", budget)
+    assert info.value.code == "INTERRUPTED" and PASSCODE not in str(info.value)
+
+
+def test_invocation_budget_is_thread_local_and_unset_on_other_threads():
+    """Architect #993: one invocation's budget is never visible to another thread's caller."""
+    budget = sruntime.begin_budget(RunPolicy(timeout_s=10))
+    seen = []
+    existing.set_invocation_budget(budget)
+    try:
+        assert existing.get_invocation_budget() is budget
+        worker = threading.Thread(target=lambda: seen.append(existing.get_invocation_budget()))
+        worker.start()
+        worker.join()
+    finally:
+        existing.set_invocation_budget(None)
+    assert seen == [None] and existing.get_invocation_budget() is None

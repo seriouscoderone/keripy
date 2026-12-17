@@ -122,6 +122,7 @@ class LegacyRun:
         self.raised = None           # exception that left recur()/enter()
         self.cleanup_failures = []   # exceptions raised by deed closes
         self.started = False
+        self._entered_doers = []
 
     def runner(self, doers, expire=0.0):
         from hio.base import doing
@@ -129,6 +130,7 @@ class LegacyRun:
         doist = doing.Doist(tock=LEGACY_TOCK, real=True)
         doist.doers = list(doers or [])
         legacy_deadline = (time.monotonic() + expire) if expire and expire > 0 else None
+        entered_all = False
         try:
             # A cancel or deadline that already arrived (during admission, the leaf's Keeper probe or
             # Habery open) is honoured before any deed is entered: entering would be new work (server
@@ -136,13 +138,12 @@ class LegacyRun:
             # through their pure-close owners only (advisor W-6/Q2 addendum, architect #957/#967).
             if self.budget.cancel.requested:
                 self.outcome = "interrupted"
-                self._close_unentered(doist.doers)
                 return
             if self.bounded and self.budget.expired():
                 self.outcome = "timeout"
-                self._close_unentered(doist.doers)
                 return
             doist.enter()
+            entered_all = True
             doist.timer.start()
             while doist.deeds:
                 if self.budget.cancel.requested:
@@ -164,6 +165,11 @@ class LegacyRun:
             raise
         finally:
             self._close_all(doist)
+            if not entered_all:
+                # Stopped before entry, or enter() itself raised part-way (architect #992, advisor #998):
+                # owners that never got a deed still hold constructor-opened resources.
+                entered = {id(doer) for _, _, doer in doist.deeds} | {id(d) for d in self._entered_doers}
+                self._close_unentered([d for d in doist.doers if id(d) not in entered])
 
     def _close_unentered(self, doers):
         """Close resources opened before enter() through the only owners whose
@@ -184,6 +190,7 @@ class LegacyRun:
                     self.cleanup_failures.append(ex)
 
     def _close_all(self, doist):
+        self._entered_doers = [doer for _, _, doer in doist.deeds if doer is not None]
         while doist.deeds:
             dog, retyme, doer = doist.deeds.pop()
             if dog is None:          # the (None, None, None) marker Doist.exit itself skips
@@ -212,42 +219,88 @@ class _InputGate:
     a secret read is always bounded. EOF without cancellation at a required
     input is INPUT_REQUIRED/8; cancellation is 130; deadline is 7. An empty
     line is returned as such (defaults keep working). Other threads and
-    callers outside the window keep the original functions."""
+    callers outside the window keep the original functions.
+
+    Overlap and nesting (architect #993/#1005): one process-level dispatcher
+    is installed when the first gate enters and removed when the last one
+    exits, under a lock. It routes a call to the innermost gate of the
+    calling thread and to the original function on any thread without a
+    gate, so overlapping windows on different threads exit in any order
+    without leaving a stale wrapper, and same-thread nesting restores LIFO.
+
+    Cancellation is per invocation (ADR-005, W-16): SIGINT marks only the
+    main-thread invocation's budget (advisor #1006, architect #1004). A gate
+    on a worker thread polls its own caller's token and deadline; Ctrl-C does
+    not reach it and never marks an unrelated token."""
+
+    _lock = threading.Lock()
+    _stacks = {}            # thread ident -> [gate, ...] innermost last
+    _orig_input = None
+    _orig_getpass = None
+    _installed_input = None     # the exact dispatcher objects installed (a classmethod binds afresh per access)
+    _installed_getpass = None
 
     def __init__(self, budget, *, bounded):
         self.budget = budget
         self.bounded = bounded
         self.waiting = False
-        self._main = threading.current_thread()
-        self._orig_input = None
-        self._orig_getpass = None
-        self._installed_input = None      # the exact objects we installed (bound methods are not identical per access)
-        self._installed_getpass = None
+        self._thread = threading.get_ident()
         self._leftover = bytearray()      # bytes read past the first newline, kept for the next prompt
+
+    # -- dispatcher -------------------------------------------------------------------------------
+    @classmethod
+    def _current(cls):
+        stack = cls._stacks.get(threading.get_ident())
+        return stack[-1] if stack else None
+
+    @classmethod
+    def _dispatch_input(cls, prompt=""):
+        gate = cls._current()
+        if gate is None:
+            return cls._orig_input(prompt)
+        return gate._read(str(prompt), secret=False)
+
+    @classmethod
+    def _dispatch_getpass(cls, prompt="Password: ", stream=None):
+        gate = cls._current()
+        if gate is None:
+            return cls._orig_getpass(prompt, stream)
+        return gate._read(str(prompt), secret=True)
 
     def __enter__(self):
         import builtins
         import getpass
-        self._orig_input = builtins.input
-        self._orig_getpass = getpass.getpass
-        self._installed_input = self._input
-        self._installed_getpass = self._getpass
-        builtins.input = self._installed_input
-        getpass.getpass = self._installed_getpass
+        cls = type(self)
+        with cls._lock:
+            if not any(cls._stacks.values()):
+                cls._orig_input = builtins.input
+                cls._orig_getpass = getpass.getpass
+                cls._installed_input = cls._dispatch_input
+                cls._installed_getpass = cls._dispatch_getpass
+                builtins.input = cls._installed_input
+                getpass.getpass = cls._installed_getpass
+            cls._stacks.setdefault(self._thread, []).append(self)
         return self
 
     def __exit__(self, *exc):
         import builtins
         import getpass
-        if builtins.input is self._installed_input:
-            builtins.input = self._orig_input
-        if getpass.getpass is self._installed_getpass:
-            getpass.getpass = self._orig_getpass
+        cls = type(self)
         self.waiting = False
+        with cls._lock:
+            stack = cls._stacks.get(self._thread, [])
+            if self in stack:
+                stack.remove(self)
+            if not stack:
+                cls._stacks.pop(self._thread, None)
+            if not any(cls._stacks.values()):
+                if builtins.input is cls._installed_input:
+                    builtins.input = cls._orig_input
+                if getpass.getpass is cls._installed_getpass:
+                    getpass.getpass = cls._orig_getpass
+                cls._orig_input = cls._orig_getpass = None
+                cls._installed_input = cls._installed_getpass = None
         return False
-
-    def _mine(self):
-        return threading.current_thread() is self._main
 
     def _deadline(self, *, secret):
         # One budget per invocation (ADR-005 §1): a secret read is always bounded by it; an ordinary
@@ -256,15 +309,7 @@ class _InputGate:
             return self.budget.deadline
         return None
 
-    def _input(self, prompt=""):
-        if not self._mine():
-            return self._orig_input(prompt)
-        return self._read(str(prompt), secret=False)
 
-    def _getpass(self, prompt="Password: ", stream=None):
-        if not self._mine():
-            return self._orig_getpass(prompt, stream)
-        return self._read(str(prompt), secret=True)
 
     def _read(self, prompt, *, secret):
         import select
@@ -281,14 +326,14 @@ class _InputGate:
             raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
                                   "input is required and no bounded reader is available here")
         if secret and os.isatty(fd):
-            from .common.existing import _read_secret
+            from .common.existing import _Cancelled, _read_secret
             try:
                 self.waiting = True
                 try:
-                    value = _read_secret(prompt, deadline, fd=fd)
+                    value = _read_secret(prompt, deadline, fd=fd, cancel=self.budget.cancel)
                 finally:
                     self.waiting = False
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, _Cancelled):
                 raise errors.interrupted_error() from None
             except TimeoutError:
                 raise errors.timeout_error("SECRET_READ_TIMEOUT") from None
@@ -418,11 +463,15 @@ def _normalize_legacy(run, primary, late):
         if late is not None and late is not run.raised:
             cleanup_failed = True        # the runner's own exception re-raised through the leaf is not a cleanup failure (reviewer M1)
         primary = recorded
+    elif run.outcome == "finished":
+        # Every doer finished: anything raised after that, typed or not, caught by the dispatcher as a
+        # primary or escaping as late, is the leaf's teardown (reviewer M2, architect #991, W-16 c).
+        if primary is not None or late is not None:
+            cleanup_failed = True
+        primary = None
     elif primary is None:
         if run.budget.cancel.requested:
             primary = errors.interrupted_error()
-        elif late is not None and run.outcome == "finished":
-            cleanup_failed = True        # every doer finished, then the leaf's close raised: CLEANUP_FAILED/1 (reviewer M2, W-16 c)
         elif late is not None:
             primary = errors.internal_error()   # ADR-001 §4: a legacy SystemExit (even 0) is not proof of success
     elif late is not None:
@@ -562,7 +611,7 @@ def _dispatch_legacy(renderer, lexed, flags):
     profile = passcode = None
     budget = start_budget(flags)   # here, so machine-mode guards import no scheduler
     from .common import existing
-    outer_budget = existing._INVOCATION_BUDGET   # restored on exit: a nested invocation never clears its caller's
+    outer_budget = existing.get_invocation_budget()   # restored on exit: a nested invocation never clears its caller's
     try:
         if lexed.leaf is not None and not lexed.help:
             profile, passcode, lease = _admit(renderer, lexed, flags, budget)

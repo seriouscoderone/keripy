@@ -20,14 +20,25 @@ from .errors import PRISTINE_OBSERVATION, UNKNOWN_OBSERVATION, Category, KliErro
 from .secrets import guard_passcode_applicability
 
 
-_INVOCATION_BUDGET = None
+import threading as _threading
+
+_INVOCATION = _threading.local()   # one budget per invocation, per thread (architect #993): never visible to another thread
+
+
+class _Cancelled(Exception):
+    """Raised inside the bounded terminal reader when the caller's token is marked."""
 
 
 def set_invocation_budget(budget):
     """Entry point hook: the budget every prompt of this invocation shares
-    when the legacy caller (existingHby, witness start) passes none."""
-    global _INVOCATION_BUDGET
-    _INVOCATION_BUDGET = budget
+    when the legacy caller (existingHby, witness start) passes none. The
+    value is thread-local; the entry point snapshots and restores it around
+    a nested invocation."""
+    _INVOCATION.budget = budget
+
+
+def get_invocation_budget():
+    return getattr(_INVOCATION, "budget", None)
 
 
 def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, version=None, budget=None):
@@ -53,7 +64,7 @@ def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, vers
             printed and the process is never exited here (ADR-003 §1a).
     """
     if budget is None:
-        budget = _INVOCATION_BUDGET
+        budget = get_invocation_budget()
     # H-12: read the aeid through the readonly path before any writable open.
     if not temp:
         aeid = guard_passcode_applicability(name, base, passcode_selected=bool(bran), interactive=not noPrompt)
@@ -135,13 +146,15 @@ def _stdin_is_tty():
         return False
 
 
-def _read_secret(prompt, deadline, fd=0, now=None):
+def _read_secret(prompt, deadline, fd=0, now=None, cancel=None):
     """Bounded terminal reader (ADR-003 §1a, lines 175-177): echo off, the
     read waits with select() until a line is available or the deadline
     passes, so the deadline never needs a signal and cannot outlive the
     input phase. Returns the line without its newline; None at EOF; raises
-    TimeoutError at the deadline. SIGINT during the wait is left to the
-    installed observer (interrupting: input phases may raise)."""
+    TimeoutError at the deadline and _Cancelled when the caller's token
+    (``cancel``) is marked, polled on every wakeup (architect #996). SIGINT
+    during the wait is left to the installed observer (interrupting: input
+    phases may raise)."""
     import select
     import termios
     now = now or time.monotonic
@@ -154,10 +167,12 @@ def _read_secret(prompt, deadline, fd=0, now=None):
     try:
         buf = bytearray()
         while True:
+            if cancel is not None and cancel.requested:
+                raise _Cancelled
             remaining = deadline - now()
             if remaining <= 0:
                 raise TimeoutError
-            ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.25))
             if not ready:
                 continue
             chunk = os.read(fd, 4096)
@@ -199,14 +214,20 @@ def _prompt(prompt, budget=None):
                        argument="--passcode")
     with interrupting_observer(budget.cancel):
         try:
-            value = _read_secret(prompt, budget.deadline)
-        except KeyboardInterrupt:
+            value = _read_secret(prompt, budget.deadline, cancel=budget.cancel)
+        except (KeyboardInterrupt, _Cancelled):
             raise cli_errors.interrupted_error() from None
         except TimeoutError:
             raise cli_errors.timeout_error("SECRET_READ_TIMEOUT") from None
         except ValueError:
             raise KliError("SECRET_MALFORMED", Category.USAGE, "the secret value is empty or malformed",
                            argument="--passcode") from None
+    # The same check after the read as before it (architect #996): a cancel or deadline that lands as
+    # the read completes is seen before the value is used.
+    if budget.cancel.requested:
+        raise cli_errors.interrupted_error()
+    if budget.expired():
+        raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
     if value is None or value == "":
         raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
                        "the keystore is encrypted; a passcode is required", argument="--passcode")
