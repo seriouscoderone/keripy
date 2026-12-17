@@ -44,12 +44,18 @@ class Parsery:
             required=False,
             default=getenv("KLI_KEYSTORE_BASE", ""),
         )
+        # ADR-003 §1: secrets are resolved at execution (common.secrets), never
+        # captured as parser defaults. KLI_KEYSTORE_PASSCODE still applies as
+        # the environment fallback for this slot; --passcode-file/--passcode-fd
+        # are runtime flags owned by the kli entrypoint (keri.cli.kli), which
+        # resolves them and sets args.bran before the handler runs.
         parser.add_argument(
             "--passcode",
             "-p",
-            help="21 character encryption passcode for keystore (is not saved)",
+            help="21 character encryption passcode for keystore (is not saved); "
+                 "prefer --passcode-file PATH or --passcode-fd N",
             dest="bran",
-            default=getenv("KLI_KEYSTORE_PASSCODE", None),
+            default=None,
         )
 
         return parser

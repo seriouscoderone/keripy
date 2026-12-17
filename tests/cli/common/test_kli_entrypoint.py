@@ -532,11 +532,23 @@ def test_a_nothing_outside_cli_imports_cli():
             assert not (mod.startswith("keri.cli") or (level and mod.startswith("cli"))), path
 
 
-def test_a_services_are_stdlib_only():
+def test_a_services_import_only_stdlib_hio_lmdb_and_keri_libraries():
+    """ADR-006 §1: services never import the CLI adapter (argparse, env,
+    streams, keri.cli.common) or command handlers. Store classes (keri.db,
+    keri.app, keri.core), hio and lmdb are the libraries they orchestrate."""
     import sys as _sys
+    allowed_third_party = {"hio", "lmdb"}
     for path in (SRC / "cli" / "services").glob("*.py"):
         for mod, level in _imports(path):
-            assert level == 0 and mod.split(".")[0] in _sys.stdlib_module_names, (path, mod)
+            top = mod.split(".")[0]
+            if level == 1:                       # sibling service module
+                continue
+            if level >= 2:                       # keri package relative import
+                assert not mod.startswith("cli"), (path, mod)
+                continue
+            assert top in _sys.stdlib_module_names or top in allowed_third_party or top == "keri", (path, mod)
+            assert not mod.startswith("keri.cli"), (path, mod)
+            assert top not in {"argparse", "getpass"}, (path, mod)
 
 
 def test_a_runtime_common_modules_do_not_import_handlers_stores_or_hio():

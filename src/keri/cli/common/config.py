@@ -1,14 +1,41 @@
 # -*- encoding: utf-8 -*-
 """
-keri.app.cli.common.config module
+keri.cli.common.config module
 
+Configuration and anchor-data loading for kli commands. Every handle is
+closed before returning (B10); failures are typed KliError values with
+fixed public templates, and nothing is printed here (ADR-001 §3).
 """
 import json
 from dataclasses import dataclass, asdict
 from json import JSONDecodeError
 from typing import Optional, List
 
-from ...kering import ConfigurationError
+from .errors import Category, KliError
+
+_NOT_FOUND = "the configuration file does not exist"
+_INVALID = "the configuration is not valid JSON for this command"
+
+
+def _not_found(argument=None):
+    return KliError("CONFIG_NOT_FOUND", Category.NOT_FOUND, _NOT_FOUND, argument=argument, resource_type="file",
+                    suggested_action="check the path passed for the configuration or data file")
+
+
+def _invalid(argument=None):
+    return KliError("CONFIG_INVALID", Category.USAGE, _INVALID, argument=argument,
+                    suggested_action="the file or value must hold a JSON document with only the fields this "
+                                     "command accepts")
+
+
+def _read_json(path, argument=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        raise _not_found(argument) from None
+    except (IsADirectoryError, PermissionError, UnicodeDecodeError, JSONDecodeError):
+        raise _invalid(argument) from None
 
 
 @dataclass
@@ -30,11 +57,13 @@ def loadConfig(file: str) -> Config:
         Parameters:
             file (str): file location to load from
     """
-    cfg = None
-    if file != '':
-        with open(file, "r") as f:
-            cfg = Config(**json.loads(f.read()))
-    return cfg
+    if file == '':
+        return None
+    data = _read_json(file, argument="--config")
+    try:
+        return Config(**data)
+    except TypeError:
+        raise _invalid("--config") from None
 
 
 def parseData(data_path):
@@ -42,16 +71,15 @@ def parseData(data_path):
     Load JSON data from data path
 
     Parameters:
-        data_path (str): path to file containing anchor/seal configuration data
+        data_path (str): inline JSON, or @path of a file containing anchor/seal configuration data
     """
-    try:
-        if data_path.startswith("@"):
-            f = open(data_path[1:], "r")
-            data = json.load(f)
-        else:
+    if data_path.startswith("@"):
+        data = _read_json(data_path[1:], argument="--data")
+    else:
+        try:
             data = json.loads(data_path)
-    except json.JSONDecodeError:
-        raise ConfigurationError("data supplied to anchor in a seal must be valid JSON")
+        except JSONDecodeError:
+            raise _invalid("--data") from None
 
     if not isinstance(data, list):
         data = [data]
@@ -68,13 +96,10 @@ def checkRequiredArgs(args, required_args):
         required_args (list): a list of strings of the names of required arguments
     """
     for required_arg in required_args:
-        try:
-            result = getattr(args, required_arg)
-            if result is None:
-                raise ValueError(f"Required arg {required_arg} not present when config file not specified")
-        except AttributeError as e:
-            print("all of", required_args, "must be present if not using a configuration file")
-            raise ValueError(f"Required arg {required_arg} not present when config file not specified") from e
+        if getattr(args, required_arg, None) is None:
+            raise KliError("MISSING_ARGUMENT", Category.USAGE, "a required argument is missing",
+                           argument=required_arg,
+                           suggested_action="supply the argument or a configuration file that provides it")
 
 
 def loadFileOptions(file_path, options_class):
@@ -85,16 +110,8 @@ def loadFileOptions(file_path, options_class):
         file_path (str)      : the path to the configuration file to load
         options_class (class): the type of class to instantiate from the parsed JSON of the file loaded
     """
+    data = _read_json(file_path, argument="--file")
     try:
-        f = open(file_path)
-        config = json.load(f)
-
-        options = options_class(**config)
-    except FileNotFoundError as e:
-        print("config file", file_path, "not found")
-        raise e
-    except JSONDecodeError as e:
-        print("config file", file_path, "not valid JSON")
-        raise e
-
-    return options
+        return options_class(**data)
+    except TypeError:
+        raise _invalid("--file") from None

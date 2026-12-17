@@ -358,3 +358,258 @@ def test_publish_secret_file_reports_post_link_cleanup_failures_without_hiding_p
     assert dict(result)["staging_removed"] is True
     assert (d / "y").read_bytes() == (TOKEN + "\n").encode()
     monkeypatch.setattr(secrets.os, "fsync", real_fsync)
+
+
+# ===========================================================================
+# Adapter section (Task 6): keri.cli.common.secrets, Parsery, existing.py
+# ===========================================================================
+
+import argparse
+import hashlib
+import time as _time
+
+from hio.base import filing
+
+from keri.app import configing, habbing, keeping, notifying, storing
+from keri.cli.common import errors
+from keri.cli.common import secrets as csecrets
+from keri.cli.common import existing, parsing
+from keri.cli.services import runtime as sruntime
+from keri.cli.services.types import RunPolicy
+from keri.core import Salter
+from keri.db import basing
+from keri.vdr import eventing as veventing
+
+ENV_PC = "KLI_KEYSTORE_PASSCODE"
+PASSCODE = "DoB26Fj4x9LboAFWJra17O"      # 22 chars, throwaway test value (hyphen-free)
+SALT_QB64 = Salter(raw=b"0123456789abcdef").qb64
+
+
+def budget(seconds=5.0):
+    return sruntime.begin_budget(RunPolicy(timeout_s=seconds))
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    for key in (ENV_PC, "KLI_KEYSTORE_NAME", "KLI_KEYSTORE_BASE"):
+        monkeypatch.delenv(key, raising=False)
+    primary, alt = tmp_path / "primary", tmp_path / "alt"
+    for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                 storing.Mailboxer):
+        monkeypatch.setattr(klas, "HeadDirPath", str(primary))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(alt))
+    opened = []
+    original = filing.Filer.reopen
+
+    def recording(self, *a, **k):
+        r = original(self, *a, **k)
+        opened.append(self.path)
+        return r
+    monkeypatch.setattr(filing.Filer, "reopen", recording)
+    yield str(primary)
+    for p in opened:
+        assert os.path.realpath(p).startswith(os.path.realpath(str(tmp_path)) + os.sep), p
+
+
+# ---------------------------------------------------------------------------
+# Parsery
+# ---------------------------------------------------------------------------
+
+def test_parsery_keystore_never_captures_env_passcode(monkeypatch):
+    monkeypatch.setenv(ENV_PC, PASSCODE)
+    parser = argparse.ArgumentParser(parents=[parsing.Parsery.keystore()])
+    args = parser.parse_args(["--name", "x"])
+    assert args.bran is None
+    # the file/fd slots are runtime flags owned by the entrypoint bridge, not by the leaf parser
+    assert not hasattr(args, "bran_file") and not hasattr(args, "bran_fd")
+    values = csecrets.runtime_slot_values({"passcode-file": "/p", "passcode-fd": "7"})
+    assert values == {"bran_file": "/p", "bran_fd": 7}
+    with pytest.raises(errors.KliError) as info:
+        csecrets.runtime_slot_values({"passcode-fd": "abc"})
+    assert info.value.code == "INVALID_ARGUMENT" and info.value.argument == "--passcode-fd"
+
+
+def test_parsery_keystore_keeps_name_base_env_defaults(monkeypatch):
+    monkeypatch.setenv("KLI_KEYSTORE_NAME", "envname")
+    monkeypatch.setenv("KLI_KEYSTORE_BASE", "envbase")
+    parser = argparse.ArgumentParser(parents=[parsing.Parsery.keystore()])
+    args = parser.parse_args([])
+    assert args.name == "envname" and args.base == "envbase"
+
+
+# ---------------------------------------------------------------------------
+# slot resolution
+# ---------------------------------------------------------------------------
+
+def ns(**kwa):
+    base = dict(bran=None, bran_file=None, bran_fd=None)
+    base.update(kwa)
+    return argparse.Namespace(**base)
+
+
+def test_resolve_passcode_explicit_beats_env_and_warns_on_argv(monkeypatch):
+    env = {ENV_PC: "envvalue-not-used-123"}
+    value, warnings = csecrets.resolve_passcode(ns(bran=PASSCODE), env=env, budget=budget(), interactive=False)
+    assert value == PASSCODE
+    assert [w["code"] for w in warnings] == ["SECRET_ON_ARGV"]
+    text = json.dumps(warnings)
+    assert PASSCODE not in text and "envvalue" not in text and "--passcode-file" in text
+
+
+def test_resolve_passcode_env_fallback_without_warning():
+    value, warnings = csecrets.resolve_passcode(ns(), env={ENV_PC: PASSCODE}, budget=budget(), interactive=False)
+    assert value == PASSCODE and warnings == ()
+
+
+def test_resolve_passcode_empty_env_is_selected_and_fails_without_fallback():
+    with pytest.raises(errors.KliError) as info:
+        csecrets.resolve_passcode(ns(), env={ENV_PC: ""}, budget=budget(), interactive=False)
+    assert info.value.code == "SECRET_MALFORMED" and info.value.exit_code == 2
+    assert info.value.argument == "--passcode"
+
+
+def test_resolve_passcode_conflicting_sources_is_usage_error():
+    with pytest.raises(errors.KliError) as info:
+        csecrets.resolve_passcode(ns(bran=PASSCODE, bran_file="/x"), env={}, budget=budget(), interactive=False)
+    assert info.value.code == "SECRET_SOURCE_CONFLICT" and info.value.exit_code == 2
+    assert PASSCODE not in str(info.value.to_error_object())
+
+
+def test_resolve_passcode_file_and_dash_means_stdin(tmp_path, monkeypatch):
+    f = tmp_path / "pc"
+    f.write_text(PASSCODE + "\n")
+    os.chmod(f, 0o600)
+    value, warnings = csecrets.resolve_passcode(ns(bran_file=str(f)), env={ENV_PC: "ignored"}, budget=budget(),
+                                                interactive=False)
+    assert value == PASSCODE and warnings == ()
+    r, w = os.pipe()
+    os.write(w, (PASSCODE + "\n").encode())
+    os.close(w)
+    monkeypatch.setattr(csecrets, "_STDIN_FD", r)
+    try:
+        value, _ = csecrets.resolve_passcode(ns(bran_file="-"), env={}, budget=budget(), interactive=False)
+    finally:
+        os.close(r)
+    assert value == PASSCODE
+
+
+def test_resolve_passcode_file_errors_map_to_typed_errors(tmp_path):
+    with pytest.raises(errors.KliError) as info:
+        csecrets.resolve_passcode(ns(bran_file=str(tmp_path / "absent")), env={}, budget=budget(), interactive=False)
+    assert info.value.code == "SECRET_FILE_NOT_FOUND" and info.value.exit_code == 3
+    assert info.value.argument == "--passcode-file" and info.value.resource_type == "file"
+    f = tmp_path / "loose"
+    f.write_text(PASSCODE)
+    os.chmod(f, 0o644)
+    with pytest.raises(errors.KliError) as info:
+        csecrets.resolve_passcode(ns(bran_file=str(f)), env={}, budget=budget(), interactive=False)
+    assert info.value.code == "SECRET_FILE_UNSAFE" and info.value.exit_code == 4
+    assert str(tmp_path) not in json.dumps(info.value.to_error_object())
+
+
+def test_resolve_passcode_fd_timeout_uses_shared_budget():
+    r, w = os.pipe()
+    try:
+        start = _time.monotonic()
+        with pytest.raises(errors.KliError) as info:
+            csecrets.resolve_passcode(ns(bran_fd=r), env={}, budget=budget(0.3), interactive=False)
+        assert info.value.code == "SECRET_READ_TIMEOUT" and info.value.exit_code == 7
+        assert _time.monotonic() - start < 2.0
+    finally:
+        os.close(w)
+        os.close(r)
+
+
+def test_resolve_passcode_absent_everywhere_returns_none():
+    value, warnings = csecrets.resolve_passcode(ns(), env={}, budget=budget(), interactive=False)
+    assert value is None and warnings == ()
+
+
+# ---------------------------------------------------------------------------
+# H-12 guard and setupHby compatibility
+# ---------------------------------------------------------------------------
+
+def make_store(name, bran=None, roots=None):
+    hby = habbing.Habery(name=name, base="", temp=False, salt=SALT_QB64, bran=bran, free=True)
+    hby.makeHab(name="a")
+    hby.close()
+
+
+def ks_digest(primary, name):
+    with open(os.path.join(primary, "keri", "ks", name, "data.mdb"), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def poison_habery(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("Habery must not be constructed")
+    monkeypatch.setattr(habbing, "Habery", boom)
+    monkeypatch.setattr(existing, "Habery", boom)
+
+
+def test_guard_unencrypted_store_with_selected_passcode_is_not_applicable(roots, monkeypatch):
+    make_store("plain")
+    before = ks_digest(roots, "plain")
+    poison_habery(monkeypatch)
+    with pytest.raises(errors.KliError) as info:
+        csecrets.guard_passcode_applicability("plain", "", passcode_selected=True)
+    assert info.value.code == "PASSPHRASE_NOT_APPLICABLE" and info.value.exit_code == 2
+    assert ks_digest(roots, "plain") == before
+
+
+def test_guard_encrypted_store_without_passcode_is_input_required(roots, monkeypatch):
+    make_store("enc", bran=PASSCODE)
+    poison_habery(monkeypatch)
+    with pytest.raises(errors.KliError) as info:
+        csecrets.guard_passcode_applicability("enc", "", passcode_selected=False)
+    assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
+    csecrets.guard_passcode_applicability("enc", "", passcode_selected=True)   # ok
+
+
+def test_guard_missing_store_is_not_found_unless_creating(roots, monkeypatch):
+    poison_habery(monkeypatch)
+    with pytest.raises(errors.KliError) as info:
+        csecrets.guard_passcode_applicability("absent", "", passcode_selected=False)
+    assert info.value.code == "KEYSTORE_NOT_FOUND" and info.value.exit_code == 3
+    assert info.value.resource_type == "keystore"
+    csecrets.guard_passcode_applicability("absent", "", passcode_selected=True, creating=True)  # init of a new store
+
+
+def test_guard_creating_on_existing_unencrypted_store_still_refuses_passcode(roots, monkeypatch):
+    make_store("plain2")
+    poison_habery(monkeypatch)
+    with pytest.raises(errors.KliError) as info:
+        csecrets.guard_passcode_applicability("plain2", "", passcode_selected=True, creating=True)
+    assert info.value.code == "PASSPHRASE_NOT_APPLICABLE"
+
+
+def test_setup_hby_uses_readonly_guard_and_never_prints_or_exits(roots, monkeypatch, capsys):
+    make_store("enc2", bran=PASSCODE)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc2", bran="wrong-passcode-value-xx", noPrompt=True)
+    assert info.value.code == "KEYSTORE_AUTH_FAILED" and info.value.exit_code == 4
+    out = capsys.readouterr()
+    assert out.out == "" and "wrong-passcode" not in out.err
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("absent2", bran=None, noPrompt=True)
+    assert info.value.code == "KEYSTORE_NOT_FOUND"
+    hby = existing.setupHby("enc2", bran=PASSCODE, noPrompt=True)
+    try:
+        assert hby.habByName("a") is not None
+    finally:
+        hby.close()
+
+
+def test_setup_hby_prompt_is_bounded_and_not_called_when_noprompt(roots, monkeypatch):
+    make_store("enc3", bran=PASSCODE)
+    calls = []
+
+    def fake_getpass(prompt=""):
+        calls.append(prompt)
+        return PASSCODE
+    monkeypatch.setattr(existing.getpass, "getpass", fake_getpass)
+    hby = existing.setupHby("enc3", bran="wrong-passcode-value-xx", noPrompt=False)
+    try:
+        assert calls == ["Passcode: "]
+    finally:
+        hby.close()
