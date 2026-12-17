@@ -3,7 +3,7 @@
 - **Status:** Explanation for human choice; A remains undecided. No implementation authority.
 - **Work:** W-11; Supervisor owns W-10's approval record and W-6 release.
 - **Baseline:** ADR-008 independently approved at `2c87f9a8cff6528e25e8caabb1edac8c07085fde`.
-- **B:** Human board428/432 approves B separately. Its reviewed scope is unchanged; W-6 stays held by W-10 while A is undecided.
+- **B:** Human board428/432 approves B separately; [full B scope](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/work-packets/W-9/HUMAN-DECISION.md) is unchanged. W-6 stays held by W-10 while A is undecided.
 
 ## What A changes
 
@@ -29,6 +29,9 @@ ADR-005 and requires a separate concrete proposal and human question.
 
 ## Options
 
+This page uses **2 = repair first, 3 = warning exceptions**, reversing those two
+numbers from advisor board430. Record the choice by name as well as number.
+
 | Choice | Protection and availability | Cost or remaining risk |
 | --- | --- | --- |
 | **1. Full A in W-6** | Complete leases plus the four temporary holds below; independent resource sets remain concurrent. | Held invocations wait for repairs. Same-keystore legacy inspection can return6 during a long-running command. This is the reviewed A proposal. |
@@ -44,8 +47,8 @@ exception to ADR-005, including any writer-lifetime exemption, needs its own dec
 
 | Invocation | Why it is held |
 | --- | --- |
-| `kli multisig demo` | Three keystores plus companion/configuration stores; the legacy handler would reopen an options path after preflight parsing. |
-| `kli witness demo` | Six witness graphs, configuration files and later registry/mailbox stores/ports; no complete owned profile yet. |
+| `kli multisig demo` | Twelve stores across three identities, including companion/configuration stores; the legacy handler would reopen an options path after preflight parsing. |
+| `kli witness demo` | Eighteen stores/configuration files before the event loop; later it can add twelve registry/mailbox stores and twelve ports. No complete owned profile yet. |
 | `kli escrow list` with nonempty resolved base | Opens the unbased registry and can report the wrong escrow state. |
 | `kli witness start` with nonempty resolved base, or a known foreign empty-base alias registry | The registry uses the witness alias and omits base; it can belong to another keystore. |
 
@@ -56,10 +59,11 @@ with its exact invocation before activation; this is not blanket shutdown author
 
 ## Recommendation
 
-Recommend **1** if the temporary holds and busy behavior are acceptable in the
-first adopted build until follow-up repairs. Choose **2**, including
-concurrent-inspection work, if monitoring active witnesses must work in the first
-adopted build. Choices3/4 reduce protection and are not recommended.
+Recommend **1** to implement the reviewed expanded protection, then prioritize
+routing and genuine readonly inspection. Choose **2** if the held operational
+invocations must be repaired before the first adopted build; concurrent-inspection
+work can also be prioritized there. This is delivery sequencing, not approval
+of the existing lease policy again. Choices3/4 reduce protection and are not recommended.
 
 For W-10, open this page in VS Code before one A-choice question. Disclose the
 existing busy effect without requesting approval of ADR-005 again. If the human
