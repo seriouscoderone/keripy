@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:keri:kli:preview:1",
+  "title": "Proposed public intent preview v1 (W-3)",
+  "description": "Shape only. Operation membership, public projection, identity authority, prediction correctness and zero mutation require service validation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan", "display", "confirm_token"],
+  "properties": {
+    "plan": {"$ref": "#/$defs/plan"},
+    "display": {
+      "type": "object", "additionalProperties": false, "required": ["aliases"],
+      "properties": {
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["aid", "alias"],
+            "properties": {"aid": {"$ref": "#/$defs/identifier"}, "alias": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "confirm_token": {"type": "string", "minLength": 67, "maxLength": 67, "pattern": "^v1\\.[a-f0-9]{64}$"}
+  },
+  "$defs": {
+    "identifier": {
+      "type": ["string", "null"], "minLength": 1, "pattern": "^[A-Za-z0-9_-]+$", "not": {"type": "string", "pattern": "[^A-Za-z0-9_-]"},
+      "description": "Nonempty qualified-base64-shaped public identifier, or explicit absence; actual CESR/AID/SAID verification is a service responsibility."
+    },
+    "digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$"},
+    "nullableDigest": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/digest"}]},
+    "labels": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "anchor": {
+      "type": "object", "additionalProperties": false,
+      "required": ["store", "aid", "sn", "said", "public_state_digest", "exists"],
+      "properties": {
+        "store": {"enum": ["keeper", "kel", "tel", "contacts", "escrow"]},
+        "aid": {"$ref": "#/$defs/identifier"},
+        "sn": {"type": ["integer", "null"], "minimum": 0},
+        "said": {"$ref": "#/$defs/identifier"},
+        "public_state_digest": {"$ref": "#/$defs/nullableDigest"},
+        "exists": {"type": "boolean"}
+      }
+    },
+    "prediction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["precision", "event_said", "next_key_digests", "reason"],
+      "properties": {
+        "precision": {"enum": ["intent-only", "exact-public-event"]},
+        "event_said": {"$ref": "#/$defs/identifier"},
+        "next_key_digests": {"type": ["array", "null"], "items": {"allOf": [{"$ref": "#/$defs/identifier"}, {"type": "string"}]}},
+        "reason": {"type": ["string", "null"]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"precision": {"const": "intent-only"}}},
+          "then": {"properties": {"event_said": {"type": "null"}, "next_key_digests": {"type": "null"}, "reason": {"type": "string", "minLength": 1}}}
+        },
+        {
+          "if": {"properties": {"precision": {"const": "exact-public-event"}}},
+          "then": {"properties": {"event_said": {"type": "string", "minLength": 1}, "next_key_digests": {"type": "array"}, "reason": {"type": "null"}}}
+        }
+      ]
+    },
+    "plan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["plan_version", "operation", "keystore_ref", "targets", "anchors", "parameters", "planned_effects", "prediction", "checks"],
+      "properties": {
+        "plan_version": {"const": "1"},
+        "operation": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*(?:\\.[a-z][a-z0-9_-]*)*$", "not": {"pattern": "[^a-z0-9_.-]"}, "description": "Dot-separated registered-style operation ID; registry membership requires service validation."},
+        "keystore_ref": {"$ref": "#/$defs/digest"},
+        "targets": {"type": "array", "items": {"$ref": "#/$defs/identifier"}},
+        "anchors": {"type": "array", "items": {"$ref": "#/$defs/anchor"}},
+        "parameters": {"type": "object", "description": "Must also satisfy the registered operation's closed public parameter schema; this generic shape does not prove absence of secrets."},
+        "planned_effects": {"type": "array", "items": {"enum": ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]}},
+        "prediction": {"$ref": "#/$defs/prediction"},
+        "checks": {
+          "type": "object", "additionalProperties": false, "required": ["performed", "deferred"],
+          "properties": {"performed": {"$ref": "#/$defs/labels"}, "deferred": {"$ref": "#/$defs/labels"}}
+        }
+      }
+    }
+  }
+}

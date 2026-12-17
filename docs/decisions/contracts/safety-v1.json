@@ -1,0 +1,113 @@
+{
+  "contract_version": "1",
+  "status": "proposed",
+  "work_item": "W-3",
+  "baseline": {
+    "keripy": "c8c1870c60744d505eba82602c83cb4796085f31",
+    "bible": "71fca938cd39c9af61bc3b0e51095351b85493ed",
+    "reviewed_W2": "53626c8e6f2039e85ff6d48dca30be299f9e80da"
+  },
+  "adrs": [
+    "ADR-003-secret-hygiene.md",
+    "ADR-004-dry-run-and-confirm.md",
+    "ADR-005-hio-timeouts-and-lmdb-locking.md",
+    "ADR-006-command-service-boundary.md"
+  ],
+  "preview_schema": "preview-v1.schema.json",
+  "policy": {
+    "secret_max_bytes": 4096,
+    "secret_input_mode": "0600",
+    "secret_output_mode": "0600",
+    "secret_config": "forbidden",
+    "secret_source_precedence": [
+      "mutually-exclusive explicit argv/file/fd",
+      "environment",
+      "guarded interactive prompt"
+    ],
+    "timeout_default_s": 30.0,
+    "timeout_zero": "invalid",
+    "lock_timeout_default": "remaining invocation budget",
+    "lock_timeout_zero": "one nonblocking attempt",
+    "once_unmet_execution_exit": 5,
+    "dry_run_success_exit": 10,
+    "confirmation_token": "v1.<sha256(domain-prefix-NUL + canonical-public-plan)>",
+    "token_authorization": false,
+    "token_single_use": false,
+    "application_services_package": "keri.cli.services",
+    "empty_aeid_with_passcode": "usage2 before writable open",
+    "raw_salt_seed_or_private_payload_preview": "gated H-10",
+    "unencrypted_to_encrypted_existing_store": "gated LC-ENC/H-12",
+    "next_keys_in_output": "committed digests only; no unrevealed public keys",
+    "v2_identifier_registry": "gated H-8; no silent downgrade",
+    "race_safe_no_create": "requires H-6e / H-13 approved hook"
+  },
+  "human_reserved": [
+    "v1 preview/token and inherited exit10 freeze",
+    "secret source, secure-file, DEBUG and generator compatibility policy",
+    "default deadlines, once5 and legacy-dispatch writer lease",
+    "cryptographic-data vs coordination-file zero-write definition",
+    "LC-RO",
+    "LC-ROT",
+    "LC-CLOSE if needed",
+    "LC-RECEIPT library policy if selected",
+    "LC-QUERY library scope if needed",
+    "LC-GROUP phase3 limitation or hook",
+    "PKG-ENTRY",
+    "rollback eligibility and atomic repair strategy",
+    "H-8 v2 registry capability",
+    "H-9 v1 exchange bodies",
+    "H-10 sensitive preview policy",
+    "H-11 passcode dispatch/derivation",
+    "H-12 implicit and deliberate encryption transition guards",
+    "H-13 diagnostic/noncreating hooks"
+  ],
+  "advisories": [
+    {
+      "correlation": "W-3/Q1",
+      "snapshot": "advisories/W-3-Q1-response.md",
+      "sha256": "5f87c626ff188cbd2c5ec1f28fec0846796510bdfcc87d553d642d7fc8b6f17e"
+    },
+    {
+      "correlation": "W-3/Q2",
+      "snapshot": "advisories/W-3-Q2-response.md",
+      "sha256": "3feba826bfd6d4f53cc266fec6717f5682e6c9d8ee178a418d54b5db8f1cca18"
+    },
+    {
+      "correlation": "W-3/Q3",
+      "snapshot": "advisories/W-3-Q3-response.md",
+      "sha256": "e71d3dfa5cf51610c9ca062f59376c86bc07187a7c6cbb9a29dd27d28bef41b5"
+    },
+    {
+      "correlation": "W-3/Q4",
+      "snapshot": "advisories/W-3-Q4-response.md",
+      "sha256": "cbf587a6f60c27e4b4002d27c302067e0ff9eb0547a62f6b0142c89900cf3a04"
+    },
+    {
+      "correlation": "W-3/Q4a",
+      "snapshot": "advisories/W-3-Q4a-response.md",
+      "sha256": "31e42664abc1fe51b48ca3a19644291196c05de681933ff0de2e8940fa15f8a9"
+    }
+  ],
+  "work_packets": [
+    {
+      "snapshot": "work-packets/W-3/P1-entrypoint.md",
+      "published": "/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-3-P1-entrypoint.md",
+      "sha256": "6c0b0fa42bac49585f499703045e403267845d20024e2f613b695e65c790fa0d"
+    },
+    {
+      "snapshot": "work-packets/W-3/P2-execution.md",
+      "published": "/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-3-P2-execution.md",
+      "sha256": "943d6f4b16d67ce8b109c73c84313404af9bb0e48f5c2acd007f408379dce99e"
+    },
+    {
+      "snapshot": "work-packets/W-3/P3-discovery-planning.md",
+      "published": "/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-3-P3-discovery-planning.md",
+      "sha256": "2a18ef03329b917bf528f278f75b1e1c72151a2e3db262937ec67f97c39fbd41"
+    }
+  ],
+  "runtime_changes": false,
+  "approval": {
+    "reviewer": null,
+    "human": null
+  }
+}
