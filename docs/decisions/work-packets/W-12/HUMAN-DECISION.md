@@ -45,8 +45,8 @@ before this page becomes ready for approval. W-6/W-10 remain held.
 
 | Path | Scope before W-6 activation | Same-keystore inspection while a witness/watch runs |
 | --- | --- | --- |
-| **2A: routing/transition first** | Finish approved operational routing and the required data transition. Readonly inspection follows later. | Existing lifetime leases may still make legacy list/status/escrow inspection wait, then return busy. |
-| **2B: include readonly inspection** | Also design, review and implement genuine readonly `escrow list`, `list` and `status` before activation. | These specified readers can run without the service's exclusive writer lease; exact cross-store consistency limits must be defined. |
+| **2A: routing/transition first** | Obtain separate approval for the proposed operational routing and data transition, then implement them. Readonly inspection follows later. | Existing lifetime leases may still make legacy list/status/escrow inspection wait, then return busy. |
+| **2B: include readonly inspection** | In addition to separately approved routing/transition repairs, design, review, approve and implement genuine readonly `escrow list`, `list` and `status` before activation. | These specified readers can run without the service's exclusive writer lease; exact cross-store consistency limits must be defined. |
 
 Both retain writer serialization. These choices do not approve concurrent
 mutations on one keystore. The existing lifetime-lease policy was approved
