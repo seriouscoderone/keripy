@@ -22,7 +22,7 @@ from types import MethodType
 from .common import errors
 from .common.catalog import lex, public_flags, public_paths
 from .common.outputting import OutputMode, Renderer, command_string, resolve_output
-from .common.terming import set_machine_mode
+from .common.terming import color_enabled, set_machine_mode
 
 _ARG_PREFIX_RE = re.compile(r"^argument (\S+?)/?(\S*): ")
 
@@ -40,25 +40,28 @@ def _raise_parse_failure(self, message):
     raise _ParseFailure(self, message)
 
 
-def _patch_parsers(parser, seen=None):
-    """Make every parser in the tree strict and non-exiting on error."""
+def _patch_parsers(parser, color, seen=None):
+    """Make every parser in the tree strict, non-exiting on error, and
+    coloured only when the terming policy allows (machine mode, NO_COLOR,
+    CLICOLOR=0, TERM=dumb and non-TTY all disable argparse colour)."""
     seen = set() if seen is None else seen
     if id(parser) in seen:
         return
     seen.add(id(parser))
     parser.allow_abbrev = False
+    parser.color = color
     parser.error = MethodType(_raise_parse_failure, parser)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for sub in action.choices.values():
-                _patch_parsers(sub, seen)
+                _patch_parsers(sub, color, seen)
 
 
 def _legacy_parser():
     import multicommand
     from . import commands
     root = multicommand.create_parser(commands, prog="kli")
-    _patch_parsers(root)
+    _patch_parsers(root, color=color_enabled(sys.stdout))
     return root
 
 

@@ -90,7 +90,11 @@ def test_effects_are_a_conservative_union_consistent_with_mutability():
     # architect ruling #280 / advisor #269: store-opening legacy reads disclose local-write
     assert by_path["status"]["mutability"] == "local-write"
     assert by_path["saidify"]["mutability"] == "local-write"  # truncates --file in place (#304)
-    assert by_path["multisig demo"]["mutability"] == "local-write"  # opens three writable stores (#308)
+    # reviewer M1: demo runs three group incepts (stores, group KEL, send); witnesses makeHab a KEL
+    assert by_path["multisig demo"]["mutability"] == "network-coord"
+    assert set(by_path["multisig demo"]["effects"]) == {"read", "local-write", "kel-irreversible", "network-coord"}
+    for name in ("witness demo", "witness start"):
+        assert by_path[name]["mutability"] == "network-coord" and "kel-irreversible" in by_path[name]["effects"], name
     assert set(by_path["status"]["effects"]) == {"read", "local-write"}
     # pure non-store reads stay read-only
     for name in ("time", "nonce", "salt", "passcode generate", "challenge generate"):
@@ -540,3 +544,60 @@ def test_a_runtime_common_modules_do_not_import_handlers_stores_or_hio():
         for mod, level in _imports(SRC / "cli" / "common" / f"{name}.py"):
             assert not mod.startswith(("keri.cli.commands", "keri.app", "keri.db", "hio")), (name, mod)
             assert not (level and mod.startswith("commands")), (name, mod)
+
+
+# ---------------------------------------------------------------------------
+# Section M2 (reviewer W-5-review.md): no ANSI on a TTY in machine mode / CLICOLOR=0
+# ---------------------------------------------------------------------------
+import pty
+import select
+
+
+def _run_on_pty(argv, env_extra):
+    """Run kli with stdout attached to a pseudo-terminal; return (exit, bytes)."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FORCE_COLOR", "PYTHON_COLORS", "NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "KLI_OUTPUT")}
+    env["TERM"] = "xterm-256color"
+    env.update(env_extra)
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen([sys.executable, "-m", "keri.cli.kli", *argv], stdin=subprocess.DEVNULL,
+                                stdout=slave, stderr=slave, env=env, close_fds=True)
+        os.close(slave)
+        chunks = []
+        while True:
+            ready, _, _ = select.select([master], [], [], 60)
+            if not ready:
+                proc.kill()
+                raise AssertionError("pty read timed out")
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return proc.wait(timeout=60), b"".join(chunks)
+    finally:
+        os.close(master)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pty")
+def test_m2_machine_mode_help_on_a_tty_has_no_ansi():
+    code, out = _run_on_pty(["--output", "json", "status", "--help"], {})
+    assert code == 0 and b"usage:" in out and b"\x1b[" not in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pty")
+def test_m2_clicolor_zero_disables_help_colour_on_a_tty():
+    code, out = _run_on_pty(["status", "--help"], {"CLICOLOR": "0"})
+    assert code == 0 and b"usage:" in out and b"\x1b[" not in out
+    code, out = _run_on_pty(["status", "--name", "x", "--nam", "y"], {"CLICOLOR": "0"})
+    assert code == 2 and b"\x1b[" not in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pty")
+def test_m2_machine_error_on_a_tty_is_plain_json():
+    code, out = _run_on_pty(["--output", "json", "status", "--name", "x"], {"CLICOLOR_FORCE": "1"})
+    assert code == 2 and b"\x1b[" not in out
+    json.loads(out.decode("utf-8").strip().splitlines()[-1])

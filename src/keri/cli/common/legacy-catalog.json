@@ -4554,10 +4554,12 @@
    ],
    "status": "legacy",
    "summary": "Run a demo collection of witnesses",
-   "mutability": "local-write",
+   "mutability": "network-coord",
    "effects": [
     "read",
-    "local-write"
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
    ],
    "input_schema": null,
    "parameters": [
@@ -8345,6 +8347,7 @@
    "effects": [
     "read",
     "local-write",
+    "kel-irreversible",
     "network-coord"
    ],
    "input_schema": null,
@@ -8472,6 +8475,7 @@
    "effects": [
     "read",
     "local-write",
+    "kel-irreversible",
     "network-coord"
    ],
    "input_schema": null,

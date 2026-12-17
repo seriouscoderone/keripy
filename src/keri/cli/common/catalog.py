@@ -183,7 +183,7 @@ def build_parser(spec):
     """Fresh strict parser for a descriptor: no environment/config
     resolution, no library-type conversion, no defaults for secrets."""
     parser = argparse.ArgumentParser(prog=spec["command"], description=spec.get("summary") or None,
-                                     allow_abbrev=False)
+                                     allow_abbrev=False, color=False)
     for p in spec["parameters"]:
         kwargs = {"dest": p["name"]}
         if p["arity"] == "0":
