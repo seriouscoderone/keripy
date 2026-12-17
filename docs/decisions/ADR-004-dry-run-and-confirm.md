@@ -1,10 +1,10 @@
 # ADR-004: Zero-mutation previews and confirmation of public intent
 
-- **Status:** Proposed; independent review and human Phase 0 approval pending
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md)
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial
-- **Human Approval Required:** Yes: confirmation semantics, preview scope and safety gates
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; separately gated scope remains unchanged
 - **Related Work Item:** W-3 (following reviewed W-2 at 53626c8e)
 - **Advisory Memos Cited:** W-1 Q2/Q3/Q8/Q16; W-2/Q1; W-3/Q1 and Q2 answered; Q2a no-create correction incorporated
 

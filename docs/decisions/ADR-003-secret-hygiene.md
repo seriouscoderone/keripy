@@ -1,10 +1,10 @@
 # ADR-003: Secret Ingestion, Generation, and Public Output Hygiene
 
-- **Status:** Proposed; Exact-SHA review and the Phase 0 human gate remain pending.
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md)
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial
-- **Human Approval Required:** Yes: changed human generator behavior and strict secret-input policy; this proposal authorizes no library edits.
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; separately gated scope remains unchanged
 - **Related Work Item:** W-3; implementation requires Supervisor-assigned packets.
 - **Advisory Memos Cited:** W-1 Q4/Q14; W-2/Q1; answered W-3/Q1/Q4 plus the Q4a correction.
 

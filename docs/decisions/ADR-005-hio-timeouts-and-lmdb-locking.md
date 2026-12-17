@@ -1,10 +1,10 @@
 # ADR-005: Bounded HIO execution and LMDB concurrency
 
-- **Status:** Proposed; not frozen and not approval to modify library code.
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md)
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial; independent exact-SHA review required.
-- **Human Approval Required:** Yes: timeout/once compatibility, read-only hooks and gates below.
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; separately gated scope remains unchanged
 - **Related Work Item:** W-3; ADR-001 defines reporting, ADR-004 defines planning, ADR-006 defines services.
 - **Advisory Memos Cited:** reviewed W-1 Q2/Q3/Q5 and W-2/Q1; answered W-3/Q1/Q2/Q3, with the no-create limit below retained pending Q2a clarification.
 
