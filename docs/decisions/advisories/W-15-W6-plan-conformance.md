@@ -194,17 +194,20 @@ a partially initialized object after an error.
 
 ### A4. Ownership is not name equality, and restart loss is a concrete case
 
-Board715/718 correctly withdraw alias/other-Keeper heuristics from the snapshot.
-Q1 nevertheless recommends alias==name admission; that is advice, not a change
-to [ADR-008's ownership rule](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-008-persistent-resource-identity.md:78).
-Nor does automatically treating every existing alias store as unresolvable settle
-the scope: a newly admitted witness creates it and can then become unstartable.
+Declare claims for Reger at `reg/<alias>` and Mailboxer at
+`mbx/<base>/<alias>`, using their actual selected physical paths. Claims coordinate
+access; they do not prove ownership. Under
+[ADR-008's registry rule](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-008-persistent-resource-identity.md:78),
+an existing empty-base `reg/<alias>` stays inactive until the human rules because
+Reger records no owner. Neither `alias == name` nor a Keeper named like the alias
+establishes that ownership.
 
-**Correction:** include both registry and mailbox attribution. List the actual
-existing/restart cases and available evidence, keep unresolved cases inactive,
-and return those exact invocations for a decision before activation. Do not
-silently approve all alias==name cases, introduce a blanket empty-base refusal,
-scan other keystores or invent new owner metadata. Witness redesign remains parked.
+**Correction:** implement that registry rule and both resource claims. Existence
+of `mbx/<alias>` is not an ownership test and does not create an automatic hold.
+Do not introduce a blanket empty-base refusal. A previously admitted witness's
+restart can still become inactive under the registry rule; return those exact
+invocations for the open human decision before activation. Do not scan other
+keystores or invent owner metadata. Witness redesign remains parked.
 
 ## Secret publication and scope
 
