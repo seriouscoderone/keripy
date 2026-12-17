@@ -6,7 +6,7 @@
 - **Reviewer:** reviewer-adversarial; independent exact-SHA review pending.
 - **Human Approval Required:** Yes: witness library/default-path changes, transition refusals and any additional repair scope. Existing Decision B is already approved.
 - **Related Work Items:** W-12; W-13 independently reviews the escrow packet. W-10/W-6 remain held.
-- **Advisory Memos:** [W-12/Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q1-response.md), [W-12/Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q2-response.md); Q3 lease research and [Q4 activation/guard questions](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-request.md) are pending.
+- **Advisory Memos:** [W-12/Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q1-response.md), [W-12/Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q2-response.md), [W-12/Q3](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q3-response.md); [Q4 activation/guard questions](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-request.md) are pending.
 
 ## Context and authority
 
@@ -171,12 +171,33 @@ Different independent keystores may already run independently under complete
 claims. Neither path promises concurrent writes on one keystore. No idle human
 coordination or actively serving witness is itself an error outcome.
 
-**Separate research, not a routing selection:** possible “2C” would release the
-writer lease between complete mutation sections. It needs its own ADR-005
-amendment, independent review and human decision. Q3 must address cached key and
-KEL/TEL state, deferred callbacks, reacquisition, construction/cleanup and service
-versus finite-action deadlines. Do not drop a lease at HIO yields or silently
-reset the original budget. No 2C implementation is authorized here.
+**Separate research, not a routing selection:** “2C” would release the writer
+lease between complete mutation sections. Q3 recommends **not adopting it now**.
+Its separate-process fixture reports conflicting KEL entries at the same
+sequence number after another process changes state; a per-action flock alone
+does not prevent that. [Baser's cache:76](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/db/basing.py:76)
+reloads a Kever only on a cache miss. Clearing that cache and calling
+`db.reload()` improves the tested own-AID interaction sequence, but does not
+establish complete refresh of Habery AIDs, held object references, pending work
+or Reger state. [Reload:1459](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/db/basing.py:1459)
+can also remove damaged records, so it is not a readonly workaround.
+
+Q3 corrects advisor board530: legacy commands exiting zero beside a running
+service is not proof of safe concurrency. Do not present that result as a safe
+baseline. A future 2C proposal needs public complete-refresh/quiescence hooks,
+H-5 recovery repairs, callback/batch ownership, independent final-state checks,
+an ADR-005 amendment and a human decision. Dropping a lease at HIO yields or
+resetting the original budget is not authorized.
+
+Separate witness/controller keystores can avoid primary-lease contention after
+shared companion paths are repaired. This is a deployment choice, not permission
+to relocate an existing witness or proof of transition safety. A pending command
+may release its lease by exiting after safely persisting/reporting partial state,
+but a resumable `multisig join` service is not supplied by this draft or its legacy
+loop. Fresh reopen/resume and idempotence need the later command's own packet.
+Neither alternative changes the approved single finite operation budget or
+creates an unlimited service mode. Even with future H-5 work, replay rows alone
+must not trigger the blanket rotation refusal forbidden by ADR-005 section 2.
 
 ## Architectural invariant check
 
@@ -209,8 +230,8 @@ All tests force **both** persistent roots into scratch, close fixture handles
 before reopening paths, stub listeners/network, and record exact source/runtime.
 The advisor's small v1 fixtures do not establish backer, v2, large-store or crash
 recovery behavior. [Independent baseline validation](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-independent-validation.md)
-ran Q1/Q2 successfully (21 and 15 checks) and records harness limits; it verifies
-neither the proposed guard nor a copy tool.
+ran Q1/Q2/Q3 successfully (21, 15 and 13 checks) and records harness limits; it
+verifies neither the proposed guard/copy tool nor a complete refresh or 2C design.
 
 1. Escrow: implement only its separate accepted packet and test actual based
    selection, wrong-store absence, closed LMDB handles and borrowed Baser lifetime.
@@ -235,7 +256,7 @@ neither the proposed guard nor a copy tool.
 
 ## Open gates
 
-Q4 activation/ownership and the finished guard contract, Q3 feasibility,
+Q4 activation/ownership and the finished guard contract,
 transition availability/tool scope, exact-SHA review and one reviewed human
 decision page are outstanding. This draft is not an approval request. No source
 patch, data operation, new popup or W-6 release follows from its existence.

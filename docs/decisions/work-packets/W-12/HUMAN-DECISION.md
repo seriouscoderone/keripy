@@ -53,10 +53,17 @@ mutations on one keystore. The existing lifetime-lease policy was approved
 earlier; this page discloses its effect, without asking to approve that baseline
 again. Different independent keystores can proceed under their complete claims.
 
-A possible **2C**, leases around mutation sections only, is separate unapproved
-design research. It is **not a selectable answer to the routing question**. It
-needs a safe cached-state/cleanup model and its own reviewed ADR-005 amendment
-and human decision. Releasing a lease at a scheduler yield is insufficient.
+**2C**, leases around mutation sections only, is separate unapproved research.
+The advisor recommends **not adopting it now**: a long-running process can keep
+old state and sign a conflicting event even when each action takes a lock. It is
+**not a selectable answer to the routing question**. It needs complete state
+refresh, safe cleanup and its own reviewed ADR-005 amendment and human decision.
+
+A witness in a separate keystore avoids the controller's primary lease after
+shared-path repairs. That does not authorize moving an existing witness or make
+its data transition safe. Ending a pending operation and resuming from fresh
+state is another design direction, not an implemented multisig feature here.
+Neither direction adds an unlimited service mode or changes the approved timeout.
 
 The technical draft is [ADR-009](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-009-operational-routing-repairs.md).
 There is no source change, migration, implementation approval or release in this

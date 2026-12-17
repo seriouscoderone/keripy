@@ -1,4 +1,4 @@
-# W-12/Q1 and Q2: Independent baseline reproduction
+# W-12/Q1–Q3: Independent baseline reproduction
 
 Architect's helper independently ran the unchanged advisor scripts against
 `/Users/seriouscoderone/code/KERI/keripy-wt-arch/src` at docs HEAD
@@ -49,3 +49,43 @@ acceptance of a proposed repair.
 Q4 asks how a completed copy can pass startup while its retained source remains
 nonempty, and how existing destination ownership and issuer coexistence can be
 established. No migration or contract approval follows from these passing checks.
+
+## Q3: Stale state across separate processes
+
+The unchanged Q3 script also passed independently: **13 PASS**, exit 0,
+24.512 seconds, empty stderr. It used the same interpreter/dependencies and
+unchanged pinned source at docs HEAD `63242192816de3b7ddbf6b81bf6fe77336b880ee`.
+Only Q1's scratch/stub harness prefix was imported. All subprocess stores stayed
+under its scratch root. A 180-second process-group timeout was installed; no
+timeout occurred and the process group was gone afterward. Input hashes remained
+unchanged throughout the run.
+
+The [Q3 report](/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-12-validation/Q3/report.json),
+runner, stdout/stderr and input snapshots are archived together. Original evidence
+is in `/private/tmp/w12-q3-validation-koodtiqz`.
+
+S1/S3 reproduce multiple distinct stored KEL digests at one sequence number after
+another process changes the same keystore. L1 retains that problem with a flock
+around each whole action: 25 entries under 13 sequence numbers. L2's clear/reload
+variant produces 25 distinct ordinals in its fresh-process inspection. This is
+evidence against locking alone, not acceptance of a complete refresh design.
+
+Limits:
+
+- M2 asserts only worker death. This run printed two later rotation
+  `ValidationError` results, but neither those failures nor the intended exit
+  status 9 is checked by the predicate.
+- S3 checks duplicate ordinals without independently verifying signatures
+  against the old key. S5 accepts any error as passing; this run returned the
+  intended `[True, False]` observations.
+- L2 checks a fresh process's ordinal list, not signature validity, digest
+  continuity, Keeper/KEL agreement, actual interleaving or all held references.
+  It tests interactions only, not rotation, creation, registry or service refresh.
+- M1 forces a scheduling point through monkeypatching. It observes duplicate
+  counters with different keys in that controlled case, not proven key reuse.
+- I1 exercises three direct Hab mutations across two independent keystores. It
+  does not prove every CLI command beside a running witness is safe.
+
+No new refresh hook, critical-section lease, H-5 repair, resumable command or
+changed service lifetime was implemented or approved. Q3's recommendations
+remain subject to the original contracts and the separate gates in ADR-009.

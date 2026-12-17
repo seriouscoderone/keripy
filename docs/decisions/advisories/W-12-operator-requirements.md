@@ -27,6 +27,13 @@ feasibility may be described separately; mentioning it authorizes no code or
 lease-policy change. Compatibility analysis is restricted to keripy and the
 weboftrust/keri-foundation ecosystem under board533; outside examples are excluded.
 
+Q3 (advisor board587) now recommends **not adopting 2C**: per-action leases do not
+refresh stale key/KEL state, and its subprocess fixture reports conflicting
+events despite success returns. Advisor corrects board530's inference from exit
+zero. This is technical advice, not a new operator decision. The draft retains
+the original lifetime lease and finite budget; separate-keystore deployment and
+future pending/resume services do not imply a migration or existing new feature.
+
 Witness transition also remains a real availability dependency: a refusal when
 an old store holds data cannot be presented as "only two demo holds" unless the
 required verified transition is complete before affected witnesses adopt the build.

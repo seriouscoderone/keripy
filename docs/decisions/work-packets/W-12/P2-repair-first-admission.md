@@ -59,7 +59,10 @@ Under Path2A, existing legacy lifetime leases remain; same-keystore inspections
 can contend with a running service. Under Path2B, only the separately accepted
 genuine readers gain concurrent access; their snapshot/consistency limits must
 be stated. Neither changes writer serialization. Potential 2C is a separate
-unapproved ADR-005 amendment and adds no lease exemption here.
+unapproved ADR-005 amendment and adds no lease exemption here. Q3 recommends
+against it now because per-action locking does not refresh stale in-memory
+KEL/key state. Separate witness keystores and future pending/resume command
+services do not authorize migration or change the approved finite budget.
 
 In addition to the unchanged W-9 P2 criteria, test the accepted escrow/witness
 profiles' actual physical paths, rejection order before stores/config/listeners,
