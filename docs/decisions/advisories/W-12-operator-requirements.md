@@ -19,6 +19,14 @@ Readonly inspection is distinct from concurrent mutations. Neither path silently
 waives writer serialization or promises every CLI operation can run concurrently.
 Any writer-service lease amendment needs its own concrete design/review/question.
 
+Supervisor board539 requested safety consultation on a possible **2C** design:
+leases only around mutation sections, not human waits or background service
+lifetime. Reviewer board540 requires this to remain a separate unapproved
+ADR-005 amendment, not a selectable approval in the routing question. Its
+feasibility may be described separately; mentioning it authorizes no code or
+lease-policy change. Compatibility analysis is restricted to keripy and the
+weboftrust/keri-foundation ecosystem under board533; outside examples are excluded.
+
 Witness transition also remains a real availability dependency: a refusal when
 an old store holds data cannot be presented as "only two demo holds" unless the
 required verified transition is complete before affected witnesses adopt the build.

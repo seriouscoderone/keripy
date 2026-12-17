@@ -20,8 +20,8 @@ Three unresolved alternatives are in W-12/Q1:
 
 The pinned tree has seven production call sites: witness/start.py and six demo
 calls. [setupWitness is a public export](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/__init__.py:27),
-so unknown external callers are affected too. No direct call was found in current
-Locksmith Python source; this is not a claim about other consumers or installed runtimes.
+so other in-scope API consumers can be affected too. This inventory is not a claim
+about installed runtimes or deployed configuration.
 
 Eighteen textual test calls use temporary Haberies/default empty bases and do
 not prove persistent-path or migration behavior. Tests explicitly allow
