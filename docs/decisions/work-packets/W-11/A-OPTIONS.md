@@ -12,7 +12,7 @@ a command may write, in addition to its keystore. Shared resources serialize;
 unrelated sets remain concurrent. A lock cannot correct a wrong-owner store.
 These effects begin when the upgraded CLI is adopted; approval starts development.
 
-## Operational cost: a running command keeps the keystore busy
+## Existing ADR-005 policy: a running command keeps the keystore busy
 
 Protected commands keep the lease until they end. While a witness/watch holds
 it, legacy `list`/`status` on that same keystore would wait, then return6 when
@@ -21,9 +21,11 @@ access because their constructors open stores writable. The advisor's baseline
 observed both commands exit0 while the witness stayed running; the changed behavior is
 **inferred from ADR-005**, not yet measured in a finished W-6.
 
-This applies to1/2/4 and protected flows in3. Routing fixes alone do not remove
-it. Concurrent inspection needs real readonly-reader migration or another reviewed
-lease design. Simply exempting a writer weakens other overlapping operations.
+This policy is already approved under ADR-005 and applies to1/2/4 and protected
+flows in3. It is disclosed here, not submitted for approval again as part of A.
+Routing fixes alone do not remove it. Concurrent inspection needs real readonly
+readers or another reviewed design. Exempting a long-running writer would amend
+ADR-005 and requires a separate concrete proposal and human question.
 
 ## Options
 
@@ -35,7 +37,8 @@ lease design. Simply exempting a writer weakens other overlapping operations.
 | **4. Keystore lock only** | Primary lock without physical companion locks or A's four new holds; the same-keystore busy effect remains. | Companion overlaps stay uncoordinated and routing defects remain. Does not meet the complete concurrency/integrity target; needs an explicit scope exception and future repair plan. |
 
 Options2–4 need new concrete sequencing/exception scopes and review. They are
-directions to develop, not preapproved library edits or waived safety requirements.
+directions to develop, not preapproved edits or waived safety requirements. An
+exception to ADR-005, including any writer-lifetime exemption, needs its own decision.
 
 ## The four holds in option1
 
@@ -58,8 +61,9 @@ first adopted build until follow-up repairs. Choose **2**, including
 concurrent-inspection work, if monitoring active witnesses must work in the first
 adopted build. Choices3/4 reduce protection and are not recommended.
 
-For W-10, open this page in VS Code before one human question: which option, and
-whether whole-command busy behavior is acceptable or concurrency work comes first.
+For W-10, open this page in VS Code before one A-choice question. Disclose the
+existing busy effect without requesting approval of ADR-005 again. If the human
+requests a lifetime exemption, develop that separately before asking its approval.
 Keep the already approved B decision separate; no option silently moves old notes.
 
 Sources: [ADR-008](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-008-persistent-resource-identity.md),
