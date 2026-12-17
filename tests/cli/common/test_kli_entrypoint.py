@@ -1572,3 +1572,46 @@ def test_a13_sigint_marks_only_the_main_thread_invocation_and_a_worker_polls_its
         t.join(5)
     os.close(w)
     assert result == {"code": "INTERRUPTED"}
+
+
+# ---- attempt 6 (architect #1030/#1031, advisor #1033) ----
+
+def test_a14_a_retained_dispatcher_handle_still_reaches_the_original_after_the_last_gate_exits(monkeypatch):
+    """Architect #1030: an unrelated caller that captured builtins.input while a gate was active and
+    calls it after the last gate exited must reach the original function, not None."""
+    import builtins, getpass
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "orig-input")
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="Password: ", stream=None: "orig-getpass")
+    with kli._InputGate(_budget(), bounded=False):
+        retained_input, retained_getpass = builtins.input, getpass.getpass
+    assert retained_input("x") == "orig-input" and retained_getpass("y") == "orig-getpass"
+
+
+def test_a15_observed_cancellation_beats_a_mechanical_finish(heads, capsys, monkeypatch):
+    """Architect #1031 / advisor #1033: SIGINT (flag-only) during the last recurrence or in a finalizer,
+    after which every doer finishes, is still 130 with local unknown and not retryable; cleanup ran."""
+    import signal
+    log = []
+
+    class LastRecurrenceSigint(Forever):
+        def recur(self, tyme):
+            os.kill(os.getpid(), signal.SIGINT)      # flag-only: we are inside recur()
+            log.append("after-sigint")
+            return True                               # and this is the last recurrence
+    _patch_status_handler(monkeypatch, lambda args: [LastRecurrenceSigint(log)])
+    seen = _capture_error(monkeypatch)
+    make_store("x14")
+    assert kli.main(["status", "--name", "x14"]) == 130
+    err = seen[-1]
+    assert err.code == "INTERRUPTED" and err.observation.local == "unknown" and err.retryable is False
+    assert err.observation.cleanup == "complete" and "-" in log     # exit ran
+
+    # the unit shape: a finished run plus a marked token is interrupted, cleanup still reported
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started, run.outcome = True, "finished"
+    run.budget.cancel.mark()
+    err = kli._normalize_legacy(run, None, None)
+    assert err.code == "INTERRUPTED" and err.exit_code == 130 and err.observation.local == "unknown"
+    run.cleanup_failures.append(RuntimeError("close failed"))
+    err = kli._normalize_legacy(run, None, None)
+    assert err.code == "INTERRUPTED" and err.observation.cleanup == "failed"

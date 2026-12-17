@@ -298,7 +298,9 @@ class _InputGate:
                     builtins.input = cls._orig_input
                 if getpass.getpass is cls._installed_getpass:
                     getpass.getpass = cls._orig_getpass
-                cls._orig_input = cls._orig_getpass = None
+                # The saved originals are kept (architect #1030): a caller that captured the dispatcher
+                # while a window was active and calls it later still reaches them. They are replaced
+                # only at the next first installation.
                 cls._installed_input = cls._installed_getpass = None
         return False
 
@@ -455,6 +457,11 @@ def _normalize_legacy(run, primary, late):
         recorded = run.raised
     elif run.raised is not None and not isinstance(run.raised, KeyboardInterrupt):
         recorded = errors.internal_error()
+    elif run.budget.cancel.requested:
+        # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer, cleanup)
+        # is 130 even though every doer finished; W-16 d then reports local/network unknown and the
+        # result is not retryable as-is (advisor #1033: a finished rotate must not be re-run blindly).
+        recorded = errors.interrupted_error()
     if recorded is not None:
         # The runner's own record is authoritative: anything the leaf raised after it (its finally,
         # its close) is that leaf's teardown and is reported as cleanup, never as the primary.
