@@ -244,7 +244,7 @@ class _InputGate:
         self.budget = budget
         self.bounded = bounded
         self.waiting = False
-        self._thread = threading.get_ident()
+        self._thread = None               # the entering thread's ident (review minor: not the constructing one)
         self._leftover = bytearray()      # bytes read past the first newline, kept for the next prompt
 
     # -- dispatcher -------------------------------------------------------------------------------
@@ -271,6 +271,7 @@ class _InputGate:
         import builtins
         import getpass
         cls = type(self)
+        self._thread = threading.get_ident()
         with cls._lock:
             if not any(cls._stacks.values()):
                 cls._orig_input = builtins.input
@@ -461,7 +462,13 @@ def _normalize_legacy(run, primary, late):
         # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer, cleanup)
         # is 130 even though every doer finished; W-16 d then reports local/network unknown and the
         # result is not retryable as-is (advisor #1033: a finished rotate must not be re-run blindly).
-        recorded = errors.interrupted_error()
+        # When dispatch already holds its own INTERRUPTED (gate conversion before the runner, or a
+        # KeyboardInterrupt converted on the way out) that object is the record (review M1): cleanup
+        # status comes only from actual close results or a distinct late exception.
+        if isinstance(primary, errors.KliError) and primary.code == "INTERRUPTED":
+            recorded = primary
+        else:
+            recorded = errors.interrupted_error()
     if recorded is not None:
         # The runner's own record is authoritative: anything the leaf raised after it (its finally,
         # its close) is that leaf's teardown and is reported as cleanup, never as the primary.

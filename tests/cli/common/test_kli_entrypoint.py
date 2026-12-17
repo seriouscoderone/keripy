@@ -1615,3 +1615,47 @@ def test_a15_observed_cancellation_beats_a_mechanical_finish(heads, capsys, monk
     run.cleanup_failures.append(RuntimeError("close failed"))
     err = kli._normalize_legacy(run, None, None)
     assert err.code == "INTERRUPTED" and err.observation.cleanup == "failed"
+
+
+# ---- attempt 7 (review of da40b28f: M1 + minor) ----
+
+def test_a16_handler_level_interrupt_with_cancel_set_is_not_a_cleanup_failure():
+    """Review M1: dispatch already holds its own INTERRUPTED primary (gate conversion before the runner)
+    and nothing failed to close: 130, local/network unknown, cleanup=complete, no warning."""
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started = True
+    run.budget.cancel.mark()
+    err = kli._normalize_legacy(run, errors.interrupted_error(), None)
+    assert err.code == "INTERRUPTED" and err.exit_code == 130
+    assert err.observation.local == "unknown" and err.observation.cleanup == "complete"
+    assert err.retryable is False and not err.warnings
+    # raised KeyboardInterrupt inside the runner, converted by dispatch to a different interrupted object
+    run2 = kli.LegacyRun(_budget(), bounded=False)
+    run2.started, run2.raised = True, KeyboardInterrupt()
+    run2.budget.cancel.mark()
+    err = kli._normalize_legacy(run2, errors.interrupted_error(), None)
+    assert err.code == "INTERRUPTED" and err.observation.cleanup == "complete" and not err.warnings
+    # a real close failure is still reported in that shape
+    run2.cleanup_failures.append(RuntimeError("close failed"))
+    err = kli._normalize_legacy(run2, errors.interrupted_error(), None)
+    assert err.observation.cleanup == "failed" and any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+
+
+def test_a17_gate_stacks_under_the_entering_thread_not_the_constructing_one(monkeypatch):
+    """Review minor: a gate built on one thread and entered on another routes the entering thread."""
+    import builtins, threading
+    r, w = os.pipe()
+    os.write(w, b"from-worker\n")
+    os.close(w)
+    monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    gate = kli._InputGate(_budget(), bounded=False)      # constructed on the main thread
+    seen = []
+
+    def worker():
+        with gate:                                        # entered on the worker
+            seen.append(kli._InputGate._current() is gate)
+            seen.append(builtins.input("w? "))
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(5)
+    assert seen == [True, "from-worker"] and kli._InputGate._stacks == {}
