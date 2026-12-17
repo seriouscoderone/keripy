@@ -1,0 +1,8766 @@
+{
+ "contract_version": "1",
+ "baseline": "c8c1870c60744d505eba82602c83cb4796085f31",
+ "note": "Inert legacy seed (W-3/P1). Descriptors are conservative audited metadata, not runtime guarantees; P3 finishes semantic compilation.",
+ "groups": [
+  {
+   "path": [
+    "challenge"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "contacts"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "delegate"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "did"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "ends"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "escrow"
+   ],
+   "summary": "A collection of escrow operations"
+  },
+  {
+   "path": [
+    "exn"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "ipex"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "local"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "location"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "mailbox"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "migrate"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "multisig"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "notifications"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "oobi"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "passcode"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "ssh"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "vc"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "vc",
+    "registry"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "vc",
+    "schema"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "watcher"
+   ],
+   "summary": ""
+  },
+  {
+   "path": [
+    "witness"
+   ],
+   "summary": ""
+  }
+ ],
+ "commands": [
+  {
+   "contract_version": "1",
+   "command": "kli aid",
+   "path": [
+    "aid"
+   ],
+   "status": "legacy",
+   "summary": "Print the AID for a given alias",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli challenge generate",
+   "path": [
+    "challenge",
+    "generate"
+   ],
+   "status": "legacy",
+   "summary": "Generate a cryptographically random challenge phrase",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "strength",
+     "flags": [
+      "--strength",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "out",
+     "flags": [
+      "--out",
+      "-o"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli challenge respond",
+   "path": [
+    "challenge",
+    "respond"
+   ],
+   "status": "legacy",
+   "summary": "Respond to a list of challenge words by signing and sending an EXN response",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "words",
+     "flags": [
+      "--words",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "recipient",
+     "flags": [
+      "--recipient",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli challenge verify",
+   "path": [
+    "challenge",
+    "verify"
+   ],
+   "status": "legacy",
+   "summary": "Check mailbox for EXN challenge response messages and verify their signatures and data against provided words and signer",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "words",
+     "flags": [
+      "--words",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "generate",
+     "flags": [
+      "--generate",
+      "-g"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "strength",
+     "flags": [
+      "--strength"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "out",
+     "flags": [
+      "--out",
+      "-o"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "signer",
+     "flags": [
+      "--signer",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli clean",
+   "path": [
+    "clean"
+   ],
+   "status": "legacy",
+   "summary": "Cleans and migrates a database and keystore",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "temp",
+     "flags": [
+      "--temp",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts add",
+   "path": [
+    "contacts",
+    "add"
+   ],
+   "status": "legacy",
+   "summary": "Add a contact via OOBI resolution",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "oobi",
+     "flags": [
+      "--oobi",
+      "-o"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "fields",
+     "flags": [
+      "--field",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts delete",
+   "path": [
+    "contacts",
+    "delete"
+   ],
+   "status": "legacy",
+   "summary": "Delete a contact",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "aid",
+     "flags": [
+      "--aid",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "yes",
+     "flags": [
+      "--yes",
+      "-y"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts find",
+   "path": [
+    "contacts",
+    "find"
+   ],
+   "status": "legacy",
+   "summary": "Find contacts by field value",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "field",
+     "flags": [
+      "--field",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "value",
+     "flags": [
+      "--value",
+      "-v"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts get",
+   "path": [
+    "contacts",
+    "get"
+   ],
+   "status": "legacy",
+   "summary": "Get a single contact",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "aid",
+     "flags": [
+      "--aid",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts list",
+   "path": [
+    "contacts",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List existing contacts",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts query",
+   "path": [
+    "contacts",
+    "query"
+   ],
+   "status": "legacy",
+   "summary": "Query witnesses for latest key state of a contact",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "contact_aid",
+     "flags": [
+      "--contact-aid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "contact_alias",
+     "flags": [
+      "--contact-alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts rename",
+   "path": [
+    "contacts",
+    "rename"
+   ],
+   "status": "legacy",
+   "summary": "Rename a contact alias",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "aid",
+     "flags": [
+      "--aid",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "old_alias",
+     "flags": [
+      "--old-alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli contacts replace",
+   "path": [
+    "contacts",
+    "replace"
+   ],
+   "status": "legacy",
+   "summary": "Replace contact information for identifier prefix with alias information",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "prefix",
+     "flags": [
+      "--prefix",
+      "-o"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli decrypt",
+   "path": [
+    "decrypt"
+   ],
+   "status": "legacy",
+   "summary": "Decrypt arbitrary data for AIDs with Ed25519 public keys only",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli delegate confirm",
+   "path": [
+    "delegate",
+    "confirm"
+   ],
+   "status": "legacy",
+   "summary": "Confirm success delegate event (icp or rot) and gather and propagate witness receipts.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "interact",
+     "flags": [
+      "--interact",
+      "-i"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "auto",
+     "flags": [
+      "--auto",
+      "-Y"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "authenticate",
+     "flags": [
+      "--authenticate",
+      "-z"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "code",
+     "flags": [
+      "--code"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    },
+    {
+     "name": "code_time",
+     "flags": [
+      "--code-time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli delegate request",
+   "path": [
+    "delegate",
+    "request"
+   ],
+   "status": "legacy",
+   "summary": "Resend a delegation request message to a delegator that has not approved a previous delegation.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli did generate",
+   "path": [
+    "did",
+    "generate"
+   ],
+   "status": "legacy",
+   "summary": "Generate and print an AID's DID.",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "role",
+     "flags": [
+      "--role",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "url",
+     "flags": [
+      "--url",
+      "-u"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ends add",
+   "path": [
+    "ends",
+    "add"
+   ],
+   "status": "legacy",
+   "summary": "Add new endpoint role authorization.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "role",
+     "flags": [
+      "--role",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "eid",
+     "flags": [
+      "--eid",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ends export",
+   "path": [
+    "ends",
+    "export"
+   ],
+   "status": "legacy",
+   "summary": "Export end points",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "aid",
+     "flags": [
+      "--aid",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ends list",
+   "path": [
+    "ends",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "Add new endpoint role authorization.",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aid",
+     "flags": [
+      "--aid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli escrow clear",
+   "path": [
+    "escrow",
+    "clear"
+   ],
+   "status": "legacy",
+   "summary": "Clear escrows",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "force",
+     "flags": [
+      "--force"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli escrow list",
+   "path": [
+    "escrow",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "Views events in escrow state.",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "escrow",
+     "flags": [
+      "--escrow",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli event",
+   "path": [
+    "event"
+   ],
+   "status": "legacy",
+   "summary": "Print an event from an AID, or specific values from an event (defaults to latest event).",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-S"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "sn",
+     "flags": [
+      "--sn",
+      "-s"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "snh",
+     "flags": [
+      "--snh"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "raw",
+     "flags": [
+      "--raw",
+      "-r"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "json",
+     "flags": [
+      "--json",
+      "-j"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "seal",
+     "flags": [
+      "--seal"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli exn send",
+   "path": [
+    "exn",
+    "send"
+   ],
+   "status": "legacy",
+   "summary": "Send a generic EXN message with user-supplied route/topic/data",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "sender",
+     "flags": [
+      "--sender",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "recipient",
+     "flags": [
+      "--recipient",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "route",
+     "flags": [
+      "--route"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "topic",
+     "flags": [
+      "--topic"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli export",
+   "path": [
+    "export"
+   ],
+   "status": "legacy",
+   "summary": "Export key events in CESR stream format",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "files",
+     "flags": [
+      "--files"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "ends",
+     "flags": [
+      "--ends"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli import_",
+   "path": [
+    "import_"
+   ],
+   "status": "legacy",
+   "summary": "Import key events in CESR stream format",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "file",
+     "flags": [
+      "--file"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli incept",
+   "path": [
+    "incept"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a prefix",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config",
+     "flags": [
+      "--config",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "endpoint",
+     "flags": [
+      "--receipt-endpoint"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "proxy",
+     "flags": [
+      "--proxy"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "file",
+     "flags": [
+      "--file",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "transferable",
+     "flags": [
+      "--transferable",
+      "-tf"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "wits",
+     "flags": [
+      "--wits",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "toad",
+     "flags": [
+      "--toad",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "icount",
+     "flags": [
+      "--icount",
+      "-ic"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "isith",
+     "flags": [
+      "--isith",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "ncount",
+     "flags": [
+      "--ncount",
+      "-nc"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "nsith",
+     "flags": [
+      "--nsith",
+      "-x"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "est_only",
+     "flags": [
+      "--est-only",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "delpre",
+     "flags": [
+      "--delpre",
+      "-di"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli init",
+   "path": [
+    "init"
+   ],
+   "status": "legacy",
+   "summary": "Create a database and keystore",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "temp",
+     "flags": [
+      "--temp",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "salt",
+     "flags": [
+      "--salt",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    },
+    {
+     "name": "config_dir",
+     "flags": [
+      "--config-dir",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config_file",
+     "flags": [
+      "--config-file"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "nopasscode",
+     "flags": [
+      "--nopasscode"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "seed",
+     "flags": [
+      "--seed",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli interact",
+   "path": [
+    "interact"
+   ],
+   "status": "legacy",
+   "summary": "Create and publish an interaction event",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "endpoint",
+     "flags": [
+      "--receipt-endpoint"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "authenticate",
+     "flags": [
+      "--authenticate",
+      "-z"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "code",
+     "flags": [
+      "--code"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    },
+    {
+     "name": "code_time",
+     "flags": [
+      "--code-time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli introduce",
+   "path": [
+    "introduce"
+   ],
+   "status": "legacy",
+   "summary": "Send an rpy /introduce message to recipient with OOBI",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "recipient",
+     "flags": [
+      "--recipient"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "introducee",
+     "flags": [
+      "--introducee"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "role",
+     "flags": [
+      "--role",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex admit",
+   "path": [
+    "ipex",
+    "admit"
+   ],
+   "status": "legacy",
+   "summary": "Accept a credential being issued or presented in response to an IPEX grant",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "message",
+     "flags": [
+      "--message",
+      "-m"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex agree",
+   "path": [
+    "ipex",
+    "agree"
+   ],
+   "status": "legacy",
+   "summary": "Reply to IPEX offer message acknowledged willingness to accept offered credential",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex apply",
+   "path": [
+    "ipex",
+    "apply"
+   ],
+   "status": "legacy",
+   "summary": "Request a credential from another party by initiating an IPEX exchange",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex grant",
+   "path": [
+    "ipex",
+    "grant"
+   ],
+   "status": "legacy",
+   "summary": "Reply to IPEX agree message or initiate an IPEX exchange with a credential issuance or presentation",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "recipient",
+     "flags": [
+      "--recipient",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "message",
+     "flags": [
+      "--message",
+      "-m"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex join",
+   "path": [
+    "ipex",
+    "join"
+   ],
+   "status": "legacy",
+   "summary": "Join group multisig ipex events",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "auto",
+     "flags": [
+      "--auto",
+      "-Y"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex list",
+   "path": [
+    "ipex",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List notifications related to IPEX protocol messages",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "type",
+     "flags": [
+      "--type",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "poll",
+     "flags": [
+      "--poll",
+      "-P"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "sent",
+     "flags": [
+      "--sent"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex offer",
+   "path": [
+    "ipex",
+    "offer"
+   ],
+   "status": "legacy",
+   "summary": "Reply to IPEX apply message or initiate an IPEX exchange with an offer for a credential with certain characteristics",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ipex spurn",
+   "path": [
+    "ipex",
+    "spurn"
+   ],
+   "status": "legacy",
+   "summary": "Reject an IPEX apply, offer, agree or grant message",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "message",
+     "flags": [
+      "--message",
+      "-m"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli kevers",
+   "path": [
+    "kevers"
+   ],
+   "status": "legacy",
+   "summary": "Poll events at controller for prefix",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "prefix",
+     "flags": [
+      "--prefix"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "poll",
+     "flags": [
+      "--poll",
+      "-P"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli list",
+   "path": [
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List existing identifiers",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli local watch",
+   "path": [
+    "local",
+    "watch"
+   ],
+   "status": "legacy",
+   "summary": "Perform a one time watch of all current local AIDs",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli location add",
+   "path": [
+    "location",
+    "add"
+   ],
+   "status": "legacy",
+   "summary": "Add new endpoint location record.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "url",
+     "flags": [
+      "--url",
+      "-u"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "eid",
+     "flags": [
+      "--eid",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli mailbox add",
+   "path": [
+    "mailbox",
+    "add"
+   ],
+   "status": "legacy",
+   "summary": "Add mailbox role",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "mailbox",
+     "flags": [
+      "--mailbox",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli mailbox debug",
+   "path": [
+    "mailbox",
+    "debug"
+   ],
+   "status": "legacy",
+   "summary": "Display mailbox status for an identifier and witness",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness",
+     "flags": [
+      "--witness",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli mailbox list",
+   "path": [
+    "mailbox",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List current mailboxes",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli mailbox update",
+   "path": [
+    "mailbox",
+    "update"
+   ],
+   "status": "legacy",
+   "summary": "Update the index for a given topic for a witness",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config",
+     "flags": [
+      "--config",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness",
+     "flags": [
+      "--witness",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "topic",
+     "flags": [
+      "--topic",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "index",
+     "flags": [
+      "--index",
+      "-i"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli migrate list",
+   "path": [
+    "migrate",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "Lists the local LMDB migrations and their completion status",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "temp",
+     "flags": [
+      "--temp",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli migrate run",
+   "path": [
+    "migrate",
+    "run"
+   ],
+   "status": "legacy",
+   "summary": "Migrates a database and keystore",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "temp",
+     "flags": [
+      "--temp",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli migrate show",
+   "path": [
+    "migrate",
+    "show"
+   ],
+   "status": "legacy",
+   "summary": "Cleans and migrates a database and keystore",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "temp",
+     "flags": [
+      "--temp",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "migration",
+     "flags": [
+      "--migration",
+      "-m"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig continue_",
+   "path": [
+    "multisig",
+    "continue_"
+   ],
+   "status": "legacy",
+   "summary": "Process any incoming events that will progress local pending multisig events.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig demo",
+   "path": [
+    "multisig",
+    "demo"
+   ],
+   "status": "legacy",
+   "summary": "Run a demo collection of witnesses",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "file",
+     "flags": [
+      "--file",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig incept",
+   "path": [
+    "multisig",
+    "incept"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a group identifier prefix",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "wait",
+     "flags": [
+      "--wait",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "group",
+     "flags": [
+      "--group",
+      "-g"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "file",
+     "flags": [
+      "--file",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig interact",
+   "path": [
+    "multisig",
+    "interact"
+   ],
+   "status": "legacy",
+   "summary": "Begin or join a rotation of a group identifier",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aids",
+     "flags": [
+      "--aids",
+      "-g"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig join",
+   "path": [
+    "multisig",
+    "join"
+   ],
+   "status": "legacy",
+   "summary": "Join group multisig inception, rotation or interaction event.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "group",
+     "flags": [
+      "--group",
+      "-g"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "auto",
+     "flags": [
+      "--auto",
+      "-Y"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig notice",
+   "path": [
+    "multisig",
+    "notice"
+   ],
+   "status": "legacy",
+   "summary": "Notify other participants of the last event in a group multisig AID",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config",
+     "flags": [
+      "--config",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig rotate",
+   "path": [
+    "multisig",
+    "rotate"
+   ],
+   "status": "legacy",
+   "summary": "Begin or join a rotation of a group identifier",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "smids",
+     "flags": [
+      "--smids",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "rmids",
+     "flags": [
+      "--rmids"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "isith",
+     "flags": [
+      "--isith",
+      "-i"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "nsith",
+     "flags": [
+      "--nsith",
+      "-x"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "toad",
+     "flags": [
+      "--toad",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witnesses",
+     "flags": [
+      "--witnesses",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "cuts",
+     "flags": [
+      "--witness-cut",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness_add",
+     "flags": [
+      "--witness-add",
+      "-A"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig shell",
+   "path": [
+    "multisig",
+    "shell"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a prefix",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "static",
+     "flags": [
+      "--static-threshold",
+      "-t"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli multisig update",
+   "path": [
+    "multisig",
+    "update"
+   ],
+   "status": "legacy",
+   "summary": "Request KEL for local multisig AID from witness",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness",
+     "flags": [
+      "--witness",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "sn",
+     "flags": [
+      "--sn"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli nonce",
+   "path": [
+    "nonce"
+   ],
+   "status": "legacy",
+   "summary": "Print a new random nonce",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli notifications list",
+   "path": [
+    "notifications",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "Display notifications for an identifier",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli notifications mark",
+   "path": [
+    "notifications",
+    "mark"
+   ],
+   "status": "legacy",
+   "summary": "Display notifications for an identifier",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "rid",
+     "flags": [
+      "--rid",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "all",
+     "flags": [
+      "--all"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli notifications rem",
+   "path": [
+    "notifications",
+    "rem"
+   ],
+   "status": "legacy",
+   "summary": "Display notifications for an identifier",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "rid",
+     "flags": [
+      "--rid",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "all",
+     "flags": [
+      "--all"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli oobi clean",
+   "path": [
+    "oobi",
+    "clean"
+   ],
+   "status": "legacy",
+   "summary": "Display OOBIs waiting for resolution and allow for clean up",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli oobi generate",
+   "path": [
+    "oobi",
+    "generate"
+   ],
+   "status": "legacy",
+   "summary": "Generate and print role OOBIs for the AID of the provide alias.",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "role",
+     "flags": [
+      "--role",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli oobi resolve",
+   "path": [
+    "oobi",
+    "resolve"
+   ],
+   "status": "legacy",
+   "summary": "Resolve the provided OOBI",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "oobi",
+     "flags": [
+      "--oobi",
+      "-o"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "oobi_alias",
+     "flags": [
+      "--oobi-alias"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "force",
+     "flags": [
+      "--force"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli passcode generate",
+   "path": [
+    "passcode",
+    "generate"
+   ],
+   "status": "legacy",
+   "summary": "Print a new random salt",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli passcode remove",
+   "path": [
+    "passcode",
+    "remove"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a prefix",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli passcode set",
+   "path": [
+    "passcode",
+    "set"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a prefix",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "new",
+     "flags": [
+      "--new"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli query",
+   "path": [
+    "query"
+   ],
+   "status": "legacy",
+   "summary": "Request KEL from Witness",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "prefix",
+     "flags": [
+      "--prefix"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "anchor",
+     "flags": [
+      "--anchor"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli rename",
+   "path": [
+    "rename"
+   ],
+   "status": "legacy",
+   "summary": "Change the alias for a local identifier",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "new",
+     "flags": [],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli rollback",
+   "path": [
+    "rollback"
+   ],
+   "status": "legacy",
+   "summary": "Revert an unpublished interaction event at the end of a local KEL",
+   "mutability": "kel-irreversible",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli rotate",
+   "path": [
+    "rotate"
+   ],
+   "status": "legacy",
+   "summary": "Rotate keys",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "file",
+     "flags": [
+      "--file",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "next_count",
+     "flags": [
+      "--next-count",
+      "-C"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "endpoint",
+     "flags": [
+      "--receipt-endpoint"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "authenticate",
+     "flags": [
+      "--authenticate",
+      "-z"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "code",
+     "flags": [
+      "--code"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": []
+    },
+    {
+     "name": "code_time",
+     "flags": [
+      "--code-time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "proxy",
+     "flags": [
+      "--proxy"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "isith",
+     "flags": [
+      "--isith",
+      "-i"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "nsith",
+     "flags": [
+      "--nsith",
+      "-x"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "toad",
+     "flags": [
+      "--toad",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witnesses",
+     "flags": [
+      "--witnesses",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "cuts",
+     "flags": [
+      "--witness-cut",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness_add",
+     "flags": [
+      "--witness-add",
+      "-A"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli saidify",
+   "path": [
+    "saidify"
+   ],
+   "status": "legacy",
+   "summary": "Saidify a JSON file.",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "file",
+     "flags": [
+      "--file",
+      "-f"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "label",
+     "flags": [
+      "--label",
+      "-l"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli salt",
+   "path": [
+    "salt"
+   ],
+   "status": "legacy",
+   "summary": "Print a new random passcode",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli sign",
+   "path": [
+    "sign"
+   ],
+   "status": "legacy",
+   "summary": "Sign an arbitrary string",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "text",
+     "flags": [
+      "--text",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli ssh export",
+   "path": [
+    "ssh",
+    "export"
+   ],
+   "status": "legacy",
+   "summary": "Export keys of specified identifier for use with SSH",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "private",
+     "flags": [
+      "--private"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "username",
+     "flags": [
+      "--username"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli status",
+   "path": [
+    "status"
+   ],
+   "status": "legacy",
+   "summary": "View status of a local AID",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli time",
+   "path": [
+    "time"
+   ],
+   "status": "legacy",
+   "summary": "Print a new time",
+   "mutability": "read",
+   "effects": [
+    "read"
+   ],
+   "input_schema": null,
+   "parameters": [],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc create",
+   "path": [
+    "vc",
+    "create"
+   ],
+   "status": "legacy",
+   "summary": "Issue a verifiable credential",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "registry_name",
+     "flags": [
+      "--registry-name",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "schema",
+     "flags": [
+      "--schema",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "edges",
+     "flags": [
+      "--edges",
+      "-e"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "rules",
+     "flags": [
+      "--rules"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "recipient",
+     "flags": [
+      "--recipient",
+      "-R"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "data",
+     "flags": [
+      "--data",
+      "-d"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "credential",
+     "flags": [
+      "--credential"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "private",
+     "flags": [
+      "--private"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "private_credential_nonce",
+     "flags": [
+      "--private-credential-nonce"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "private_subject_nonce",
+     "flags": [
+      "--private-subject-nonce"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc export",
+   "path": [
+    "vc",
+    "export"
+   ],
+   "status": "legacy",
+   "summary": "Export credential from store and any related material",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "tels",
+     "flags": [
+      "--tels"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "kels",
+     "flags": [
+      "--kels"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "chains",
+     "flags": [
+      "--chains"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "full",
+     "flags": [
+      "--full"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "files",
+     "flags": [
+      "--files"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc import_",
+   "path": [
+    "vc",
+    "import_"
+   ],
+   "status": "legacy",
+   "summary": "Import an ACDC credential in CESR stream format",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "file",
+     "flags": [
+      "--file"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc list",
+   "path": [
+    "vc",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List credentials and check mailboxes for any newly issued credentials",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "poll",
+     "flags": [
+      "--poll",
+      "-P"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "issued",
+     "flags": [
+      "--issued",
+      "-i"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said",
+      "-s"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "schema",
+     "flags": [
+      "--schema"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc registry incept",
+   "path": [
+    "vc",
+    "registry",
+    "incept"
+   ],
+   "status": "legacy",
+   "summary": "Initialize a new credential registry",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "registry_name",
+     "flags": [
+      "--registry-name",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "nonce",
+     "flags": [
+      "--nonce"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "no_backers",
+     "flags": [
+      "--no-backers",
+      "-nb"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "backers",
+     "flags": [
+      "--backers"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "establishment_only",
+     "flags": [
+      "--establishment-only",
+      "-eo"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "usage",
+     "flags": [
+      "--usage",
+      "-u"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc registry list",
+   "path": [
+    "vc",
+    "registry",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List credential registry names and identifiers",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc registry status",
+   "path": [
+    "vc",
+    "registry",
+    "status"
+   ],
+   "status": "legacy",
+   "summary": "Checks the status of a credential registry",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "registry_name",
+     "flags": [
+      "--registry-name",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "verbose",
+     "flags": [
+      "--verbose",
+      "-V"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc revoke",
+   "path": [
+    "vc",
+    "revoke"
+   ],
+   "status": "legacy",
+   "summary": "Revoke a verifiable credential",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "registry_name",
+     "flags": [
+      "--registry-name",
+      "-r"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "said",
+     "flags": [
+      "--said"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "send",
+     "flags": [
+      "--send"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "time",
+     "flags": [
+      "--time"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli vc schema import_",
+   "path": [
+    "vc",
+    "schema",
+    "import_"
+   ],
+   "status": "legacy",
+   "summary": "Import ACDC JSON schema file into the schema database",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "schema",
+     "flags": [
+      "--schema",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli verify",
+   "path": [
+    "verify"
+   ],
+   "status": "legacy",
+   "summary": "Verify signature(s) on arbitrary data",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "prefix",
+     "flags": [
+      "--prefix"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "text",
+     "flags": [
+      "--text",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "signature",
+     "flags": [
+      "--signature",
+      "-s"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli version",
+   "path": [
+    "version"
+   ],
+   "status": "legacy",
+   "summary": "Print version of KLI",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli watcher add",
+   "path": [
+    "watcher",
+    "add"
+   ],
+   "status": "legacy",
+   "summary": "Add AID or Alias to list of AIDs for a watcher to watch",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "watcher",
+     "flags": [
+      "--watcher",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "watched",
+     "flags": [
+      "--watched",
+      "-W"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli watcher adjudicate",
+   "path": [
+    "watcher",
+    "adjudicate"
+   ],
+   "status": "legacy",
+   "summary": "Perform key event adjudication on any new key state from watchers.",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "toad",
+     "flags": [
+      "--toad",
+      "-t"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "watched",
+     "flags": [
+      "--watched",
+      "-W"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "poll",
+     "flags": [
+      "--poll",
+      "-P"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli watcher list",
+   "path": [
+    "watcher",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List current watchers",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli witness authenticate",
+   "path": [
+    "witness",
+    "authenticate"
+   ],
+   "status": "legacy",
+   "summary": "Perform authentication against an witness to get a OTP code",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "witness",
+     "flags": [
+      "--witness",
+      "-w"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "url",
+     "flags": [
+      "--url-only",
+      "-u"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli witness demo",
+   "path": [
+    "witness",
+    "demo"
+   ],
+   "status": "legacy",
+   "summary": "Run a demo collection of witnesses",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "loglevel",
+     "flags": [
+      "--loglevel"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "version",
+     "flags": [
+      "--version"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli witness list",
+   "path": [
+    "witness",
+    "list"
+   ],
+   "status": "legacy",
+   "summary": "List AIDs of witness for the provided AID",
+   "mutability": "local-write",
+   "effects": [
+    "read",
+    "local-write"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli witness start",
+   "path": [
+    "witness",
+    "start"
+   ],
+   "status": "legacy",
+   "summary": "Runs KERI witness controller.\nExample:\nwitness -H 5631 -t 5632\n",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "version",
+     "flags": [
+      "-V",
+      "--version"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "http",
+     "flags": [
+      "-H",
+      "--http"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "tcp",
+     "flags": [
+      "-T",
+      "--tcp"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "name",
+     "flags": [
+      "-n",
+      "--name"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config_dir",
+     "flags": [
+      "--config-dir",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config_file",
+     "flags": [
+      "--config-file"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "keypath",
+     "flags": [
+      "--keypath"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "certpath",
+     "flags": [
+      "--certpath"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "cafilepath",
+     "flags": [
+      "--cafilepath"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "loglevel",
+     "flags": [
+      "--loglevel"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "logdir",
+     "flags": [
+      "--logdir"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "logfile",
+     "flags": [
+      "--logfile"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "no_prompt",
+     "flags": [
+      "--no-prompt"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  },
+  {
+   "contract_version": "1",
+   "command": "kli witness submit",
+   "path": [
+    "witness",
+    "submit"
+   ],
+   "status": "legacy",
+   "summary": "Submit current event to witnesses for receipting",
+   "mutability": "network-coord",
+   "effects": [
+    "read",
+    "local-write",
+    "network-coord"
+   ],
+   "input_schema": null,
+   "parameters": [
+    {
+     "name": "name",
+     "flags": [
+      "--name",
+      "-n"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_NAME"
+     ]
+    },
+    {
+     "name": "base",
+     "flags": [
+      "--base",
+      "-b"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": [
+      "KLI_KEYSTORE_BASE"
+     ]
+    },
+    {
+     "name": "passcode",
+     "flags": [
+      "--passcode",
+      "-p"
+     ],
+     "arity": "1",
+     "secret": true,
+     "env": [
+      "KLI_KEYSTORE_PASSCODE"
+     ]
+    },
+    {
+     "name": "alias",
+     "flags": [
+      "--alias",
+      "-a"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "config",
+     "flags": [
+      "--config",
+      "-c"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "aeid",
+     "flags": [
+      "--aeid"
+     ],
+     "arity": "1",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "force",
+     "flags": [
+      "--force"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "endpoint",
+     "flags": [
+      "--receipt-endpoint"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    },
+    {
+     "name": "authenticate",
+     "flags": [
+      "--authenticate",
+      "-z"
+     ],
+     "arity": "0",
+     "secret": false,
+     "env": []
+    }
+   ],
+   "result_schema": null,
+   "item_schema": null,
+   "formats": [
+    "human"
+   ],
+   "features": [],
+   "exit_codes": [],
+   "protocol_versions": null
+  }
+ ]
+}
