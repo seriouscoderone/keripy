@@ -36,9 +36,21 @@ separately approved restoration tool would be needed before those witnesses can
 use the repaired build. Populated destinations and mixed ownership need their own
 resolution. Direct Python callers are affected too.
 
+Further checks found that sharing an issuer's open registry handle with a witness
+can remove pending issuer escrow membership. Opening the same path twice in one
+process fails instead. The proposed shared namespace needs a compatibility
+decision; a dedicated witness namespace avoids that default overlap but moves
+every witness registry. Neither design is frozen or approved.
+
+The proposed restoration copies, verifies and archives the old folder by rename.
+That needs approval and coordinated cutover for every owner of a shared source.
+Retiring it for the first owner alone could leave another witness starting empty.
+Existing openers also need a fixed-path correction: checking after opening is too
+late to prevent fallback effects.
+
 **You have not approved this startup refusal or a copy tool.** It is an additional
 operational interruption, so we cannot claim the result holds only two demos.
-The concrete transition choice and required restoration work must be settled
+The concrete namespace/transition choice and required restoration/opening work must be settled
 before this page becomes ready for approval. W-6/W-10 remain held.
 
 ## Inspection order for the later decision

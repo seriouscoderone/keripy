@@ -6,7 +6,7 @@
 - **Reviewer:** reviewer-adversarial; independent exact-SHA review pending.
 - **Human Approval Required:** Yes: witness library/default-path changes, transition refusals and any additional repair scope. Existing Decision B is already approved.
 - **Related Work Items:** W-12; W-13 independently reviews the escrow packet. W-10/W-6 remain held.
-- **Advisory Memos:** [W-12/Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q1-response.md), [W-12/Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q2-response.md), [W-12/Q3](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q3-response.md); [Q4 activation/guard questions](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-request.md) are pending.
+- **Advisory Memos:** [W-12/Q1](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q1-response.md), [W-12/Q2](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q2-response.md), [W-12/Q3](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q3-response.md), [W-12/Q4](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-Q4-response.md). All answered; [scope re-evaluation](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-scope-reevaluation.md) now blocks finalization.
 
 ## Context and authority
 
@@ -50,7 +50,9 @@ outside that packet.
 
 ### 2. Witness default owner and borrowed handles
 
-The proposed default owner is the Habery, matching ordinary Regery identity:
+The initial proposed owner is the Habery, matching ordinary Regery identity.
+This candidate is **not frozen**: Q4 establishes issuer/witness coexistence costs
+that require a namespace decision before review.
 
 ```python
 # Proposed setupWitness additions/defaults, not an implemented patch.
@@ -65,8 +67,10 @@ argument meanings. Preserve explicit `mbx` and `reger` objects exactly. Reject a
 closed injected handle or a Reger bound to a different Baser; do not reopen,
 replace or close borrowed handles. An injected handle is the caller's explicit
 storage choice, not proof of correct historical ownership.
-Q4 must confirm a supported dependency check: the pinned Reger uses
-`reger.tevers.db`, not a direct `reger.db` attribute.
+Q4 confirms `reger.tevers.db is hby.db` on the pin, not a direct `reger.db`
+attribute. Reject a supplied Reger with nonempty `registries`; the caller must
+never share it with an issuer Regery or populate local membership during its
+borrowed lifetime. The entry check alone cannot enforce that invariant.
 
 Only stores created by setupWitness receive owned closing doers. Setup must
 unwind those stores and listeners on every failure before returning the graph,
@@ -80,8 +84,14 @@ aliases within one persistent Habery must share a caller-opened Reger; otherwise
 two default opens of one physical LMDB path fail. Callers that need independent
 mailboxes per alias inject them explicitly. These are public library behavior
 changes, not just CLI path corrections. No alias-equals-name requirement is added.
-Q4 must resolve local-registry membership and nonlocal Tevery behavior before
-claiming that a Regery-owned injected handle and a fresh Reger are interchangeable.
+Q4 reproduces that the issuer-owned handle and fresh Reger are **not**
+interchangeable. A nonlocal witness using the issuer handle removes pending
+anchor-escrow membership; a fresh handle processes that fixture normally. This
+does not prove raw event/anchor erasure or impossible recovery. A default witness
+cannot coexist in one process with the open issuer environment at the same path.
+That limitation needs explicit approval or another namespace. A dedicated witness
+storage family is an alternative, not an allocated patch; it moves currently
+unchanged witnesses too.
 
 ### 3. Transition check: required design, not yet implementation-ready
 
@@ -106,8 +116,8 @@ need an explicit supported profile; this change does not silently propagate them
 | --- | --- |
 | Actual old and target paths are identical | Continue with the existing store; make no relocation claim. |
 | Different paths, old store genuinely absent or every application table empty | Continue; leave old files in place. |
-| Old has data and target is empty/missing | Stop before witness setup effects. An approved restoration is required. |
-| Old and target both have data | Stop; no implicit merge, replacement or projection. |
+| Different old path has data, regardless of target contents | Stop before witness setup effects. An approved restoration/retirement is required. |
+| Old path clear but target has data | Q4 recommends admission without owner verification; this policy is not adopted or approved. Resolve its scope before implementation. |
 | Old registry has issuer/credential rows, ownership is mixed/unknown, or an inventory cannot be read safely | Stop; report paths/table counts without private bodies. |
 
 This table is not permission to delete, move, filter, re-sign, renumber or reset
@@ -115,12 +125,13 @@ any data. A stopped witness serves no receipts or queries. The previous build
 can still use its previous paths, but restoring code is not a migration and must
 not overwrite data produced by either build.
 
-**Unresolved:** keeping the old source after copying makes both paths nonempty,
-so the proposed table would refuse every later restart. Q4 must define a durable
-activation/retirement rule before this becomes an implementation contract. Old
-source absence/emptiness also cannot prove that an existing destination belongs
-to this owner: another legacy witness alias can equal the target name. Same-path
-identity preserves routing but does not certify historically unmixed content.
+Q4 proposes retiring the old source by an approved rename outside active store
+namespaces after verified copying. This permits target writes/restarts without
+a marker, but is not a complete cutover contract: retiring one shared source
+after restoring only its first owner can make another owner's guard see absence
+and start empty. All confirmed owners, unknown-owner cases and both component
+transitions need coordinated activation. Absence alone is not proof of
+restoration. Same-path identity does not certify historically unmixed content.
 
 Q2 demonstrates a direct `lmdb.open(..., readonly=True, create=False)` inventory
 that avoids Filer creation/chmod in its scratch cases. It may touch `lock.mdb`;
@@ -129,8 +140,17 @@ guard. The remaining implementation contract must cover one consistent read
 transaction, all named tables and unexpected main-table records, existing
 unreadable/incomplete folders, canonical path identity/replacement and both
 roots. A skipped `__version__` value is metadata, not evidence of ownership.
-The probe succeeds while another writer is open; it cannot establish that old
+Q4 sketches one-transaction table counts and malformed/main-record checks. Empty
+folders or only `lock.mdb` are no-data candidates; unexpected content must fail.
+Its code does not consistently reject extra files beside a valid `data.mdb`, so
+it is not the finished guard. The probe cannot establish that old
 noncooperating writers stopped. Operator quiescence remains a prerequisite.
+
+Q4 confirms another library gate: existing openers can silently select a fallback
+root. Comparing `.path` afterward detects this only after effects may occur and
+cannot satisfy ADR-008. A scoped exact-path/no-fallback opener is required before
+affected profiles activate. Post-effect cleanup is insufficient. No hio patch,
+dependency change or private initialization copied into the CLI is authorized.
 
 ### 4. Restoration is a separate gated dependency
 
@@ -230,8 +250,9 @@ All tests force **both** persistent roots into scratch, close fixture handles
 before reopening paths, stub listeners/network, and record exact source/runtime.
 The advisor's small v1 fixtures do not establish backer, v2, large-store or crash
 recovery behavior. [Independent baseline validation](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-12-independent-validation.md)
-ran Q1/Q2/Q3 successfully (21, 15 and 13 checks) and records harness limits; it
-verifies neither the proposed guard/copy tool nor a complete refresh or 2C design.
+ran Q1/Q2/Q3/Q4 successfully (21, 15, 13 and 17 checks) and records harness
+limits; it verifies neither the guard/copy/retirement tool nor a complete refresh
+or 2C design. Retirement sketches do not establish crash safety.
 
 1. Escrow: implement only its separate accepted packet and test actual based
    selection, wrong-store absence, closed LMDB handles and borrowed Baser lifetime.
@@ -256,7 +277,7 @@ verifies neither the proposed guard/copy tool nor a complete refresh or 2C desig
 
 ## Open gates
 
-Q4 activation/ownership and the finished guard contract,
-transition availability/tool scope, exact-SHA review and one reviewed human
+Supervisor scope re-evaluation after Q4, a concrete namespace/exact-path opener
+contract, coordinated transition scope, exact-SHA review and one reviewed human
 decision page are outstanding. This draft is not an approval request. No source
 patch, data operation, new popup or W-6 release follows from its existence.

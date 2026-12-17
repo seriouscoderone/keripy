@@ -1,4 +1,4 @@
-# W-12/Q1–Q3: Independent baseline reproduction
+# W-12/Q1–Q4: Independent baseline reproduction
 
 Architect's helper independently ran the unchanged advisor scripts against
 `/Users/seriouscoderone/code/KERI/keripy-wt-arch/src` at docs HEAD
@@ -89,3 +89,37 @@ Limits:
 No new refresh hook, critical-section lease, H-5 repair, resumable command or
 changed service lifetime was implemented or approved. Q3's recommendations
 remain subject to the original contracts and the separate gates in ADR-009.
+
+## Q4: Probe, role semantics and retirement sketches
+
+Unchanged Q4 passed independently: **17 PASS** including fixture check D0,
+exit 0, 3.891 seconds, empty stderr. Same Python/dependencies/scratch harness,
+with pinned source unchanged at docs HEAD
+`db337bdfed5989ce693031488df85799d49e9e66`. The 180-second process-group timeout
+did not fire; no worker survived. All three input hashes stayed unchanged.
+
+The [Q4 report](/Users/seriouscoderone/code/KERI/.herdr-synapse/kli-agentic-upgrade/artifacts/W-12-validation/Q4/report.json),
+runner, logs and input snapshots are archived together; originals are in
+`/private/tmp/w12-q4-validation-65l0yjqr`.
+
+- R1–R4 are sequential mailbox sketches, not actual crashes, power loss,
+  durable rename or coordinated multi-owner/registry/mailbox activation. R4
+  demonstrates writes through a retained handle after rename. No anchor audit.
+- I1–I3 reproduce the local-registry hazard. Precisely, the generic-error handler
+  removes a `taes` index, not its `tvts` event or `ancs` anchor bytes. I1 observes
+  no accepted replay after one issuer pass; permanent unrecoverability is unproved.
+- I5 inspects one mailbox fixture. Destination-owner admission/diagnostics and
+  anchor validation are not implemented or established by it.
+- P1 permits extra files beside a valid `data.mdb`, although the memo says other
+  files stop. The fixture tests stray files without a valid data file only.
+- P2 genuinely holds one read transaction. Two table counts matched while
+  growing from 29,510 to 30,070. This does not establish cross-store coherence,
+  path-race safety or startup order.
+- C1 forces partial-open Reger cleanup successfully. One-step retry failure is
+  printed but unasserted; Mailboxer equivalence remains inferred. C4 checks the
+  old signature without testing the proposed argument binding.
+
+These checks do not accept a finished guard, opener, migration or retirement
+tool. Q4 answers the consultation; namespace/coexistence, exact opening and
+coordinated cutover now require scope re-evaluation rather than another claim
+that the narrow path edits deliver operational availability.

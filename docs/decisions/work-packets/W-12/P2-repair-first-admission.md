@@ -21,6 +21,8 @@ schema, envelope, dependency, packaging or version change is allocated.
    changes after ADR-009/human approval, with a finished noncreating transition
    guard and public-library compatibility contract. Library source ownership and
    tests belong to their separately assigned repair item, not this supplement.
+   Q4 requires namespace/coexistence re-evaluation and an exact-path/no-fallback
+   opener; a post-open `.path` check cannot satisfy before-effect claims.
 3. A human decision on newly identified startup refusals and any separately
    approved restoration tool. Path-only repair does not satisfy operational
    availability for changed old stores with data. Mixed owners/populated targets
