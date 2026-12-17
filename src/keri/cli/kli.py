@@ -20,7 +20,7 @@ import time
 from types import MethodType
 
 from .common import errors
-from .common.catalog import lex, public_flags
+from .common.catalog import lex, public_flags, public_paths
 from .common.outputting import OutputMode, Renderer, command_string, resolve_output
 from .common.terming import set_machine_mode
 
@@ -151,11 +151,9 @@ def _dispatch_legacy(renderer, lexed):
         except errors.KliError as error:
             return renderer.error(error)
         except SystemExit as leave:
-            exc = RuntimeError("legacy handler exited")
-            exc.__cause__ = None
-            error = errors.internal_error()
+            # ADR-001 §4: a legacy SystemExit (even code 0) is not proof of success.
             _debug_diagnostics(renderer, leave)
-            return renderer.error(error)
+            return renderer.error(errors.internal_error())
         except Exception as exc:  # noqa: BLE001 - central boundary, never re-raised
             _debug_diagnostics(renderer, exc)
             return renderer.error(errors.internal_error())
@@ -181,8 +179,7 @@ def main(argv=None):
             return renderer.error(mode_error)
 
         if lexed.unknown is not None:
-            hints = difflib.get_close_matches(" ".join(lexed.path + (lexed.unknown,)),
-                                              __import__("keri.cli.common.catalog", fromlist=["public_paths"]).public_paths(),
+            hints = difflib.get_close_matches(" ".join(lexed.path + (lexed.unknown,)), public_paths(),
                                               n=3, cutoff=0.7)
             return renderer.error(errors.usage_error("UNKNOWN_COMMAND", did_you_mean=hints, resource_type="command"))
 
