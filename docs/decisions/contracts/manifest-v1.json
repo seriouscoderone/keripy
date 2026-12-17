@@ -1,0 +1,55 @@
+{
+  "contract_version": "1",
+  "status": "proposed",
+  "work_item": "W-2",
+  "baseline": {
+    "keripy": "c8c1870c60744d505eba82602c83cb4796085f31",
+    "bible": "71fca938cd39c9af61bc3b0e51095351b85493ed"
+  },
+  "schemas": {
+    "envelope": "envelope-v1.schema.json",
+    "command": "command-v1.schema.json",
+    "capabilities": "capabilities-v1.schema.json"
+  },
+  "exit_codes": {
+    "0": "success",
+    "1": "internal",
+    "2": "usage",
+    "3": "not-found",
+    "4": "auth",
+    "5": "conflict",
+    "6": "lock",
+    "7": "timeout",
+    "8": "input-required",
+    "9": "verification",
+    "10": "dry-run-success",
+    "130": "interrupted"
+  },
+  "choices": {
+    "dry_run_success_exit": 10,
+    "verification_failure_exit": 9,
+    "unsupported_capability_exit": 2,
+    "explicit_help": "human-text-exit-0",
+    "empty_invocation": "human-help-exit-0; explicit-machine-mode-usage-exit-2",
+    "invalid_output": "usage-exit-2-json-fallback",
+    "ndjson": "zero-or-more-item-records-then-one-result-record"
+  },
+  "human_reserved": [
+    "JSON envelope and catalog schema v1 freeze",
+    "semantic exit code table including dry-run=10 and verification=9",
+    "machine-mode help/no-command/output-selection behavior and changed error streams/statuses",
+    "strict flag abbreviation rejection; conditional incompatibilities with old flags"
+  ],
+  "runtime_changes": false,
+  "approval": {
+    "reviewer": null,
+    "human": null
+  },
+  "advisories": [
+    {
+      "correlation": "W-2/Q1",
+      "snapshot": "../advisories/W-2-Q1-response.md",
+      "sha256": "60ee75f62326e96ddfb2764dbf440a59bfa56aa65a8a300ed2f728518e4e762d"
+    }
+  ]
+}
