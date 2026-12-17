@@ -50,12 +50,23 @@ invocations before activation; no unlisted shutdown is authorized. A lock on the
 wrong physical store is not a routing correction. No dummy identity, global lock,
 library monkeypatch or copied private initialization is permitted.
 
+For an empty-base witness, do not infer all paths from `--name`: claim the actual
+`reg/<alias>` and `mbx/<base>/<alias>` plus the selected Habery resources. The
+alias registry can overlap another keystore's registry. If ownership cannot be
+established, return that exact case for a separate human decision rather than
+silently admitting it or expanding the named holds.
+
 Implement the exact `NOTIFICATION_NAMESPACE_CHANGED` warning in the owned
 common/runtime adapter before affected based-Notifier mutation, through existing
 human stderr/typed public-warning output. Do not open/read old shared notices to
 produce it. No help/discovery warning, new flag, silent migration, filtering,
 re-signing, deletion or removal-verification fix is allocated. Operator acceptance
 of changed old-note visibility is part of Decision B, not a consent token.
+Pre-upgrade instructions must say to finish/reconcile pending requests with the
+**previous kli/application and previous keripy version before upgrading**; the
+new runtime warning cannot retrieve old based notes. H-14 also affects non-CLI
+Python applications using based Notifiers; the library emits no warning, so the
+human must coordinate those upgrades separately. No application upgrade is run.
 
 ## Observable Acceptance and Evidence
 

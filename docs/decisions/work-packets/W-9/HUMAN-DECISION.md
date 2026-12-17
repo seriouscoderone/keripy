@@ -19,6 +19,9 @@ Request approval to refuse only:
 
 Additional unsupported working commands must be named and returned for another
 decision before release; this is not blanket refusal authority.
+Even with an empty base, witness-start profiles must claim the alias-named
+registry/mailbox paths and establish ownership; the caller's name alone is
+insufficient. An unresolved alias collision returns for another decision.
 
 **B — H-14 library fix and notification visibility transition.** Authorize only
 adding `base=hby.base` to default `Noter` construction in
@@ -27,11 +30,19 @@ injection, empty-base paths and the public constructor API remain unchanged.
 This prevents future same-name/different-base Noter mixing on native CLI roots.
 
 For nonempty bases, old notifications remain in the former shared unbased store
-and are not shown in the corrected namespace. Operators must reconcile prior
-pending requests before deploying/using it. Emit ADR-008's exact static
+and are not shown in the corrected namespace. Operators must finish/reconcile
+pending requests with the **previous kli/application and previous keripy version
+before upgrading**. The new CLI cannot display those old notices. Emit ADR-008's exact static
 `NOTIFICATION_NAMESPACE_CHANGED` warning before affected execution, without
 reading old notes. Empty-base stores retain their existing contents, including
 any old mixing; the library removal-verification defect is not repaired here.
+
+This is a shared-library change for **all Python consumers using a nonempty
+Notifier base**, including Locksmith's source-verified configured-base workflows. Other applications receive
+no CLI warning. Approval must cover that library behavior and coordinated
+pre-upgrade handling across affected applications; no application is upgraded by
+this work. If new notices already exist after an upgrade, switching versions
+alone hides one store or the other and is not an approved migration strategy.
 
 No automatic move, merge, deletion, re-signing, migration tool, custom-root fix,
 other library routing edit, dependency, schema/exit-code change, merge or push

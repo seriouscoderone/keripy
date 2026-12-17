@@ -6,7 +6,7 @@
 - **Reviewer:** reviewer-adversarial; exact-SHA review pending
 - **Human Approval Required:** Yes: Decision A's named compatibility holds and narrow P1 reopening; Decision B's H-14 library edit and notification transition policy
 - **Related Work Item:** W-9; W-6 depends on this contract; H-14 needs explicitly extended W-6 ownership, other library corrections need separate items
-- **Advisory Memos Cited:** [Immutable W-9/Q1 response](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-9-Q1-response.md), board343; it corrects board313/F-16 via F-17
+- **Advisory Memos Cited:** [Immutable W-9/Q1 response](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-9-Q1-response.md), board343, and [Q1a transition clarification](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-9-Q1a-transition-clarification.md), board369; Q1 corrects board313/F-16 via F-17
 
 ## Context
 
@@ -68,6 +68,14 @@ approve "better locking". W-6 must wait if that approval is absent. The full
 supported/held profile inventory accompanies its implementation review. Existing
 help/discovery remain available, and no descriptor is promoted by a profile.
 
+An empty-base witness invocation is not implicitly covered by its caller's
+`--name` lease. Its actual profile must include `Reger` at `reg/<alias>` and
+`Mailboxer` at `mbx/<base>/<alias>`, separately from the selected Habery name.
+That alias-named registry may already belong to another keystore. Establish the
+actual ownership/overlap, rather than calling an extra lease a routing repair;
+if unresolved, return the exact invocation to the human before activation under
+the additional-coverage rule above. No blanket empty-base refusal is inferred.
+
 Different primary keystores still have different primary lock identities. They
 may contend on an additional physical-resource claim only when that actual
 resource is shared under an explicitly valid profile. Wrong-owner aliasing is
@@ -115,17 +123,28 @@ and never use `Notifier.rem` to select owners. Empty-base stores keep their old
 contents, including any already mixed rows; H-14 does not repair that history or
 the CLI's existing raw-note verification behavior.
 
-Authorize this only with an explicit transition decision: operators reconcile
-prior pending requests before deploying/using the changed based namespace;
-existing shared rows stay byte-for-byte in place and a migration/ownership tool
-requires separate design and approval. Reverting code switches visibility again;
-it is not a data migration or rollback strategy.
+Authorize this only with an explicit pre-upgrade transition decision: operators
+finish/reconcile prior pending requests with the **previous kli/application and
+previous keripy version before upgrading**. The changed based CLI cannot show
+those old notes, so its runtime warning is too late to perform that prerequisite.
+Existing shared rows stay byte-for-byte in place; a migration/ownership tool
+requires separate design and approval. If upgraded use has already created new
+notes, switching versions hides one store or the other: inspect/reconcile both
+under a separate plan rather than automatically downgrading.
+
+The library edit affects **every Python consumer using Notifier with a nonempty
+base**, not just `kli`; the Q1a source audit independently confirms Locksmith's
+main vault is one such consumer when configured with a nonempty base.
+Only the CLI adapter emits the warning below. The library stays presentation-free
+and other applications get no automatic notice. Human Decision B must therefore
+cover the shared-library behavior and coordination of affected application
+upgrades; no application code change or broad upgrade is authorized here.
 
 For CLI execution that uses Notifier with a nonempty base, emit the following
 public static warning once per invocation, before any affected store mutation:
 
 ```json
-{"code":"NOTIFICATION_NAMESPACE_CHANGED","message":"Notification storage now follows --base. Older notifications may remain in the former shared store and are not moved. Reconcile pending requests before using this namespace."}
+{"code":"NOTIFICATION_NAMESPACE_CHANGED","message":"Notification storage now follows --base. Older shared notices are not moved. Pending requests must be reconciled with the previous kli before upgrading; this invocation cannot show or migrate those notices."}
 ```
 
 Use the existing human stderr/typed warning path; future upgraded machine output
@@ -166,7 +185,7 @@ initialization into the CLI or monkeypatch constructors as a workaround.
 3. Both demo commands fail usage/2 before constructors in W-6; no live LMDB/config/file/network side effects occur on rejection. Enabling either requires a separately scoped migration/profile and review. Public options-file inputs cannot silently select a new graph after admission. Verify both named nonempty-base registry holds and do not invent extra command refusals.
 4. Scope-mediated undeclared requests, root fallback and lease upgrades reject before opening resources. Instrument opaque nested/failing constructors only in disposable tests: a footprint mismatch invalidates the profile, which then rejects before dispatch. Do not claim production interception of arbitrary Python I/O. No successful outcome is returned with active write-capable cleanup or released protection.
 5. Prove the admission bridge runs before legacy command-tree import; source environment/secret resolution remains bounded under the original budget. Preserve help/discovery behavior and all P1 output/policy/outcome tests.
-6. Decision B, if approved: isolate every primary/alternate test root under scratch; prove same-name/different-base Noter paths and signatures separate, explicit injection and empty-base behavior remain, and old shared store bytes are unchanged. Include persistent tests, since independent temporary heads can mask the alias. Verify the exact static transition warning before affected writes, no old-note reads, and no help/discovery warning. Do not claim custom-head, verified legacy-note display or migration coverage from the base-only patch.
+6. Decision B, if approved: isolate every primary/alternate test root under scratch; prove same-name/different-base Noter paths and signatures separate, explicit injection and empty-base behavior remain, and old shared store bytes are unchanged. Include persistent tests, since independent temporary heads can mask the alias. Verify the exact static transition warning before affected writes, no old-note reads, and no help/discovery warning. Pre-upgrade instructions name the previous application/library version and disclose that non-CLI consumers receive no automatic warning. Do not claim custom-head, verified legacy-note display or migration coverage from the base-only patch.
 
 W-9 is documentation only. No runtime conformance, library fix, data migration
 or broad safe-dispatch coverage is asserted by this ADR.
