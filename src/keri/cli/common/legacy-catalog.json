@@ -4554,9 +4554,10 @@
    ],
    "status": "legacy",
    "summary": "Run a demo collection of witnesses",
-   "mutability": "read",
+   "mutability": "local-write",
    "effects": [
-    "read"
+    "read",
+    "local-write"
    ],
    "input_schema": null,
    "parameters": [

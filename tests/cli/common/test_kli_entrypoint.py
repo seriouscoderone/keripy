@@ -90,6 +90,7 @@ def test_effects_are_a_conservative_union_consistent_with_mutability():
     # architect ruling #280 / advisor #269: store-opening legacy reads disclose local-write
     assert by_path["status"]["mutability"] == "local-write"
     assert by_path["saidify"]["mutability"] == "local-write"  # truncates --file in place (#304)
+    assert by_path["multisig demo"]["mutability"] == "local-write"  # opens three writable stores (#308)
     assert set(by_path["status"]["effects"]) == {"read", "local-write"}
     # pure non-store reads stay read-only
     for name in ("time", "nonce", "salt", "passcode generate", "challenge generate"):
