@@ -435,3 +435,195 @@ def test_execute_in_main_thread_observes_sigint_as_interrupted_without_raising()
     out = runtime.execute(op, policy=RunPolicy(timeout_s=5))
     assert out.failure.kind == "interrupted" and log == ["+", "-"]
     assert signal.getsignal(signal.SIGINT) is before
+
+
+# ---------------------------------------------------------------------------
+# Section C: CLI adapter (Task 8) — runtime flags, dispatch profiles, holds
+# ---------------------------------------------------------------------------
+
+import argparse
+import sys
+
+from keri.app import configing, keeping, notifying, storing
+from keri.cli.common import catalog, errors
+from keri.cli.common import runtime as cruntime
+from keri.db import basing
+from keri.vdr import eventing as veventing
+
+
+@pytest.fixture
+def heads(tmp_path, monkeypatch):
+    primary, alt = tmp_path / "primary", tmp_path / "alt"
+    for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                 storing.Mailboxer):
+        monkeypatch.setattr(klas, "HeadDirPath", str(primary))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(alt))
+    return str(primary), str(alt)
+
+
+def pre(path, argv):
+    leaf = catalog.describe(path)
+    return catalog.build_parser(leaf).parse_args(list(argv))
+
+
+def test_parse_runtime_flags_strips_flags_and_reads_env():
+    flags = cruntime.parse_runtime_flags(["status", "--timeout", "2.5", "--name", "x", "--once",
+                                          "--lock-timeout=0", "--non-interactive"], {})
+    assert flags.timeout == 2.5 and flags.lock_timeout == 0 and flags.once and flags.non_interactive
+    assert flags.argv == ("status", "--name", "x") and flags.explicit_timeout is True
+    flags = cruntime.parse_runtime_flags(["time"], {"KLI_TIMEOUT": "7"})
+    assert flags.timeout == 7.0 and flags.explicit_timeout is True and flags.lock_timeout is None
+    flags = cruntime.parse_runtime_flags(["time"], {})
+    assert flags.timeout == 30.0 and flags.explicit_timeout is False and flags.non_interactive is False
+    flags = cruntime.parse_runtime_flags(["x", "--", "--timeout", "1"], {})
+    assert flags.argv == ("x", "--", "--timeout", "1") and flags.explicit_timeout is False
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "abc", "", "1e400"])
+def test_parse_runtime_flags_rejects_invalid_timeouts(value):
+    with pytest.raises(errors.KliError) as info:
+        cruntime.parse_runtime_flags(["time", "--timeout", value], {})
+    assert info.value.code == "INVALID_TIMEOUT" and info.value.exit_code == 2 and info.value.argument == "--timeout"
+    with pytest.raises(errors.KliError) as info:
+        cruntime.parse_runtime_flags(["time"], {"KLI_TIMEOUT": value})
+    assert info.value.code == "INVALID_TIMEOUT"
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "abc"])
+def test_parse_runtime_flags_rejects_invalid_lock_timeouts(value):
+    with pytest.raises(errors.KliError) as info:
+        cruntime.parse_runtime_flags(["time", "--lock-timeout", value], {})
+    assert info.value.code == "INVALID_LOCK_TIMEOUT" and info.value.argument == "--lock-timeout"
+
+
+def test_parse_runtime_flags_missing_value_is_usage_error():
+    with pytest.raises(errors.KliError) as info:
+        cruntime.parse_runtime_flags(["time", "--timeout"], {})
+    assert info.value.code == "INVALID_TIMEOUT"
+
+
+def test_start_budget_uses_flags():
+    flags = cruntime.parse_runtime_flags(["time", "--timeout", "3", "--once"], {})
+    budget = cruntime.start_budget(flags)
+    assert budget.deadline - budget.started == pytest.approx(3.0) and isinstance(budget.cancel, Cancellation)
+
+
+def test_profiles_without_keystore_claim_nothing(heads):
+    for path, argv in ((("time",), []), (("salt",), []), (("nonce",), []), (("passcode", "generate"), []),
+                       (("version",), [])):
+        prof = cruntime.profile_for(path, pre(path, argv))
+        assert prof.mode == "none" and prof.claims == () and prof.hold is None, path
+    prof = cruntime.profile_for(("version",), pre(("version",), ["--name", "x"]))
+    assert prof.mode == "write"
+
+
+def test_keystore_profile_claims_ks_db_cf_and_not_under_scratch(heads):
+    primary, _ = heads
+    prof = cruntime.profile_for(("notifications", "list"), pre(("notifications", "list"),
+                                                              ["--name", "n", "--base", "b", "--alias", "a"]))
+    kinds = {c.kind: c for c in prof.claims}
+    assert set(kinds) == {"ks", "db", "cf", "not"} and prof.mode == "write" and prof.notifier_based
+    for c in prof.claims:
+        assert c.path.startswith(primary + os.sep) and c.mode is AccessMode.WRITE, c
+    assert kinds["ks"].path.endswith(os.path.join("keri", "ks", "b", "n"))
+    assert kinds["not"].path.endswith(os.path.join("keri", "not", "b", "n"))
+    assert prof.lock_root == os.path.join(primary, "keri", "locks")
+    assert prof.name == "n" and prof.base == "b" and prof.aeid_guard is True
+    plain = cruntime.profile_for(("aid",), pre(("aid",), ["--name", "n", "--alias", "a"]))
+    assert {c.kind for c in plain.claims} == {"ks", "db", "cf"} and not plain.notifier_based
+
+
+def test_registry_commands_claim_the_registry_path(heads):
+    prof = cruntime.profile_for(("vc", "create"), pre(("vc", "create"), ["--name", "n", "--base", "b",
+                                                                        "--registry-name", "r", "--alias", "a",
+                                                                        "--schema", "s"]))
+    kinds = {c.kind: c for c in prof.claims}
+    assert "reg" in kinds and kinds["reg"].path.endswith(os.path.join("keri", "reg", "b", "n"))
+    assert prof.notifier_based
+
+
+def test_init_profile_is_create_without_aeid_guard(heads):
+    prof = cruntime.profile_for(("init",), pre(("init",), ["--name", "n", "--nopasscode"]))
+    # init also constructs a Regery (init.py), so the registry path is claimed as well
+    assert prof.mode == "create" and prof.aeid_guard is False
+    assert {c.kind for c in prof.claims} == {"ks", "db", "cf", "reg"}
+
+
+def test_init_with_config_file_claims_the_config_path(heads, tmp_path):
+    cfgdir = str(tmp_path / "cfg")
+    prof = cruntime.profile_for(("init",), pre(("init",), ["--name", "n", "--config-dir", cfgdir,
+                                                           "--config-file", "demo"]))
+    cfs = [c for c in prof.claims if c.kind == "cf"]
+    assert any(c.path.startswith(cfgdir) and c.path.endswith("demo.json") for c in cfs), cfs
+
+
+def test_demo_commands_are_held(heads):
+    for path, argv in ((("multisig", "demo"), []), (("witness", "demo"), [])):
+        prof = cruntime.profile_for(path, pre(path, argv))
+        assert prof.hold == "demo-command" and prof.claims == ()
+
+
+def test_witness_start_nonempty_base_is_held(heads):
+    prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"), ["--name", "w", "--alias", "wit",
+                                                                                  "--base", "b"]))
+    assert prof.hold == "based-witness" and prof.claims == ()
+
+
+def test_witness_start_empty_base_with_existing_registry_is_ownership_unknown(heads):
+    primary, alt = heads
+    for root, tail in ((primary, "keri"), (alt, ".keri")):
+        reg = os.path.join(root, tail, "reg", "wit")
+        os.makedirs(reg)
+        try:
+            prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"),
+                                                                  ["--name", "wit", "--alias", "wit"]))
+            assert prof.supported is False and prof.reason == "ownership-unknown" and prof.claims == ()
+        finally:
+            os.rmdir(reg)
+    assert not os.path.exists(os.path.join(primary, "keri", "locks"))
+
+
+def test_witness_start_empty_base_without_registry_is_admitted_as_creation(heads):
+    primary, _ = heads
+    os.makedirs(os.path.join(primary, "keri", "mbx", "wit"))   # an existing mailbox is not a hold
+    prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"), ["--name", "w", "--alias", "wit"]))
+    assert prof.supported and prof.hold is None and prof.mode == "create"
+    kinds = {c.kind: c for c in prof.claims}
+    assert kinds["reg"].path.endswith(os.path.join("keri", "reg", "wit"))
+    assert kinds["mbx"].path.endswith(os.path.join("keri", "mbx", "wit"))
+    assert {"ks", "db", "cf"} <= set(kinds)
+    assert not os.path.exists(os.path.join(primary, "keri", "reg"))   # the check created nothing
+    assert prof.own_loop is True
+
+
+def test_profile_for_rotate_marks_rotation_guard(heads):
+    prof = cruntime.profile_for(("rotate",), pre(("rotate",), ["--name", "n", "--alias", "a"]))
+    assert prof.rotation_guard is True
+    other = cruntime.profile_for(("interact",), pre(("interact",), ["--name", "n", "--alias", "a"]))
+    assert other.rotation_guard is False
+
+
+def test_namespace_warning_text_is_exact():
+    w = cruntime.namespace_warning()
+    assert w["code"] == "NOTIFICATION_NAMESPACE_CHANGED"
+    assert w["message"] == ("Notification storage now follows --base. Older shared notices are not moved. "
+                            "Pending requests must be reconciled with the previous kli before upgrading; "
+                            "this invocation cannot show or migrate those notices.")
+
+
+def test_profile_inventory_covers_every_catalog_leaf(heads):
+    """Every leaf has a profile; keystore leaves claim ks/db/cf; the inventory names each store user."""
+    for d in catalog.catalog():
+        path = tuple(d["path"])
+        flags = {p["name"] for p in d["parameters"]}
+        argv = []
+        for p in d["parameters"]:
+            if p["flags"] and p["arity"] == "1" and p["name"] in ("name", "alias", "registry_name", "schema"):
+                argv += [p["flags"][0], "x"]
+        prof = cruntime.profile_for(path, pre(path, argv))
+        if prof.hold or not prof.supported:
+            continue
+        if "name" in flags:
+            assert {"ks", "db", "cf"} <= {c.kind for c in prof.claims}, path
+        else:
+            assert prof.mode == "none", path

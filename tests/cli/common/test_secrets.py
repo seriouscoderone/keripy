@@ -613,3 +613,42 @@ def test_setup_hby_prompt_is_bounded_and_not_called_when_noprompt(roots, monkeyp
         assert calls == ["Passcode: "]
     finally:
         hby.close()
+
+
+def test_setup_hby_prompt_shares_the_invocation_budget(roots, monkeypatch):
+    make_store("enc4", bran=PASSCODE)
+    calls = []
+    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": calls.append(prompt) or PASSCODE)
+    expired = sruntime.begin_budget(RunPolicy(timeout_s=0.001))
+    _time.sleep(0.01)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc4", bran=None, noPrompt=False, budget=expired)
+    assert info.value.code == "SECRET_READ_TIMEOUT" and info.value.exit_code == 7 and calls == []
+    cancelled = budget()
+    cancelled.cancel.mark()
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc4", bran=None, noPrompt=False, budget=cancelled)
+    assert info.value.code == "INTERRUPTED" and calls == []
+    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc4", bran=None, noPrompt=False, budget=budget())
+    assert info.value.code == "INTERRUPTED"
+
+
+def test_setup_hby_baser_open_failure_closes_the_keeper(roots, monkeypatch):
+    make_store("enc5", bran=PASSCODE)
+    opened = []
+    real_keeper_init = existing.Keeper.__init__
+
+    def recording(self, *a, **k):
+        real_keeper_init(self, *a, **k)
+        opened.append(self)
+    monkeypatch.setattr(existing.Keeper, "__init__", recording)
+
+    def boom(*a, **k):
+        raise OSError("injected")
+    monkeypatch.setattr(existing, "Baser", boom)
+    with pytest.raises(OSError):
+        existing.setupHby("enc5", bran=PASSCODE, noPrompt=True)
+    # the readonly guard's Keeper and the writable Keeper were both opened; neither may be left open
+    assert len(opened) == 2 and all(k.opened is False for k in opened)

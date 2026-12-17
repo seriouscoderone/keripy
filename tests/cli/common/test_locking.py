@@ -227,3 +227,83 @@ def test_disjoint_identities_do_not_contend_across_processes(root):
     finally:
         proc.send_signal(signal.SIGKILL)
         proc.wait(timeout=10)
+
+
+# ---------------------------------------------------------------------------
+# Adapter section (Task 8): keri.cli.common.locking.acquire_lease
+# ---------------------------------------------------------------------------
+
+from keri.cli.common import errors
+from keri.cli.common import locking as clocking
+from keri.cli.common import runtime as cruntime
+from keri.cli.services.types import Cancellation
+
+
+def profile(root, identity="c" * 64):
+    return cruntime.DispatchProfile(path=("x",), mode="write",
+                                    claims=(claim(identity, path=os.path.join(root, "x")),), lock_root=root)
+
+
+def test_acquire_lease_returns_held_lease(root):
+    flags = cruntime.parse_runtime_flags(["x"], {})
+    lease = clocking.acquire_lease(profile(root), budget=cruntime.start_budget(flags), lock_timeout=None)
+    try:
+        assert lease.held
+    finally:
+        lease.release()
+
+
+def test_acquire_lease_contention_is_keystore_busy_within_lock_deadline(root):
+    ident = "d" * 64
+    holder = locking.Lease(root, (claim(ident, path=os.path.join(root, "x")),))
+    holder.acquire(deadline=time.monotonic() + 5)
+    try:
+        flags = cruntime.parse_runtime_flags(["x", "--lock-timeout", "0.3"], {})
+        start = time.monotonic()
+        with pytest.raises(errors.KliError) as info:
+            clocking.acquire_lease(profile(root, ident), budget=cruntime.start_budget(flags),
+                                   lock_timeout=flags.lock_timeout)
+        assert time.monotonic() - start < 2.0
+    finally:
+        holder.release()
+    assert info.value.code == "KEYSTORE_BUSY" and info.value.exit_code == 6 and info.value.retryable
+
+
+def test_acquire_lease_zero_lock_timeout_is_one_attempt(root, monkeypatch):
+    ident = "e" * 64
+    holder = locking.Lease(root, (claim(ident, path=os.path.join(root, "x")),))
+    holder.acquire(deadline=time.monotonic() + 5)
+    sleeps = []
+    monkeypatch.setattr(locking.time, "sleep", lambda s: sleeps.append(s))
+    try:
+        with pytest.raises(errors.KliError) as info:
+            clocking.acquire_lease(profile(root, ident), budget=cruntime.start_budget(
+                cruntime.parse_runtime_flags(["x"], {})), lock_timeout=0)
+    finally:
+        holder.release()
+    assert info.value.code == "KEYSTORE_BUSY" and sleeps == []
+
+
+def test_acquire_lease_unsafe_root_is_auth_error(root, tmp_path):
+    bad = str(tmp_path / "file")
+    with open(bad, "w") as f:
+        f.write("x")
+    with pytest.raises(errors.KliError) as info:
+        clocking.acquire_lease(profile(bad), budget=cruntime.start_budget(cruntime.parse_runtime_flags(["x"], {})),
+                               lock_timeout=None)
+    assert info.value.code == "LOCK_UNSAFE" and info.value.exit_code == 4
+
+
+def test_acquire_lease_cancelled_wait_is_interrupted(root):
+    ident = "f" * 64
+    holder = locking.Lease(root, (claim(ident, path=os.path.join(root, "x")),))
+    holder.acquire(deadline=time.monotonic() + 5)
+    budget = cruntime.start_budget(cruntime.parse_runtime_flags(["x"], {}))
+    import threading
+    threading.Timer(0.2, budget.cancel.mark).start()
+    try:
+        with pytest.raises(errors.KliError) as info:
+            clocking.acquire_lease(profile(root, ident), budget=budget, lock_timeout=None)
+    finally:
+        holder.release()
+    assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130
