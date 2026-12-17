@@ -256,8 +256,10 @@ class AccessProfile:
     claims: tuple = ()
     supported: bool = True
     reason: str | None = None
+    lock_root: str | None = None   # protected lock directory for the claims' leases
 
     def __post_init__(self):
+        _opt_str("lock_root", self.lock_root)
         if not isinstance(self.supported, bool):
             raise TypeError("supported must be a bool")
         if not self.supported and not self.reason:

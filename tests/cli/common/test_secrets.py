@@ -287,7 +287,8 @@ def test_publish_secret_file_atomic_no_clobber(tmp_path):
     dest = tmp_path / "out" / "salt.txt"
     dest.parent.mkdir(mode=0o700)
     result = secrets.publish_secret_file(str(dest), TOKEN)
-    assert dict(result) == {"path": str(dest), "mode": "0600", "written": True}
+    assert dict(result) == {"path": str(dest), "mode": "0600", "written": True,
+                            "staging_removed": True, "synced": True}
     assert dest.read_bytes() == (TOKEN + "\n").encode()
     assert stat.S_IMODE(dest.stat().st_mode) == 0o600
     assert sorted(os.listdir(dest.parent)) == ["salt.txt"]     # no staging left
@@ -330,3 +331,30 @@ def test_publish_secret_file_cleans_staging_on_injected_link_failure(tmp_path, m
     assert "injected" not in str(info.value) + repr(info.value.args)
     assert os.listdir(d) == []
     monkeypatch.setattr(secrets.os, "link", real_link)
+
+
+def test_publish_secret_file_reports_post_link_cleanup_failures_without_hiding_publication(tmp_path, monkeypatch):
+    d = tmp_path / "d"
+    d.mkdir(mode=0o700)
+    real_unlink, real_fsync = os.unlink, os.fsync
+
+    def no_unlink(*args, **kwargs):
+        raise OSError(5, "injected")
+    monkeypatch.setattr(secrets.os, "unlink", no_unlink)
+    result = secrets.publish_secret_file(str(d / "x"), TOKEN)
+    assert dict(result)["written"] is True and dict(result)["staging_removed"] is False
+    assert (d / "x").read_bytes() == (TOKEN + "\n").encode()
+    assert len(os.listdir(d)) == 2            # the staging name is reported, not silently retried
+    monkeypatch.setattr(secrets.os, "unlink", real_unlink)
+
+    def no_fsync(fd):
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise OSError(5, "injected")
+        return real_fsync(fd)
+    monkeypatch.setattr(secrets.os, "fsync", no_fsync)
+    result = secrets.publish_secret_file(str(d / "y"), TOKEN)
+    assert dict(result)["written"] is True and dict(result)["synced"] is False
+    assert dict(result)["staging_removed"] is True
+    assert (d / "y").read_bytes() == (TOKEN + "\n").encode()
+    monkeypatch.setattr(secrets.os, "fsync", real_fsync)

@@ -33,6 +33,10 @@ class LeaseBusy(Exception):
     """Another holder prevented acquisition before the lock deadline."""
 
 
+class LeaseCancelled(Exception):
+    """The caller's cancellation observation was marked while waiting."""
+
+
 class LeaseUnsafe(Exception):
     """The lock directory or a lockfile failed its ownership/type/mode
     checks, or the kernel refused the lock for a non-contention reason."""
@@ -119,10 +123,12 @@ class Lease:
     def held(self):
         return tuple(identity for identity, _ in self._fds)
 
-    def acquire(self, *, deadline, once=False, now=time.monotonic, sleep=time.sleep):
+    def acquire(self, *, deadline, once=False, cancel=None, now=time.monotonic, sleep=time.sleep):
         """Acquire every claim in order. deadline is an absolute monotonic
         time; once=True makes exactly one non-blocking attempt per claim.
-        On any failure every lock already taken is released."""
+        cancel is an optional Cancellation observation polled between
+        attempts (LeaseCancelled). On any failure every lock already taken
+        is released."""
         if self._fds:
             raise RuntimeError("lease already acquired")
         _ensure_root(self.root)
@@ -131,7 +137,8 @@ class Lease:
                 op = fcntl.LOCK_EX if claim.mode is AccessMode.WRITE else fcntl.LOCK_SH
                 fd = _open_lockfile(self.root, claim.identity)
                 try:
-                    self._flock_until(fd, op | fcntl.LOCK_NB, deadline=deadline, once=once, now=now, sleep=sleep)
+                    self._flock_until(fd, op | fcntl.LOCK_NB, deadline=deadline, once=once, cancel=cancel,
+                                      now=now, sleep=sleep)
                 except BaseException:
                     os.close(fd)
                     raise
@@ -141,8 +148,10 @@ class Lease:
             raise
 
     @staticmethod
-    def _flock_until(fd, op, *, deadline, once, now, sleep):
+    def _flock_until(fd, op, *, deadline, once, cancel, now, sleep):
         while True:
+            if cancel is not None and cancel.requested:
+                raise LeaseCancelled("cancelled while waiting for the lease")
             try:
                 fcntl.flock(fd, op)
                 return

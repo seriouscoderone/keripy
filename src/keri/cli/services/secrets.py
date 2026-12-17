@@ -369,14 +369,22 @@ def publish_secret_file(path, secret):
             raise SecretSourceError("invalid_state", "DESTINATION_EXISTS") from None
         except OSError:
             raise SecretSourceError("internal", "PUBLICATION_FAILED") from None
+        # From here the destination is published: later failures are reported
+        # as observed state, never as an absent or recreatable destination.
+        staging_removed = synced = False
         try:
             os.unlink(staging, dir_fd=dirfd)
-            staging = None
-            os.fsync(dirfd)
+            staging_removed = True
         except OSError:
-            # The destination is published; report it rather than hide it.
             pass
-        return MappingProxyType({"path": path, "mode": "0600", "written": True})
+        staging = None   # never retry removal of a name we could not unlink
+        try:
+            os.fsync(dirfd)
+            synced = True
+        except OSError:
+            pass
+        return MappingProxyType({"path": path, "mode": "0600", "written": True,
+                                 "staging_removed": staging_removed, "synced": synced})
     finally:
         for i in range(len(payload)):
             payload[i] = 0
