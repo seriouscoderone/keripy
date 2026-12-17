@@ -22,7 +22,7 @@ documentation branch through `d277de7348622524de586680502c6922de7f81d4`.
 | Source evidence | Consequence |
 | --- | --- |
 | [Notifier default](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/notifying.py:354) supplies name/temp but omits Habery base. | Same-name, different-base owners can share one physical Noter. A base/name lease does not protect that overlap. |
-| [Noter path classes](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/notifying.py:186) use primary `keri/not` or alternate `.keri/not`. | `~/.keri/not` is a fallback, not a universal location. HOME-only test isolation is insufficient. |
+| [Noter path classes](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/notifying.py:190) use primary `keri/not` or alternate `.keri/not`. | `~/.keri/not` is a fallback, not a universal location. HOME-only test isolation is insufficient. |
 | [Notification verification](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/notifying.py:463) uses the selected Habery's signator; [removal](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/notifying.py:394) deletes before verification. | `Notifier.getNotes` fails on foreign signatures, but CLI notifications list bypasses that verification and displays both owners' notes. Serialized access cannot separate mixed ownership; removal is not a safe migration filter. |
 | [Multisig demo](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/cli/commands/multisig/demo.py:16) constructs three group services; [witness demo](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/cli/commands/witness/demo.py:56) constructs six witness identities. | One caller `--name` cannot cover the graph, and constructors can open stores before scheduling. |
 | [Escrow registry](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/cli/commands/escrow/list.py:50) omits base; [witness setup](/Users/seriouscoderone/code/KERI/keripy-wt-arch/src/keri/app/indirecting.py:59) omits Reger base and uses the witness alias. | `db=hby.db` supplies a cache reference, not the Reger storage identity. Actual CLI paths need separate correction/admission. |
@@ -61,7 +61,7 @@ RunPolicy/outcome field, process exit code or `execute` signature is added.
 | `kli multisig demo` | Refuse before options-file/handler construction until a separate migration freezes the file once and declares/owns every resource. The baseline opens twelve stores across three identities from one file read; preflight parsing followed by the unchanged handler would reopen that pathname. |
 | `kli witness demo` | Refuse before configuration/store creation or port binding until separately migrated. The baseline creates eighteen stores/config files before the loop, then can add twelve registry/mailbox stores and twelve ports. |
 | `kli escrow list` with nonempty `--base` | Refuse until the separately scoped D-ESCROW-BASE change routes and owns/closes the correct Reger. No false empty result from the unbased registry. Empty-base handling still needs an otherwise valid profile. |
-| `kli witness start` with nonempty `--base` | Refuse until a separate witness-Reger routing decision includes its alias-based identity. An extra lock on `reg/<alias>` is not a fix for ignoring base. |
+| `kli witness start` with nonempty `--base`, or an empty-base profile whose alias registry belongs to another keystore | Refuse until a separate witness-Reger routing decision resolves ownership. An extra lock on `reg/<alias>` is not a fix for ignoring base or opening another owner's registry. |
 
 These holds require the human to approve their names and conditions, not merely
 approve "better locking". W-6 must wait if that approval is absent. The full
@@ -72,9 +72,10 @@ An empty-base witness invocation is not implicitly covered by its caller's
 `--name` lease. Its actual profile must include `Reger` at `reg/<alias>` and
 `Mailboxer` at `mbx/<base>/<alias>`, separately from the selected Habery name.
 That alias-named registry may already belong to another keystore. Establish the
-actual ownership/overlap, rather than calling an extra lease a routing repair;
-if unresolved, return the exact invocation to the human before activation under
-the additional-coverage rule above. No blanket empty-base refusal is inferred.
+actual ownership/overlap: a known foreign registry is unsupported under the fourth
+named hold and must not be opened. If attribution is unresolved, keep that exact
+case inactive and return it to the human before activation under the rule for
+additional coverage above. No blanket empty-base refusal or alias-equals-name rule is inferred.
 
 Different primary keystores still have different primary lock identities. They
 may contend on an additional physical-resource claim only when that actual
@@ -83,7 +84,7 @@ rejected instead. Direct library callers and old nonparticipating CLI processes
 remain outside the cooperative guarantee; no isolation or atomic transaction
 claim is added for them.
 
-The effect-free `Operation` from [ADR-006](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-006-command-service-boundary.md:111)
+The effect-free `Operation` from [ADR-006](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-006-command-service-boundary.md:117)
 already carries an access declaration. P2 may define the internal frozen claim
 and scope types there without changing the four existing P1 policy/outcome
 types. Services receive typed requests and resolved claims; environment/argv and
@@ -141,7 +142,8 @@ cover the shared-library behavior and coordination of affected application
 upgrades; no application code change or broad upgrade is authorized here.
 
 For CLI execution that uses Notifier with a nonempty base, emit the following
-public static warning once per invocation, before any affected store mutation:
+public static warning once per invocation, **before any affected Noter open or
+notification read/write, including `notifications list` without a note mutation**:
 
 ```json
 {"code":"NOTIFICATION_NAMESPACE_CHANGED","message":"Notification storage now follows --base. Older shared notices are not moved. Pending requests must be reconciled with the previous kli before upgrading; this invocation cannot show or migrate those notices."}
@@ -185,7 +187,7 @@ initialization into the CLI or monkeypatch constructors as a workaround.
 3. Both demo commands fail usage/2 before constructors in W-6; no live LMDB/config/file/network side effects occur on rejection. Enabling either requires a separately scoped migration/profile and review. Public options-file inputs cannot silently select a new graph after admission. Verify both named nonempty-base registry holds and do not invent extra command refusals.
 4. Scope-mediated undeclared requests, root fallback and lease upgrades reject before opening resources. Instrument opaque nested/failing constructors only in disposable tests: a footprint mismatch invalidates the profile, which then rejects before dispatch. Do not claim production interception of arbitrary Python I/O. No successful outcome is returned with active write-capable cleanup or released protection.
 5. Prove the admission bridge runs before legacy command-tree import; source environment/secret resolution remains bounded under the original budget. Preserve help/discovery behavior and all P1 output/policy/outcome tests.
-6. Decision B, if approved: isolate every primary/alternate test root under scratch; prove same-name/different-base Noter paths and signatures separate, explicit injection and empty-base behavior remain, and old shared store bytes are unchanged. Include persistent tests, since independent temporary heads can mask the alias. Verify the exact static transition warning before affected writes, no old-note reads, and no help/discovery warning. Pre-upgrade instructions name the previous application/library version and disclose that non-CLI consumers receive no automatic warning. Do not claim custom-head, verified legacy-note display or migration coverage from the base-only patch.
+6. Decision B, if approved: isolate every primary/alternate test root under scratch; prove same-name/different-base Noter paths and signatures separate, explicit injection and empty-base behavior remain, and old shared store bytes are unchanged. Include persistent tests, since independent temporary heads can mask the alias. Verify the exact static warning before every affected Noter open/read/write, explicitly including notifications list without a note mutation; no old-note reads and no help/discovery warning. Pre-upgrade instructions name the previous application/library version and disclose that non-CLI consumers receive no automatic warning. Do not claim custom-head, verified legacy-note display or migration coverage from the base-only patch.
 
 W-9 is documentation only. No runtime conformance, library fix, data migration
 or broad safe-dispatch coverage is asserted by this ADR.

@@ -40,7 +40,8 @@ separate items. Generic undeclared service access still fails before opening.
 
 For W-6, request explicit human approval of only these named holds: `multisig demo`,
 `witness demo`, `escrow list` with a nonempty resolved base, and `witness start`
-with a nonempty resolved base. Reject them before constructors as ADR-008 specifies;
+with a nonempty resolved base or an empty-base profile whose alias registry belongs
+to another keystore. Reject them before constructors as ADR-008 specifies;
 enabling them needs separate routing/migration scope. Landing H-14 removes the
 Notifier base-routing defect; it does not grant those callers lifecycle or feature
 claims. Current CLI Verifier/Respondant callers bypass those default branches
@@ -52,13 +53,15 @@ library monkeypatch or copied private initialization is permitted.
 
 For an empty-base witness, do not infer all paths from `--name`: claim the actual
 `reg/<alias>` and `mbx/<base>/<alias>` plus the selected Habery resources. The
-alias registry can overlap another keystore's registry. If ownership cannot be
-established, return that exact case for a separate human decision rather than
-silently admitting it or expanding the named holds.
+alias registry can overlap another keystore's registry. Known foreign ownership
+is unsupported under the fourth named hold. If ownership cannot be established,
+keep that case inactive and return it for a separate human decision rather than
+silently admitting it or adding a blanket empty-base refusal.
 
 Implement the exact `NOTIFICATION_NAMESPACE_CHANGED` warning in the owned
-common/runtime adapter before affected based-Notifier mutation, through existing
-human stderr/typed public-warning output. Do not open/read old shared notices to
+common/runtime adapter before every affected based-Notifier open/read/write,
+including `notifications list` without a note mutation, through existing human stderr/typed
+public-warning output. Do not open/read old shared notices to
 produce it. No help/discovery warning, new flag, silent migration, filtering,
 re-signing, deletion or removal-verification fix is allocated. Operator acceptance
 of changed old-note visibility is part of Decision B, not a consent token.
@@ -75,7 +78,7 @@ human must coordinate those upgrades separately. No application upgrade is run.
 3. Poison handler/command imports, store constructors and network entry points. The four approved invocation holds return usage/2 before those sentinels or any data-directory creation. Test all other supported legacy profiles without new unapproved refusals; document any blocker before release. Lock contention remains exit6; permission/path and interrupt behavior remain ADR-005's.
 4. The owned scope rejects undeclared store requests, root fallback or lease upgrades before opening resources. Test failing nested construction and cleanup; no successful/clean outcome while write-capable resources remain. Audit opaque constructors' actual paths against declarations in disposable tests, without using that instrumentation in production. Unsupported opaque graphs reject; do not claim an arbitrary-Python filesystem sandbox.
 5. Preserve explicit help, metadata discovery, no-keystore generators and conditional resource-free version handling without inventing a keystore. Run original P1 tests, focused P2 tests and existing `tests/cli/`, documenting unsupported coverage truthfully. Do not claim the existing library gaps are fixed by passing fake-store tests.
-6. H-14 tests use persistent same-name/different-base Haberies with both primary/alternate roots forced under scratch. Verify separate Noter paths/signatures, unchanged empty-base and injected-store behavior, and untouched old shared notification data. The exact transition warning precedes affected writes without reading old notes. Custom heads and already mixed default-base histories remain explicit unsupported/unrepaired coverage, not claimed fixes.
+6. H-14 tests use persistent same-name/different-base Haberies with both primary/alternate roots forced under scratch. Verify separate Noter paths/signatures, unchanged empty-base and injected-store behavior, and untouched old shared notification data. The exact transition warning precedes any affected Noter open/read/write, including notifications list without a note mutation, without reading old notes to generate it. Custom heads and already mixed default-base histories remain explicit unsupported/unrepaired coverage, not claimed fixes.
 
 Record exact source SHA/interpreter, the admitted profile inventory, subprocess
 contention/order evidence, all failed/unsupported cases and full test results for

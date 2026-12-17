@@ -43,6 +43,12 @@ using alias/base at line62. Even an empty-base profile must therefore include
 `reg/<alias>` and `mbx/<alias>`, not only the primary keystore name. The registry
 can overlap another keystore's store.
 
-Establish actual path ownership and the complete lease set. An unresolved case
-returns to the human before activation under Decision A; this is not permission
-to impose `alias == name` or to silently add an empty-base witness refusal.
+Establish actual path ownership and the complete lease set. Known foreign
+registry ownership is explicitly included in Decision A's fourth hold; an
+unresolved case remains inactive and returns to the human before activation.
+This is not permission to impose `alias == name` or a blanket empty-base refusal.
+
+The corrected transition-warning timing also includes listings with no note mutation:
+emit before any affected Noter open or notification read/write, including
+`notifications list`. A mutation-only condition would miss the command that
+shows the empty corrected namespace.
