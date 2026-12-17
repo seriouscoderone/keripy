@@ -28,6 +28,11 @@ def _invalid(argument=None):
                                      "command accepts")
 
 
+class RequiredArgumentError(KliError, ValueError):
+    """MISSING_ARGUMENT as a KliError that legacy callers catching
+    ValueError (checkRequiredArgs' previous contract) still handle."""
+
+
 def _read_json(path, argument=None):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -97,9 +102,10 @@ def checkRequiredArgs(args, required_args):
     """
     for required_arg in required_args:
         if getattr(args, required_arg, None) is None:
-            raise KliError("MISSING_ARGUMENT", Category.USAGE, "a required argument is missing",
-                           argument=required_arg,
-                           suggested_action="supply the argument or a configuration file that provides it")
+            raise RequiredArgumentError("MISSING_ARGUMENT", Category.USAGE, "a required argument is missing",
+                                        argument=required_arg,
+                                        suggested_action="supply the argument or a configuration file that "
+                                                         "provides it")
 
 
 def loadFileOptions(file_path, options_class):

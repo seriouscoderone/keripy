@@ -42,13 +42,14 @@ was read from src/keri/cli/commands at the W-6 base commit):
 """
 import math
 import os
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from ..services.locking import lock_identity, lock_root
-from ..services.runtime import begin_budget
-from ..services.storage import resolve_store_path
 from ..services.types import AccessMode, ResourceClaim, RunPolicy
 from .errors import Category, KliError
+from .secrets import RUNTIME_SLOT_FLAGS
 
 DEFAULT_TIMEOUT = 30.0
 TIMEOUT_ENV = "KLI_TIMEOUT"
@@ -91,6 +92,7 @@ class RuntimeFlags:
     once: bool
     non_interactive: bool
     argv: tuple
+    secret_flags: Mapping = field(default_factory=lambda: MappingProxyType({}))   # "passcode-fd" -> raw text
 
 
 def _parse_number(raw, flag, code, *, positive):
@@ -104,15 +106,27 @@ def _parse_number(raw, flag, code, *, positive):
     return value
 
 
-def parse_runtime_flags(argv, env):
-    """Strip the entrypoint-owned runtime flags from argv. Tokens after a
-    bare "--" belong to the command and are left untouched."""
+def parse_runtime_flags(argv, env, *, raising=True):
+    """Strip the entrypoint-owned runtime flags (and the --*-file/--*-fd
+    secret source flags) from argv. Tokens after a bare "--" belong to the
+    command and are left untouched. With raising=False the result is
+    (flags, error) so the caller can pick the output mode first."""
     argv = list(argv)
     kept = []
     timeout = None
     lock_timeout = None
     once = False
     non_interactive = False
+    secret_flags = {}
+    error = None
+
+    def fail(exc):
+        nonlocal error
+        if raising:
+            raise exc
+        if error is None:
+            error = exc
+
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -120,6 +134,17 @@ def parse_runtime_flags(argv, env):
             kept.extend(argv[i:])
             break
         name, has_value, inline = tok.partition("=")
+        if name.startswith("--") and name[2:] in RUNTIME_SLOT_FLAGS:
+            if has_value:
+                secret_flags[name[2:]] = inline
+                i += 1
+            elif i + 1 < len(argv):
+                secret_flags[name[2:]] = argv[i + 1]
+                i += 2
+            else:
+                fail(KliError("MISSING_ARGUMENT", Category.USAGE, f"{name} needs a value", argument=name))
+                i += 1
+            continue
         if name in ("--timeout", "--lock-timeout"):
             if has_value:
                 raw = inline
@@ -130,10 +155,13 @@ def parse_runtime_flags(argv, env):
             else:
                 raw = None
                 i += 1
-            if name == "--timeout":
-                timeout = _parse_number(raw, name, "INVALID_TIMEOUT", positive=True)
-            else:
-                lock_timeout = _parse_number(raw, name, "INVALID_LOCK_TIMEOUT", positive=False)
+            try:
+                if name == "--timeout":
+                    timeout = _parse_number(raw, name, "INVALID_TIMEOUT", positive=True)
+                else:
+                    lock_timeout = _parse_number(raw, name, "INVALID_LOCK_TIMEOUT", positive=False)
+            except KliError as exc:
+                fail(exc)
             continue
         if tok == "--once":
             once = True
@@ -144,16 +172,22 @@ def parse_runtime_flags(argv, env):
         i += 1
     explicit = timeout is not None
     if timeout is None and TIMEOUT_ENV in env:
-        timeout = _parse_number(env[TIMEOUT_ENV], "--timeout", "INVALID_TIMEOUT", positive=True)
+        try:
+            timeout = _parse_number(env[TIMEOUT_ENV], "--timeout", "INVALID_TIMEOUT", positive=True)
+        except KliError as exc:
+            fail(exc)
         explicit = True
     if timeout is None:
         timeout = DEFAULT_TIMEOUT
-    return RuntimeFlags(timeout=timeout, explicit_timeout=explicit, lock_timeout=lock_timeout, once=once,
-                        non_interactive=non_interactive, argv=tuple(kept))
+    flags = RuntimeFlags(timeout=timeout, explicit_timeout=explicit, lock_timeout=lock_timeout, once=once,
+                         non_interactive=non_interactive, argv=tuple(kept),
+                         secret_flags=MappingProxyType(dict(secret_flags)))
+    return flags if raising else (flags, error)
 
 
 def start_budget(flags):
     """The single monotonic budget of the invocation (ADR-005 §1)."""
+    from ..services.runtime import begin_budget   # hio: never imported for machine-mode guards
     return begin_budget(RunPolicy(timeout_s=flags.timeout, lock_timeout_s=flags.lock_timeout, once=flags.once))
 
 
@@ -186,6 +220,7 @@ class DispatchProfile:
 
 
 def _claim(kind, klas, name, base=""):
+    from ..services.storage import resolve_store_path
     resolved = resolve_store_path(klas, name=name, base=base)
     return ResourceClaim(kind=kind, path=resolved.path, mode=AccessMode.WRITE,
                          identity=lock_identity(kind=kind, path=resolved.path)), resolved

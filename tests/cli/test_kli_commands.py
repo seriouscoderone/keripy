@@ -19,6 +19,7 @@ from keri.cli.commands.multisig import continue_ as multisig_continue_command
 
 from keri.cli import commands
 from keri.cli.common import existingHab, existingHby
+from keri.cli.common.errors import Category, KliError
 
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -788,8 +789,13 @@ def test_witness_start_non_tty_wrong_passcode_raises(helpers, monkeypatch):
         args = _parse(["witness", "start", "--name", name, "--alias", "wit",
                        "--passcode", wrong,
                        "--loglevel", "debug", "--logdir", "/tmp/wlogs"])
-        with pytest.raises(AuthError, match="Last seed missing"):
+        # W-6 (ADR-003 §1a / ADR-001): the adapter maps the library failure to a typed,
+        # secret-free error; the raw "Last seed missing" text never surfaces.
+        with pytest.raises(KliError) as info:
             args.handler(args)
+        assert info.value.code == "KEYSTORE_AUTH_FAILED"
+        assert info.value.category is Category.AUTH and info.value.exit_code == 4
+        assert "Last seed" not in str(info.value) and wrong not in str(info.value.to_error_object())
     finally:
         ogler.level = saved_level
         ogler.getLogger()  # re-apply restored level to the shared logger

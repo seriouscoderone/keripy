@@ -231,3 +231,65 @@ def test_notifier(mockHelpingNowUTC):
 
     assert notifier.mar(note.rid) is False
     assert notifier.rem(note.rid) is True
+
+
+# ---------------------------------------------------------------------------
+# ADR-008 Decision B (W-6): the default Noter follows the Habery base
+# ---------------------------------------------------------------------------
+
+def test_default_noter_follows_base(tmp_path, monkeypatch):
+    from keri.app import configing, habbing, keeping
+    from keri.db import basing
+    for klas in (keeping.Keeper, basing.Baser, configing.Configer, Noter):
+        monkeypatch.setattr(klas, "HeadDirPath", str(tmp_path / "primary"))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(tmp_path / "alt"))
+    paths = {}
+    for base in ("", "a", "b"):
+        hby = habbing.Habery(name="same", base=base, temp=False, free=True)
+        try:
+            notifier = Notifier(hby=hby)
+            paths[base] = notifier.noter.path
+            assert notifier.noter.base == base
+            assert notifier.add(attrs=dict(base=base)) is True
+            notifier.noter.close()
+        finally:
+            hby.close()
+    assert paths[""].endswith(os.path.join("keri", "not", "same"))
+    assert paths["a"].endswith(os.path.join("keri", "not", "a", "same"))
+    assert paths["b"].endswith(os.path.join("keri", "not", "b", "same"))
+    assert len(set(paths.values())) == 3
+
+
+def test_based_notifier_leaves_unbased_notes_untouched(tmp_path, monkeypatch):
+    import hashlib
+    from keri.app import configing, habbing, keeping
+    from keri.db import basing
+    for klas in (keeping.Keeper, basing.Baser, configing.Configer, Noter):
+        monkeypatch.setattr(klas, "HeadDirPath", str(tmp_path / "primary"))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(tmp_path / "alt"))
+    hby = habbing.Habery(name="same", base="", temp=False, free=True)
+    try:
+        n = Notifier(hby=hby)
+        assert n.add(attrs=dict(old=True)) is True
+        n.noter.close()
+    finally:
+        hby.close()
+    old = tmp_path / "primary" / "keri" / "not" / "same" / "data.mdb"
+    before = hashlib.sha256(old.read_bytes()).hexdigest()
+    hby = habbing.Habery(name="same", base="b", temp=False, free=True)
+    try:
+        n = Notifier(hby=hby)
+        assert n.getNotes() == []           # the based namespace starts empty: nothing migrated
+        assert n.add(attrs=dict(new=True)) is True
+        n.noter.close()
+    finally:
+        hby.close()
+    assert hashlib.sha256(old.read_bytes()).hexdigest() == before
+
+
+def test_injected_noter_is_unchanged(tmp_path, monkeypatch):
+    with openHby(name="test") as hby:
+        noter = Noter(temp=True)
+        notifier = Notifier(hby=hby, noter=noter)
+        assert notifier.noter is noter
+        noter.close(clear=True)

@@ -90,6 +90,7 @@ def test_check_required_args_is_typed_and_silent(capsys):
     with pytest.raises(errors.KliError) as info:
         config.checkRequiredArgs(ns, ["name", "alias"])
     assert info.value.code == "MISSING_ARGUMENT" and info.value.argument == "alias" and info.value.exit_code == 2
+    assert isinstance(info.value, ValueError)   # legacy callers catching ValueError keep working
     with pytest.raises(errors.KliError) as info:
         config.checkRequiredArgs(ns, ["missing_attr"])
     assert info.value.code == "MISSING_ARGUMENT" and info.value.argument == "missing_attr"

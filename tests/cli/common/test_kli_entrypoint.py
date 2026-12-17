@@ -303,6 +303,35 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
+import threading as _threading
+import time as _time
+
+from keri.app import configing, habbing, keeping, notifying, storing
+from keri.cli.common import runtime as cruntime
+from keri.cli.services import locking as slocking
+from keri.db import basing
+from keri.vdr import eventing as veventing
+
+PASSCODE = "DoB26Fj4x9LboAFWJra17O"   # throwaway test value
+
+
+@pytest.fixture
+def heads(tmp_path, monkeypatch, clean_env):
+    primary, alt = tmp_path / "primary", tmp_path / "alt"
+    for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                 storing.Mailboxer):
+        monkeypatch.setattr(klas, "HeadDirPath", str(primary))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(alt))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    return str(primary), str(alt)
+
+
+def make_store(name, base="", bran=None):
+    hby = habbing.Habery(name=name, base=base, temp=False, bran=bran, free=True)
+    hby.close()
+
+
+
 def _json_line(capsys):
     out, errtxt = capsys.readouterr()
     lines = out.splitlines()
@@ -408,7 +437,8 @@ def _patch_status_handler(monkeypatch, fn):
     monkeypatch.setitem(status_mod.parser._defaults, "handler", fn)
 
 
-def test_m16_handler_exception_is_internal_without_secret_text(clean_env, capsys, monkeypatch):
+def test_m16_handler_exception_is_internal_without_secret_text(heads, capsys, monkeypatch):
+    make_store("x")
     def boom(args):
         raise RuntimeError(SENTINEL)
     _patch_status_handler(monkeypatch, boom)
@@ -421,7 +451,8 @@ def test_m16_handler_exception_is_internal_without_secret_text(clean_env, capsys
     assert SENTINEL not in errtxt and "keri.cli.kli:" in errtxt and "builtins.RuntimeError" in errtxt
 
 
-def test_m17_handler_systemexit_is_internal(clean_env, capsys, monkeypatch):
+def test_m17_handler_systemexit_is_internal(heads, capsys, monkeypatch):
+    make_store("x")
     def leave(args):
         raise SystemExit(-1)
     _patch_status_handler(monkeypatch, leave)
@@ -433,7 +464,8 @@ def test_m17_handler_systemexit_is_internal(clean_env, capsys, monkeypatch):
     assert kli.main(["status", "--name", "x"]) == 1
 
 
-def test_m18_m19_interrupt_paths_exit_130(clean_env, capsys, monkeypatch):
+def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
+    make_store("x")
     from keri.app import directing
     _patch_status_handler(monkeypatch, lambda args: [])
 
@@ -461,7 +493,8 @@ def test_m20_describe_on_legacy_leaf_is_unsupported(clean_env, capsys):
     assert _json_line(capsys)[0]["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
 
-def test_normal_run_returns_zero_only_when_controller_returns(clean_env, capsys, monkeypatch):
+def test_normal_run_returns_zero_only_when_controller_returns(heads, capsys, monkeypatch):
+    make_store("x")
     from keri.app import directing
     _patch_status_handler(monkeypatch, lambda args: [])
     monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
@@ -613,3 +646,226 @@ def test_m2_machine_error_on_a_tty_is_plain_json():
     code, out = _run_on_pty(["--output", "json", "status", "--name", "x"], {"CLICOLOR_FORCE": "1"})
     assert code == 2 and b"\x1b[" not in out
     json.loads(out.decode("utf-8").strip().splitlines()[-1])
+
+
+# ---------------------------------------------------------------------------
+# Section R: W-6 admission bridge (runtime flags, profiles, secrets, lease)
+# ---------------------------------------------------------------------------
+
+def _record_handler(monkeypatch, seen):
+    def handler(args):
+        seen.append(args)
+        return []
+    _patch_status_handler(monkeypatch, handler)
+    from keri.app import directing
+    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: seen.append(("expire", expire)))
+
+
+def _poison_import(monkeypatch, module):
+    import importlib.abc
+    import importlib.machinery
+
+    class Poison(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == module:
+                raise AssertionError("handler module imported: " + module)
+            return None
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Poison()] + sys.meta_path)
+
+
+def test_r1_keystore_free_commands_create_no_lease_root_and_no_keystore(heads, capsys):
+    primary, alt = heads
+    assert kli.main(["time"]) == 0
+    assert kli.main(["salt"]) == 0
+    assert kli.main(["version"]) == 0
+    assert not os.path.exists(primary) and not os.path.exists(alt)
+
+
+def test_r2_invalid_timeout_is_usage_error_before_anything(heads, capsys):
+    assert kli.main(["--timeout", "0", "time"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "INVALID_TIMEOUT" in errtxt
+    assert kli.main(["--output", "json", "--timeout", "abc", "time"]) == 2
+    assert _json_line(capsys)[0]["error"]["code"] == "INVALID_TIMEOUT"
+    assert kli.main(["time", "--lock-timeout", "-1"]) == 2
+
+
+def test_r3_runtime_flags_are_stripped_before_legacy_parse(heads, capsys, monkeypatch):
+    make_store("x")
+    seen = []
+    _record_handler(monkeypatch, seen)
+    assert kli.main(["status", "--name", "x", "--once", "--non-interactive", "--lock-timeout", "1"]) == 0
+    assert seen[0].name == "x" and seen[1] == ("expire", 0.0)
+    seen.clear()
+    assert kli.main(["--timeout", "4.5", "status", "--name", "x"]) == 0
+    assert seen[1] == ("expire", 4.5)
+    seen.clear()
+    monkeypatch.setenv("KLI_TIMEOUT", "2")
+    assert kli.main(["status", "--name", "x"]) == 0
+    assert seen[1] == ("expire", 2.0)
+
+
+def test_r4_held_commands_are_unsupported_before_their_handler_module_imports(heads, capsys, monkeypatch):
+    primary, _ = heads
+    _poison_import(monkeypatch, "keri.cli.commands.multisig.demo")
+    assert kli.main(["multisig", "demo"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "UNSUPPORTED_CAPABILITY" in errtxt and "demo-command" in errtxt
+    _poison_import(monkeypatch, "keri.cli.commands.witness.start")
+    assert kli.main(["witness", "start", "--name", "w", "--alias", "wit", "--base", "b"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "based-witness" in errtxt
+    os.makedirs(os.path.join(primary, "keri", "reg", "wit"))
+    assert kli.main(["witness", "start", "--name", "wit", "--alias", "wit"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "ownership-unknown" in errtxt
+    assert not os.path.exists(os.path.join(primary, "keri", "locks"))
+
+
+def test_r5_missing_keystore_is_not_found_before_handler_and_creates_nothing(heads, capsys, monkeypatch):
+    primary, _ = heads
+    seen = []
+    _record_handler(monkeypatch, seen)
+    assert kli.main(["status", "--name", "nope"]) == 3
+    _, errtxt = capsys.readouterr()
+    assert "KEYSTORE_NOT_FOUND" in errtxt and seen == []
+    assert not os.path.exists(os.path.join(primary, "keri", "ks"))
+
+
+def test_r6_h12_passcode_on_unencrypted_store_is_refused_before_handler(heads, capsys, monkeypatch):
+    make_store("plain")
+    seen = []
+    _record_handler(monkeypatch, seen)
+    monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
+    assert kli.main(["status", "--name", "plain"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "PASSPHRASE_NOT_APPLICABLE" in errtxt and PASSCODE not in errtxt and seen == []
+    monkeypatch.delenv("KLI_KEYSTORE_PASSCODE")
+    assert kli.main(["status", "--name", "plain", "--passcode", PASSCODE]) == 2
+    _, errtxt = capsys.readouterr()
+    assert PASSCODE not in errtxt
+
+
+def test_r7_encrypted_store_resolves_passcode_from_file_env_and_argv(heads, capsys, monkeypatch, tmp_path):
+    make_store("enc", bran=PASSCODE)
+    seen = []
+    _record_handler(monkeypatch, seen)
+    f = tmp_path / "pc"
+    f.write_text(PASSCODE + "\n")
+    os.chmod(f, 0o600)
+    assert kli.main(["status", "--name", "enc", "--passcode-file", str(f)]) == 0
+    assert seen[0].bran == PASSCODE
+    out, errtxt = capsys.readouterr()
+    assert PASSCODE not in out + errtxt
+    seen.clear()
+    monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
+    assert kli.main(["status", "--name", "enc"]) == 0 and seen[0].bran == PASSCODE
+    monkeypatch.delenv("KLI_KEYSTORE_PASSCODE")
+    seen.clear()
+    assert kli.main(["status", "--name", "enc", "--passcode", PASSCODE]) == 0 and seen[0].bran == PASSCODE
+    _, errtxt = capsys.readouterr()
+    assert "SECRET_ON_ARGV" in errtxt and PASSCODE not in errtxt
+    r, w = os.pipe()
+    os.write(w, PASSCODE.encode())
+    os.close(w)
+    seen.clear()
+    try:
+        assert kli.main(["status", "--name", "enc", "--passcode-fd", str(r)]) == 0 and seen[0].bran == PASSCODE
+    finally:
+        os.close(r)
+
+
+def test_r8_encrypted_store_without_passcode_non_interactive_is_input_required(heads, capsys, monkeypatch):
+    make_store("enc2", bran=PASSCODE)
+    seen = []
+    _record_handler(monkeypatch, seen)
+    assert kli.main(["status", "--name", "enc2", "--non-interactive"]) == 8
+    _, errtxt = capsys.readouterr()
+    assert "INPUT_REQUIRED" in errtxt and seen == []
+    assert kli.main(["status", "--name", "enc2"]) == 8   # stdin is not a tty: same fail-fast guard
+    assert seen == []
+
+
+def test_r9_init_creation_is_exempt_only_when_the_store_is_missing(heads, capsys, monkeypatch):
+    import importlib
+    init_mod = importlib.import_module("keri.cli.commands.init")
+    seen = []
+    monkeypatch.setitem(init_mod.parser._defaults, "handler", lambda args: seen.append(args) or [])
+    from keri.app import directing
+    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
+    assert kli.main(["init", "--name", "fresh", "--nopasscode"]) == 0 and len(seen) == 1
+    make_store("plain2")
+    monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
+    assert kli.main(["init", "--name", "plain2"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "PASSPHRASE_NOT_APPLICABLE" in errtxt and len(seen) == 1
+
+
+def test_r10_held_lease_is_keystore_busy_within_lock_timeout(heads, capsys, monkeypatch):
+    make_store("busy")
+    seen = []
+    _record_handler(monkeypatch, seen)
+    prof = cruntime.profile_for(("status",), cat.build_parser(cat.describe(("status",))).parse_args(
+        ["--name", "busy"]))
+    holder = slocking.Lease(prof.lock_root, prof.claims)
+    holder.acquire(deadline=_time.monotonic() + 10)
+    try:
+        start = _time.monotonic()
+        assert kli.main(["status", "--name", "busy", "--lock-timeout", "0.2"]) == 6
+        assert _time.monotonic() - start < 3.0
+        _, errtxt = capsys.readouterr()
+        assert "KEYSTORE_BUSY" in errtxt and seen == []
+        start = _time.monotonic()
+        assert kli.main(["status", "--name", "busy", "--lock-timeout", "0"]) == 6
+        assert _time.monotonic() - start < 1.0
+    finally:
+        holder.release()
+    assert kli.main(["status", "--name", "busy"]) == 0 and len(seen) == 2
+    with slocking.Lease(prof.lock_root, prof.claims) as lease:   # released again after the run
+        assert lease.held
+
+
+def test_r11_namespace_warning_precedes_handler_for_based_notifier_commands(heads, capsys, monkeypatch):
+    import importlib
+    make_store("n", base="b")
+    mod = importlib.import_module("keri.cli.commands.notifications.list")
+    order = []
+
+    def handler(args):
+        _, errtxt = capsys.readouterr()
+        order.append(("handler", "NOTIFICATION_NAMESPACE_CHANGED" in errtxt))
+        return []
+    monkeypatch.setitem(mod.parser._defaults, "handler", handler)
+    from keri.app import directing
+    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
+    assert kli.main(["notifications", "list", "--name", "n", "--base", "b"]) == 0
+    assert order == [("handler", True)]
+    make_store("n0")
+    order.clear()
+    assert kli.main(["notifications", "list", "--name", "n0"]) == 0
+    assert order == [("handler", False)]
+
+
+def test_r12_sigint_handler_is_restored_after_dispatch(heads, capsys, monkeypatch):
+    make_store("x2")
+    _record_handler(monkeypatch, [])
+    before = signal.getsignal(signal.SIGINT)
+    assert kli.main(["status", "--name", "x2"]) == 0
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_r13_explicit_timeout_overrun_is_operation_timeout(heads, capsys, monkeypatch):
+    make_store("slow")
+    _patch_status_handler(monkeypatch, lambda args: [])
+    from keri.app import directing
+    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: _time.sleep(expire + 0.05))
+    assert kli.main(["status", "--name", "slow", "--timeout", "0.2"]) == 7
+    _, errtxt = capsys.readouterr()
+    assert "OPERATION_TIMEOUT" in errtxt
+
+
+def test_r14_help_paths_touch_no_store(heads, capsys):
+    primary, _ = heads
+    assert kli.main(["status", "--help"]) == 0
+    assert not os.path.exists(primary)

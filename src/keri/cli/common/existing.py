@@ -5,6 +5,7 @@ keri.app.cli.common.existing module
 """
 
 import getpass
+import signal
 import sys
 from contextlib import contextmanager
 
@@ -14,6 +15,16 @@ from ...db import Baser
 from keri.kering import Version
 from .errors import Category, KliError
 from .secrets import guard_passcode_applicability
+
+
+_INVOCATION_BUDGET = None
+
+
+def set_invocation_budget(budget):
+    """Entry point hook: the budget every prompt of this invocation shares
+    when the legacy caller (existingHby, witness start) passes none."""
+    global _INVOCATION_BUDGET
+    _INVOCATION_BUDGET = budget
 
 
 def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, version=None, budget=None):
@@ -38,6 +49,8 @@ def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, vers
             INPUT_REQUIRED (8) or KEYSTORE_AUTH_FAILED (4). Nothing is
             printed and the process is never exited here (ADR-003 §1a).
     """
+    if budget is None:
+        budget = _INVOCATION_BUDGET
     # H-12: read the aeid through the readonly path before any writable open.
     if not temp:
         aeid = guard_passcode_applicability(name, base, passcode_selected=bool(bran), interactive=not noPrompt)
@@ -60,20 +73,22 @@ def setupHby(name, base="", bran=None, cf=None, temp=False, noPrompt=False, vers
             return hby
         except (AuthError, ValueError):
             # Never print the library error: it can carry passcode material.
-            _close_stores(ks, db)
+            _close_stores(ks, db, keep_primary=True)
             if noPrompt or retries >= 3:
                 raise KliError("KEYSTORE_AUTH_FAILED", Category.AUTH,
                                "the keystore could not be opened with the supplied passcode",
                                resource_type="keystore") from None
             bran = _prompt("Passcode: ", budget)
         except BaseException:
-            _close_stores(ks, db)
+            _close_stores(ks, db, keep_primary=True)
             raise
 
 
-def _close_stores(*stores):
-    """Close whichever stores opened, in reverse order, keeping every
-    close attempt even when one fails (W-15 E4)."""
+def _close_stores(*stores, keep_primary=False):
+    """Close whichever stores opened, in reverse order, attempting every
+    close even when one fails (W-15 E4). With keep_primary the caller's own
+    error stays the reported one and close failures are only recorded.
+    A store whose constructor raised before binding cannot be closed here."""
     errors = []
     for store in reversed(stores):
         if store is None:
@@ -82,16 +97,19 @@ def _close_stores(*stores):
             store.close(clear=store.temp)
         except Exception as ex:  # noqa: BLE001
             errors.append(ex)
-    if errors:
+    if errors and not keep_primary:
         raise errors[0]
+    return errors
 
 
 def _prompt(prompt, budget=None):
     """Interactive passcode prompt bounded by the invocation budget: SIGINT
-    raises to unblock the read (input phase, never a commit), a budget that
-    is already cancelled or expired refuses before prompting, and a prompt
-    that overruns the deadline is reported as a timeout (ADR-005 §1)."""
-    import time
+    raises to unblock the read (input phase, never a commit) and maps to
+    INTERRUPTED; an idle terminal that outruns the deadline is reported as
+    SECRET_READ_TIMEOUT (a timer delivers SIGINT to the blocked read); a
+    closed terminal (EOF) with no cancellation observed is INPUT_REQUIRED
+    (architect #802); a cancelled or expired budget never prompts."""
+    import threading
     from ..services.runtime import interrupting_observer
     from ..services.types import Cancellation
     from . import errors as cli_errors
@@ -100,11 +118,32 @@ def _prompt(prompt, budget=None):
         raise cli_errors.interrupted_error()
     if budget is not None and budget.expired():
         raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
-    with interrupting_observer(cancel):
-        try:
-            value = getpass.getpass(prompt)
-        except (KeyboardInterrupt, EOFError):
-            raise cli_errors.interrupted_error() from None
+    timed_out = threading.Event()
+    timer = None
+    if budget is not None and threading.current_thread() is threading.main_thread():
+        main_ident = threading.main_thread().ident
+
+        def fire():
+            timed_out.set()
+            signal.pthread_kill(main_ident, signal.SIGINT)   # unblock the main thread's read
+        timer = threading.Timer(max(0.0, budget.remaining()), fire)
+        timer.daemon = True
+        timer.start()
+    try:
+        with interrupting_observer(cancel):
+            try:
+                value = getpass.getpass(prompt)
+            except KeyboardInterrupt:
+                if timed_out.is_set():
+                    raise cli_errors.timeout_error("SECRET_READ_TIMEOUT") from None
+                raise cli_errors.interrupted_error() from None
+            except EOFError:
+                # no cancellation observed, no input obtainable (architect #802)
+                raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                               "the keystore is encrypted; a passcode is required", argument="--passcode") from None
+    finally:
+        if timer is not None:
+            timer.cancel()
     if budget is not None and budget.expired():
         raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
     return value

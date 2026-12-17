@@ -366,6 +366,7 @@ def test_publish_secret_file_reports_post_link_cleanup_failures_without_hiding_p
 
 import argparse
 import hashlib
+import signal
 import time as _time
 
 from hio.base import filing
@@ -652,3 +653,35 @@ def test_setup_hby_baser_open_failure_closes_the_keeper(roots, monkeypatch):
         existing.setupHby("enc5", bran=PASSCODE, noPrompt=True)
     # the readonly guard's Keeper and the writable Keeper were both opened; neither may be left open
     assert len(opened) == 2 and all(k.opened is False for k in opened)
+
+
+def test_existing_hby_prompt_idle_terminal_times_out_on_the_invocation_budget(roots, monkeypatch):
+    make_store("enc6", bran=PASSCODE)
+    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": _time.sleep(5) or PASSCODE)
+    existing.set_invocation_budget(sruntime.begin_budget(RunPolicy(timeout_s=0.3)))
+    try:
+        start = _time.monotonic()
+        with pytest.raises(errors.KliError) as info:
+            with existing.existingHby("enc6"):
+                pass
+        assert _time.monotonic() - start < 3.0
+    finally:
+        existing.set_invocation_budget(None)
+    assert info.value.code == "SECRET_READ_TIMEOUT" and info.value.exit_code == 7
+
+
+def test_prompt_eof_is_input_required_and_sigint_is_interrupted(roots, monkeypatch):
+    make_store("enc7", bran=PASSCODE)
+    monkeypatch.setattr(existing.getpass, "getpass", lambda prompt="": (_ for _ in ()).throw(EOFError()))
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc7", bran=None, noPrompt=False, budget=budget())
+    assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
+
+    def sigint(prompt=""):
+        os.kill(os.getpid(), signal.SIGINT)
+        _time.sleep(1)
+        return PASSCODE
+    monkeypatch.setattr(existing.getpass, "getpass", sigint)
+    with pytest.raises(errors.KliError) as info:
+        existing.setupHby("enc7", bran=None, noPrompt=False, budget=budget())
+    assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130

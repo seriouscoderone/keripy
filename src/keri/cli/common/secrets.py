@@ -11,7 +11,6 @@ import os
 import sys
 
 from ..services import secrets as ssecrets
-from ..services.storage import StoreUnsupported, read_aeid
 from . import errors
 from .errors import Category, KliError
 
@@ -153,10 +152,13 @@ def runtime_slot_values(flags):
 
 
 def resolve_passcode(args, *, env, budget, interactive=False):
-    """Legacy compatibility: resolve the existing-passcode slot for a parser
-    built from Parsery.keystore(). Hyphen removal and the first-21 rule stay
-    in existing.py / Habery (audited derivation, unchanged)."""
+    """Resolve the existing-passcode slot from a namespace that carries
+    either the legacy dest (bran) or the catalog name (passcode) for the
+    literal, plus bran_file/bran_fd. Hyphen removal and the first-21 rule
+    stay in existing.py / Habery (audited derivation, unchanged)."""
     values = {d: getattr(args, d, None) for d in SLOTS["passcode"]["dests"]}
+    if values["bran"] is None:
+        values["bran"] = getattr(args, "passcode", None)
     return resolve_slot("passcode", values, env=env, budget=budget, interactive=interactive)
 
 
@@ -167,6 +169,7 @@ def guard_passcode_applicability(name, base, *, passcode_selected, creating=Fals
     set aeid + no passcode -> INPUT_REQUIRED, unless interactive=True in
     which case the caller may prompt. Returns the aeid (None/""/qb64) and
     never passes the passcode on."""
+    from ..services.storage import StoreUnsupported, read_aeid   # lmdb/keri stores: never at import time
     try:
         aeid = read_aeid(name, base)
     except StoreUnsupported:
