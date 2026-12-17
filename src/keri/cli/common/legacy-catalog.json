@@ -6499,9 +6499,10 @@
    ],
    "status": "legacy",
    "summary": "Saidify a JSON file.",
-   "mutability": "read",
+   "mutability": "local-write",
    "effects": [
-    "read"
+    "read",
+    "local-write"
    ],
    "input_schema": null,
    "parameters": [

@@ -89,9 +89,10 @@ def test_effects_are_a_conservative_union_consistent_with_mutability():
     by_path = {" ".join(d["path"]): d for d in cat.catalog()}
     # architect ruling #280 / advisor #269: store-opening legacy reads disclose local-write
     assert by_path["status"]["mutability"] == "local-write"
+    assert by_path["saidify"]["mutability"] == "local-write"  # truncates --file in place (#304)
     assert set(by_path["status"]["effects"]) == {"read", "local-write"}
     # pure non-store reads stay read-only
-    for name in ("time", "nonce", "salt", "saidify", "passcode generate"):
+    for name in ("time", "nonce", "salt", "passcode generate", "challenge generate"):
         assert by_path[name]["mutability"] == "read" and by_path[name]["effects"] == ["read"]
     # the nine evidenced leaves carry network-coord
     for name in ("vc list", "ipex list", "kevers", "vc registry status", "ends add", "location add",
@@ -278,3 +279,263 @@ def test_lex_unknown_option_does_not_swallow_a_selector():
 def test_public_flags_and_paths_are_installed_tables():
     assert {"--name", "-n", "--alias", "-a", "--verbose", "-V", "--base", "-b", "--passcode", "-p"} <= cat.public_flags(("status",))
     assert "status" in cat.public_paths() and "vc registry incept" in cat.public_paths()
+
+
+# ---------------------------------------------------------------------------
+# Section M: kli.main entrypoint matrix (in-process)
+# ---------------------------------------------------------------------------
+import signal
+
+from keri.cli import kli
+
+SENTINEL = "S3CR3T"
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for k in ("KLI_OUTPUT", "DEBUG_KLI", "KLI_KEYSTORE_NAME", "KLI_KEYSTORE_BASE", "KLI_KEYSTORE_PASSCODE",
+              "NO_COLOR", "CLICOLOR_FORCE", "CLICOLOR"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _json_line(capsys):
+    out, errtxt = capsys.readouterr()
+    lines = out.splitlines()
+    assert len(lines) == 1, out
+    rec = json.loads(lines[0])
+    _validator("urn:keri:kli:envelope:1").validate(rec)
+    return rec, errtxt
+
+
+def test_m1_bare_kli_prints_help_and_exits_zero(clean_env, capsys):
+    assert kli.main([]) == 0
+    out, _ = capsys.readouterr()
+    assert out.startswith("usage:")
+
+
+def test_m2_machine_mode_without_command_is_command_required(clean_env, capsys):
+    assert kli.main(["--output", "json"]) == 2
+    rec, errtxt = _json_line(capsys)
+    assert rec["error"]["code"] == "COMMAND_REQUIRED" and rec["command"] == "kli"
+    assert "{" not in errtxt
+
+
+def test_m3_m4_machine_request_on_legacy_leaf_is_unsupported(clean_env, capsys, monkeypatch):
+    assert kli.main(["--output", "json", "status", "--name", "x"]) == 2
+    rec, _ = _json_line(capsys)
+    assert rec["error"]["code"] == "UNSUPPORTED_CAPABILITY" and rec["command"] == "kli status"
+    assert rec["error"]["details"]["resource_type"] == "command"
+    monkeypatch.setenv("KLI_OUTPUT", "ndjson")
+    assert kli.main(["status", "--name", "x"]) == 2
+    rec, _ = _json_line(capsys)
+    assert rec["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+
+def test_m5_m6_unknown_command(clean_env, capsys):
+    assert kli.main(["nosuch"]) == 2
+    out, errtxt = capsys.readouterr()
+    assert out == "" and "UNKNOWN_COMMAND" in errtxt and "nosuch" not in errtxt
+    assert kli.main(["--output=json", "statsu"]) == 2
+    rec, _ = _json_line(capsys)
+    assert rec["error"]["code"] == "UNKNOWN_COMMAND"
+    assert set(rec["error"]["details"]["did_you_mean"]) <= set(cat.public_paths())
+    assert "statsu" not in json.dumps(rec)
+
+
+def test_m7_m8_m9_selector_usage_errors(clean_env, capsys, monkeypatch):
+    assert kli.main(["--output", "json", "status", "--output", "json"]) == 2
+    assert _json_line(capsys)[0]["error"]["code"] == "DUPLICATE_OUTPUT"
+    assert kli.main(["status", "--output"]) == 2
+    assert _json_line(capsys)[0]["error"]["code"] == "INVALID_OUTPUT"
+    monkeypatch.setenv("KLI_OUTPUT", "bogus")
+    assert kli.main(["status", "--name", "x"]) == 2
+    rec, _ = _json_line(capsys)
+    assert rec["error"]["code"] == "INVALID_OUTPUT" and rec["error"]["details"]["argument"] == "KLI_OUTPUT"
+    assert "bogus" not in json.dumps(rec)
+
+
+def test_m10_m11_help_is_human_text_exit_zero(clean_env, capsys, monkeypatch):
+    monkeypatch.setenv("KLI_OUTPUT", "bogus")
+    assert kli.main(["--output", "human", "status", "--help"]) == 0
+    out, _ = capsys.readouterr()
+    assert out.startswith("usage:") and "{" not in out
+    monkeypatch.delenv("KLI_OUTPUT")
+    for argv in (["status", "--help"], ["--output", "json", "status", "--help"]):
+        assert kli.main(argv) == 0
+        out, _ = capsys.readouterr()
+        assert out.startswith("usage:") and "{" not in out
+
+
+def test_m12_double_dash_stays_human_and_rejects_unknown_tokens(clean_env, capsys):
+    assert kli.main(["status", "--name", "x", "--", "--output", "json"]) == 2
+    out, errtxt = capsys.readouterr()
+    assert "{" not in out and "UNRECOGNIZED_ARGUMENT" in errtxt
+
+
+def test_m13_raw_argv_never_echoed(clean_env, capsys):
+    assert kli.main(["status", "--name", "x", "--verbose", SENTINEL]) == 2
+    out, errtxt = capsys.readouterr()
+    assert SENTINEL not in out and SENTINEL not in errtxt and "UNRECOGNIZED_ARGUMENT" in errtxt
+    assert kli.main(["--output", "json", "status", "--name", "x", "--verbose", SENTINEL]) == 2
+    rec, errtxt = _json_line(capsys)
+    assert SENTINEL not in json.dumps(rec) and SENTINEL not in errtxt
+
+
+def test_m14_abbreviation_is_rejected_with_public_hint(clean_env, capsys):
+    assert kli.main(["status", "--name", "x", "--nam", "y"]) == 2
+    out, errtxt = capsys.readouterr()
+    assert "UNRECOGNIZED_ARGUMENT" in errtxt and "--name" in errtxt and "--nam " not in errtxt
+
+
+def test_m15_group_help_human_and_command_required_machine(clean_env, capsys):
+    assert kli.main(["vc"]) == 0
+    out, _ = capsys.readouterr()
+    assert out.startswith("usage:")
+    assert kli.main(["--output", "json", "vc"]) == 2
+    rec, _ = _json_line(capsys)
+    assert rec["error"]["code"] == "COMMAND_REQUIRED" and rec["command"] == "kli vc"
+
+
+def _patch_status_handler(monkeypatch, fn):
+    """The legacy handler is bound into the module parser's defaults at import time."""
+    import importlib
+    status_mod = importlib.import_module("keri.cli.commands.status")
+    monkeypatch.setitem(status_mod.parser._defaults, "handler", fn)
+
+
+def test_m16_handler_exception_is_internal_without_secret_text(clean_env, capsys, monkeypatch):
+    def boom(args):
+        raise RuntimeError(SENTINEL)
+    _patch_status_handler(monkeypatch, boom)
+    assert kli.main(["status", "--name", "x"]) == 1
+    out, errtxt = capsys.readouterr()
+    assert SENTINEL not in out and SENTINEL not in errtxt and "INTERNAL_ERROR" in errtxt
+    monkeypatch.setenv("DEBUG_KLI", "1")
+    assert kli.main(["status", "--name", "x"]) == 1
+    out, errtxt = capsys.readouterr()
+    assert SENTINEL not in errtxt and "keri.cli.kli:" in errtxt and "builtins.RuntimeError" in errtxt
+
+
+def test_m17_handler_systemexit_is_internal(clean_env, capsys, monkeypatch):
+    def leave(args):
+        raise SystemExit(-1)
+    _patch_status_handler(monkeypatch, leave)
+    assert kli.main(["status", "--name", "x"]) == 1
+
+    def leave0(args):
+        raise SystemExit(0)
+    _patch_status_handler(monkeypatch, leave0)
+    assert kli.main(["status", "--name", "x"]) == 1
+
+
+def test_m18_m19_interrupt_paths_exit_130(clean_env, capsys, monkeypatch):
+    from keri.app import directing
+    _patch_status_handler(monkeypatch, lambda args: [])
+
+    def interrupted(doers, expire=0.0):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(directing, "runController", interrupted)
+    assert kli.main(["status", "--name", "x"]) == 130
+    _, errtxt = capsys.readouterr()
+    assert "INTERRUPTED" in errtxt
+
+    def signalled(doers, expire=0.0):
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+        except KeyboardInterrupt:
+            pass  # hio 0.7.21 Doist swallows it (F-7); simulate that
+    monkeypatch.setattr(directing, "runController", signalled)
+    assert kli.main(["status", "--name", "x"]) == 130
+
+
+def test_m20_describe_on_legacy_leaf_is_unsupported(clean_env, capsys):
+    assert kli.main(["status", "--describe"]) == 2
+    _, errtxt = capsys.readouterr()
+    assert "UNSUPPORTED_CAPABILITY" in errtxt
+    assert kli.main(["--output", "json", "status", "--describe"]) == 2
+    assert _json_line(capsys)[0]["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+
+def test_normal_run_returns_zero_only_when_controller_returns(clean_env, capsys, monkeypatch):
+    from keri.app import directing
+    _patch_status_handler(monkeypatch, lambda args: [])
+    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
+    assert kli.main(["status", "--name", "x"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# Section P: cold-process parity
+# ---------------------------------------------------------------------------
+
+def _run(argv, **kwa):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_") and k != "DEBUG_KLI"}
+    env.update(kwa.pop("env", {}))
+    return subprocess.run([sys.executable, "-m", "keri.cli.kli", *argv], capture_output=True,
+                          env=env, timeout=60, **kwa)
+
+
+@pytest.mark.parametrize("argv,code", [
+    ([], 0), (["--output", "json"], 2), (["--output", "json", "status", "--name", "x"], 2),
+    (["nosuch"], 2), (["status", "--output"], 2),
+])
+def test_p_cold_exit_codes_match_matrix(argv, code):
+    assert _run(argv, stdin=subprocess.DEVNULL).returncode == code
+
+
+def test_p_cold_machine_error_is_utf8_even_under_ascii_io():
+    r = _run(["--output", "json", "statsu"], env={"PYTHONIOENCODING": "ascii"})
+    assert r.returncode == 2
+    rec = json.loads(r.stdout.decode("utf-8"))
+    assert rec["error"]["code"] == "UNKNOWN_COMMAND" and b"UnicodeEncodeError" not in r.stderr
+
+
+def test_p_cold_legacy_guard_imports_no_handlers():
+    code = ("import sys, keri.cli.kli as k\n"
+            "rc = k.main(['--output','json','status','--name','x'])\n"
+            "sys.stderr.write(repr((rc, sorted(m for m in sys.modules if m.startswith(('keri.cli.commands','hio.base','lmdb','keri.app'))))))\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert r.stderr.strip() == "(2, [])", r.stderr
+
+
+def test_p_console_script_when_installed():
+    exe = pathlib.Path(sys.executable).with_name("kli")
+    if not exe.exists():
+        pytest.skip("console script not installed in this interpreter")
+    r = subprocess.run([str(exe), "--output", "json"], capture_output=True, timeout=60)
+    assert r.returncode == 2 and json.loads(r.stdout)["error"]["code"] == "COMMAND_REQUIRED"
+
+
+# ---------------------------------------------------------------------------
+# Section A: one-way import boundary (AST)
+# ---------------------------------------------------------------------------
+
+def _imports(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                yield a.name, 0
+        elif isinstance(node, ast.ImportFrom):
+            yield node.module or "", node.level
+
+
+def test_a_nothing_outside_cli_imports_cli():
+    for path in SRC.rglob("*.py"):
+        if "cli" in path.relative_to(SRC).parts[:1]:
+            continue
+        for mod, level in _imports(path):
+            assert not (mod.startswith("keri.cli") or (level and mod.startswith("cli"))), path
+
+
+def test_a_services_are_stdlib_only():
+    import sys as _sys
+    for path in (SRC / "cli" / "services").glob("*.py"):
+        for mod, level in _imports(path):
+            assert level == 0 and mod.split(".")[0] in _sys.stdlib_module_names, (path, mod)
+
+
+def test_a_runtime_common_modules_do_not_import_handlers_stores_or_hio():
+    for name in ("catalog", "outputting", "errors", "terming"):
+        for mod, level in _imports(SRC / "cli" / "common" / f"{name}.py"):
+            assert not mod.startswith(("keri.cli.commands", "keri.app", "keri.db", "hio")), (name, mod)
+            assert not (level and mod.startswith("commands")), (name, mod)
