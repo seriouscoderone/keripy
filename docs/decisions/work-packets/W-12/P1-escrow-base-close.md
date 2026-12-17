@@ -1,11 +1,11 @@
 # Work Packet — W-12/P1: Escrow base routing and owned close
 
-- **Status:** Draft for exact-SHA review; this packet is neither implementation authorization nor independent approval.
+- **Status:** Standalone W-13 scope submitted for exact-SHA review; this packet is neither implementation authorization nor independent approval.
 - **Objective / Phase:** Repair-first preparation — correct one legacy CLI resource identity and lifetime before its later admission review.
 - **Owner Role / Member:** dev-core, on the linear Phase 1 branch per Supervisor board508; dev-commands remains idle until the platform lands.
 - **Reviewer:** reviewer-adversarial, independently of the author and implementer.
-- **Dependencies:** Human repair-first direction (board487/488), Supervisor W-12 scope (board491/493), and its exact-SHA review/human gate before implementation assignment. The code change is self-contained, but this packet is not permission to bypass the parent witness/admission decision or start a parallel command branch.
-- **Applicable ADRs:** [ADR-008](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-008-persistent-resource-identity.md), especially its separately scoped escrow correction; W-12's parent repair-first decision when reviewed. Existing approved contracts remain unchanged.
+- **Dependencies:** Human repair-first direction (board487/488) and Supervisor's standalone W-13 assignment (board537/539). Before implementation: independent exact-SHA packet approval, the human gate required by reviewer531, and a separate Supervisor-assigned native implementation item. This CLI-only repair does not wait for the witness routing/migration decision; it does not finish W-12, complete option2 or release W-6/W-10.
+- **Applicable ADRs:** [ADR-008](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-008-persistent-resource-identity.md), especially its separately scoped escrow correction, and its reviewed W-9/Q1 evidence. Existing approved contracts remain unchanged; the unresolved W-12 witness policy is not an implementation dependency for this item.
 - **Worktree & Base Revision:** `/Users/seriouscoderone/code/KERI/keripy-wt-core`, branch `feat/kli-core-runtime`. Supervisor must supply the native implementation item and exact accepted base before claim: accepted P1 is `47d45ac6ca9ef351e645abc76d145bb3a0dd744e`, or an explicitly supplied independently accepted descendant. Do not edit an active peer claim or substitute an unaccepted head.
 
 ## Scope & Ownership
