@@ -131,7 +131,6 @@ setup(
             'keri_eve = keri.demo.demo_eve:main',
             'keri_sam = keri.demo.demo_sam:main',
             'kli = keri.cli.kli:main',
-            'klid = keri.cli.klid:main',
         ]
     },
 )
