@@ -16,6 +16,7 @@ from ...db import Baser
 from keri.kering import Version
 from dataclasses import replace
 
+from ..services.secrets import MAX_SECRET_BYTES
 from ..services.storage import mark_cleanup_failed
 from .errors import PRISTINE_OBSERVATION, UNKNOWN_OBSERVATION, Category, KliError
 from .secrets import guard_passcode_applicability
@@ -148,15 +149,20 @@ def _stdin_is_tty():
         return False
 
 
-def _read_secret(prompt, deadline, fd=0, now=None, cancel=None):
+def _read_secret_bytes(prompt, deadline, fd=0, now=None, cancel=None):
     """Bounded terminal reader (ADR-003 §1a, lines 175-177): echo off, the
     read waits with select() until a line is available or the deadline
     passes, so the deadline never needs a signal and cannot outlive the
-    input phase. Returns the line without its newline; None at EOF; raises
+    input phase. Returns the raw line bytes *including* the terminator when
+    one arrived (LF, or CRLF), the bytes read so far at EOF (no terminator),
+    None at EOF with nothing read, or, when more than MAX_SECRET_BYTES
+    arrive without a terminator, the first MAX_SECRET_BYTES + 1 bytes so a
+    strict framer can reject the overflow without reading further. Raises
     TimeoutError at the deadline and _Cancelled when the caller's token
     (``cancel``) is marked, polled on every wakeup (architect #996). SIGINT
     during the wait is left to the installed observer (interrupting: input
-    phases may raise)."""
+    phases may raise). Terminal attributes are restored on every exit.
+    Nothing is decoded or stripped here (W-26 / W-25 A5)."""
     import select
     import termios
     now = now or time.monotonic
@@ -179,17 +185,85 @@ def _read_secret(prompt, deadline, fd=0, now=None, cancel=None):
                 continue
             chunk = os.read(fd, 4096)
             if not chunk:
-                return None if not buf else buf.decode("utf-8", "replace")
+                return None if not buf else bytes(buf)
             buf.extend(chunk)
             if b"\n" in buf:
-                line, _, _ = bytes(buf).partition(b"\n")
-                return line.rstrip(b"\r").decode("utf-8", "replace")
-            if len(buf) > 4096:
-                raise ValueError("line too long")
+                return bytes(buf[:buf.index(b"\n") + 1])
+            if len(buf) > MAX_SECRET_BYTES:
+                return bytes(buf[:MAX_SECRET_BYTES + 1])
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
         sys.stderr.write("\n")
         sys.stderr.flush()
+
+
+def _read_secret(prompt, deadline, fd=0, now=None, cancel=None):
+    """Legacy reader contract, unchanged: the line without its newline and
+    without trailing CR bytes, decoded with replacement; None at EOF with
+    nothing read; ValueError when more than MAX_SECRET_BYTES arrive without
+    a newline. Shares the bounded transport with the strict facade."""
+    raw = _read_secret_bytes(prompt, deadline, fd=fd, now=now, cancel=cancel)
+    if raw is None:
+        return None
+    if b"\n" in raw:
+        line, _, _ = raw.partition(b"\n")
+        return line.rstrip(b"\r").decode("utf-8", "replace")
+    if len(raw) > MAX_SECRET_BYTES:
+        raise ValueError("line too long")
+    return raw.decode("utf-8", "replace")
+
+
+def prompt_passcode(*, budget):
+    """Public CLI seam (W-26; W-25-A1-response §A5, ADR-003 §1a, ADR-005 §1):
+    one bounded, no-echo terminal read of a passcode with strict raw-byte
+    framing. ``budget`` is the caller's ExecutionBudget and is required: no
+    default or replacement budget is created; its token and deadline are
+    checked before and after the read. The fixed prompt ``Passcode: `` goes
+    to stderr. The line bytes, terminator included, pass through
+    services.secrets.frame_scalar before any decoding (at most
+    MAX_SECRET_BYTES + 1 bytes are inspected): invalid UTF-8, stray CR, NUL
+    and oversize input are the fixed usage errors; EOF or an empty line is
+    INPUT_REQUIRED/8; no value by the deadline is SECRET_READ_TIMEOUT/7; an
+    observed interrupt is INTERRUPTED/130. Without a terminal, or off the
+    main thread, the prompt is refused with INPUT_REQUIRED/8. One attempt,
+    no source policy, no retry, no Keeper/Manager/Habery, and the value is
+    returned only (never logged, rendered or retained)."""
+    import threading
+    from ..services import secrets as ssecrets
+    from ..services.runtime import interrupting_observer
+    from ..services.types import ExecutionBudget
+    from . import errors as cli_errors
+    from .secrets import map_secret_error
+    if not isinstance(budget, ExecutionBudget):
+        raise TypeError("prompt_passcode requires the caller's ExecutionBudget (keyword budget=)")
+    if budget.cancel.requested:
+        raise cli_errors.interrupted_error()
+    if budget.expired():
+        raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
+    if threading.current_thread() is not threading.main_thread() or not _stdin_is_tty():
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                       "a passcode is required and no bounded terminal prompt is available here",
+                       argument="--passcode")
+    with interrupting_observer(budget.cancel):
+        try:
+            raw = _read_secret_bytes("Passcode: ", budget.deadline, cancel=budget.cancel)
+        except (KeyboardInterrupt, _Cancelled):
+            raise cli_errors.interrupted_error() from None
+        except TimeoutError:
+            raise cli_errors.timeout_error("SECRET_READ_TIMEOUT") from None
+    if budget.cancel.requested:
+        raise cli_errors.interrupted_error()
+    if budget.expired():
+        raise cli_errors.timeout_error("SECRET_READ_TIMEOUT")
+    if raw is None or raw in (b"", b"\n", b"\r\n"):
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                       "the keystore is encrypted; a passcode is required", argument="--passcode")
+    if len(raw) > MAX_SECRET_BYTES + 1:
+        raw = raw[:MAX_SECRET_BYTES + 1]
+    try:
+        return ssecrets.frame_scalar(raw)
+    except ssecrets.SecretSourceError as err:
+        raise map_secret_error(err, argument="--passcode") from None
 
 
 def _prompt(prompt, budget=None):
