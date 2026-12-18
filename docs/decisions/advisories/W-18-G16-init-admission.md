@@ -1,6 +1,6 @@
 # W-18 — G16 init credential admission clarification
 
-Status: proposed clarification within approved ADR-003/P2 criterion9; independent exact-SHA review pending. This document grants no W-6 runtime acceptance or unowned leaf edit.
+Status: proposed clarification within approved ADR-003/P2 criterion9, plus the expressly identified supplemental fresh-flag rule below; independent exact-SHA review pending. This document grants no W-6 runtime acceptance or unowned leaf edit.
 
 Source pin: keripy `c8c1870c60744d505eba82602c83cb4796085f31`; Python3.14.7 / hio0.7.21. Runtime implementation comparisons below identify their exact SHA; the pinned library source remains the authority for derivation behavior. [ADR-003](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/ADR-003-secret-hygiene.md:83), approved W-3 `22abf847` / human #211, remains the contract. [Request](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-18-Q1-request.md), [advisor response](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-18-Q1-response.md) and [empty-aeid addendum](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-18-Q1-addendum.md) record the consultation. The reservation in the earlier G16 memo applied to a blanket rejection of aeid-without-seed, not to preserving valid matches while moving inevitable failures before writes.
 
@@ -44,14 +44,14 @@ The temporary-mode statement is source-based, not a store experiment: [init.py:4
 | Input/condition | Outcome before effects |
 |---|---|
 | Selected seed without explicit aeid; seed plus any selected passcode source; nopasscode plus selected passcode/seed | Existing usage/2 guards from ADR-003:109–116. Source presence matters, including environment/empty selections; no selected-source fallback. |
-| Fresh aeid+nopasscode without a credential | `INPUT_REQUIRED`/8 before creation, following ADR-003:91–92: a set aeid with no supported credential is input-required. Resolve the incompatible flag intent before any prompt or writable open. |
+| Fresh nonempty aeid+nopasscode without a credential | **Proposed supplemental rule:** `INVALID_ARGUMENT`/usage2 before creation for contradictory encryption intent. This combination is outside ADR-003's enumerated guards; usage2 is proposed here, not claimed as an existing Phase0 classification. |
 | Complete well-formed credential does not authenticate effective aeid | `KEYSTORE_AUTH_FAILED`/authentication4 with a fixed redacted public template; no reflected value. |
 | Malformed/short credential material | Usage/2 through existing fixed input-error codes and the same public constructors, preserving approved normalization distinctions. |
 | Required authentication input absent in noninteractive/closed-stdin mode | `INPUT_REQUIRED`/8 before prompts, HIO or writable opens. Explicit selected-source EOF/empty content still follows source framing, rather than becoming an implicit prompt. |
 | Existing empty-aeid target plus selected authentication credential | `PASSPHRASE_NOT_APPLICABLE`/usage2 before writable open. Seed is not a bypass. |
 | Fresh matching aeid+passcode or aeid+seed pair within the approved guards | Admit that credential relationship; the other budget/resource/confirmation gates still apply. |
 
-ADR-003:91–92 controls the missing-credential row, including the fresh aeid+nopasscode case. ADR-003:114–116 separately assigns usage/2 to nopasscode with a selected passcode/seed source; it does not replace the explicit input-required/8 rule when no credential is selected. This clarification aligns with both approved rules and selects no departure.
+The supplemental fresh-flag row is an explicit extension beyond ADR-003's listed cases. At :86–92, empty/set aeid refers to an **existing stored marker**; set stored aeid without a supported credential remains input-required/8. At :114–116, nopasscode conflicts with selected passcode/seed sources, not aeid alone. Neither paragraph assigns the fresh nonempty aeid+nopasscode case. The usage2 proposal therefore relies on neither paragraph as prior approval and is submitted for independent review as an addition. A fresh well-formed nonempty aeid without seed/passcode already fails in `Manager.updateAeid` at `keeping.py:806–812`, after stores open; the proposed rule classifies that failing flag combination before effects. It preserves valid aeid+passcode matches and changes no working credential mode, derivation, semantic exit table, or error schema. The pure matching precheck's existing authority in the Decision section does not extend by implication to this added row.
 
 Reuse existing stable error classes/codes and fixed templates; do not modify the four P1 types or error schema. Interactive required input remains bounded and must be resolved in an admissible mode before effects. No extra secret/derived identifier is projected, logged, or included in remediation.
 
