@@ -149,20 +149,27 @@ def _stdin_is_tty():
         return False
 
 
-def _read_secret_bytes(prompt, deadline, fd=0, now=None, cancel=None):
-    """Bounded terminal reader (ADR-003 §1a, lines 175-177): echo off, the
-    read waits with select() until a line is available or the deadline
-    passes, so the deadline never needs a signal and cannot outlive the
-    input phase. Returns the raw line bytes *including* the terminator when
-    one arrived (LF, or CRLF), the bytes read so far at EOF (no terminator),
-    None at EOF with nothing read, or, when more than MAX_SECRET_BYTES
-    arrive without a terminator, the first MAX_SECRET_BYTES + 1 bytes so a
-    strict framer can reject the overflow without reading further. Raises
-    TimeoutError at the deadline and _Cancelled when the caller's token
-    (``cancel``) is marked, polled on every wakeup (architect #996). SIGINT
-    during the wait is left to the installed observer (interrupting: input
-    phases may raise). Terminal attributes are restored on every exit.
-    Nothing is decoded or stripped here (W-26 / W-25 A5)."""
+def _read_line_bytes(prompt, deadline, fd=0, now=None, cancel=None, *, echo=False, limit=MAX_SECRET_BYTES):
+    """Bounded terminal reader (ADR-003 §1a, lines 175-177) shared by the
+    secret and the choice facades. The read waits with select() until a
+    line is available or the deadline passes, so the deadline never needs a
+    signal and cannot outlive the input phase. Returns the raw line bytes
+    *including* the terminator when one arrived (LF, or CRLF), the bytes
+    read so far at EOF (no terminator), None at EOF with nothing read, or,
+    when more than ``limit`` bytes arrive without a terminator, the first
+    ``limit`` + 1 bytes so a strict framer can reject the overflow without
+    reading further. Raises TimeoutError at the deadline and _Cancelled when
+    the caller's token (``cancel``) is marked, polled on every wakeup
+    (architect #996). SIGINT during the wait is left to the installed
+    observer (interrupting: input phases may raise). Nothing is decoded or
+    stripped here (W-26 / W-25 A5).
+
+    ``echo`` False (secrets) clears ECHO for the read and writes the newline
+    the user's unechoed Enter did not show. ``echo`` True (non-secret
+    choices, W-30) sets ECHO for the read; the terminal then shows the typed
+    line itself, so a newline is written only when no terminator arrived.
+    The attributes are changed only when they differ and are restored
+    exactly on every exit."""
     import select
     import termios
     now = now or time.monotonic
@@ -170,8 +177,11 @@ def _read_secret_bytes(prompt, deadline, fd=0, now=None, cancel=None):
     sys.stderr.flush()
     old = termios.tcgetattr(fd)
     new = list(old)
-    new[3] = new[3] & ~termios.ECHO
-    termios.tcsetattr(fd, termios.TCSADRAIN, new)
+    new[3] = (new[3] | termios.ECHO) if echo else (new[3] & ~termios.ECHO)
+    changed = new != old
+    if changed:
+        termios.tcsetattr(fd, termios.TCSADRAIN, new)
+    terminated = False
     try:
         buf = bytearray()
         while True:
@@ -188,13 +198,23 @@ def _read_secret_bytes(prompt, deadline, fd=0, now=None, cancel=None):
                 return None if not buf else bytes(buf)
             buf.extend(chunk)
             if b"\n" in buf:
+                terminated = True
                 return bytes(buf[:buf.index(b"\n") + 1])
-            if len(buf) > MAX_SECRET_BYTES:
-                return bytes(buf[:MAX_SECRET_BYTES + 1])
+            if len(buf) > limit:
+                return bytes(buf[:limit + 1])
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-        sys.stderr.write("\n")
+        if changed:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        if not echo or not terminated:
+            sys.stderr.write("\n")
         sys.stderr.flush()
+
+
+def _read_secret_bytes(prompt, deadline, fd=0, now=None, cancel=None):
+    """Secret transport (W-26): the shared bounded reader with echo off and
+    the MAX_SECRET_BYTES bound."""
+    return _read_line_bytes(prompt, deadline, fd=fd, now=now, cancel=cancel, echo=False,
+                            limit=MAX_SECRET_BYTES)
 
 
 def _read_secret(prompt, deadline, fd=0, now=None, cancel=None):
@@ -264,6 +284,103 @@ def prompt_passcode(*, budget):
         return ssecrets.frame_scalar(raw)
     except ssecrets.SecretSourceError as err:
         raise map_secret_error(err, argument="--passcode") from None
+
+
+MAX_CHOICE_BYTES = 64          # encoded input bytes including the LF/CRLF terminator (W-30)
+_CHOICE_INVALID_TEXT = "the selection must be exactly one of the offered choices"
+
+
+def _choice_invalid():
+    from . import errors as cli_errors
+    return cli_errors.usage_error("INVALID_ARGUMENT", message=_CHOICE_INVALID_TEXT)
+
+
+def prompt_choice(*, prompt, options, budget):
+    """Public bounded selection prompt for non-secret choices (W-30, W-24/D3;
+    architect #1630/#1631/#1633/#1635/#1642).
+
+    ``options`` is a nonempty sequence of unique public keys, frozen at
+    entry; ``prompt`` is the caller's fixed public text, written once to
+    stderr. One attempt: the line must equal one offered key exactly (no
+    trimming, case folding or abbreviation) and is returned as that key.
+
+    The read uses the caller's ``budget`` only (no default or replacement),
+    ECHO on, at most MAX_CHOICE_BYTES encoded bytes including the LF/CRLF
+    terminator (MAX_CHOICE_BYTES + 1 are inspected to detect overflow), and
+    strict UTF-8. Invalid, oversize or unoffered input -> INVALID_ARGUMENT/2
+    with fixed text: the raw input never enters an error, envelope or log
+    (the terminal's own echo of it is the only place it appears). Empty line
+    or EOF with nothing -> INPUT_REQUIRED/8; a nonempty EOF-completed line
+    is still bounded, framed and matched. Deadline -> OPERATION_TIMEOUT/7;
+    interrupt or a marked token -> INTERRUPTED/130. No real terminal, or a
+    worker thread where no observer can be installed -> INPUT_REQUIRED/8.
+    Terminal attributes and the SIGINT handler are restored on every exit.
+    The caller gates human output and an allowed interactive mode before
+    calling; no store, lease or resource is opened here."""
+    import threading
+    from collections.abc import Sequence
+    from ..services.runtime import interrupting_observer
+    from ..services.types import ExecutionBudget
+    from . import errors as cli_errors
+
+    if not isinstance(budget, ExecutionBudget):
+        raise TypeError("prompt_choice requires the caller's ExecutionBudget")
+    if not isinstance(prompt, str):
+        raise TypeError("prompt must be text")
+    if isinstance(options, (str, bytes)) or not isinstance(options, Sequence):
+        raise TypeError("options must be a sequence of public keys")
+    offered = tuple(options)
+    if not offered:
+        raise ValueError("options must not be empty")
+    for key in offered:
+        if not isinstance(key, str):
+            raise TypeError("every option must be text")
+        if not key or any(c in key for c in "\r\n\x00"):
+            raise ValueError("an option must be a nonempty single-line key")
+        if len(key.encode("utf-8")) + 1 > MAX_CHOICE_BYTES:
+            raise ValueError("an option must fit the choice input bound")
+    if len(set(offered)) != len(offered):
+        raise ValueError("options must be unique")
+
+    if budget.cancel.requested:
+        raise cli_errors.interrupted_error()
+    if budget.expired():
+        raise cli_errors.timeout_error("OPERATION_TIMEOUT")
+    if threading.current_thread() is not threading.main_thread() or not _stdin_is_tty():
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                       "a selection is required but no bounded terminal prompt is available")
+    with interrupting_observer(budget.cancel):
+        try:
+            raw = _read_line_bytes(prompt, budget.deadline, cancel=budget.cancel, echo=True,
+                                   limit=MAX_CHOICE_BYTES)
+        except (KeyboardInterrupt, _Cancelled):
+            raise cli_errors.interrupted_error() from None
+        except TimeoutError:
+            raise cli_errors.timeout_error("OPERATION_TIMEOUT") from None
+    if budget.cancel.requested:
+        raise cli_errors.interrupted_error()
+    if budget.expired():
+        raise cli_errors.timeout_error("OPERATION_TIMEOUT")
+    if raw is None or raw in (b"\n", b"\r\n"):
+        raise KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED, "a selection is required")
+    if len(raw) > MAX_CHOICE_BYTES:
+        raise _choice_invalid()
+    if raw.endswith(b"\r\n"):
+        line = raw[:-2]
+    elif raw.endswith(b"\n"):
+        line = raw[:-1]
+    else:
+        line = raw
+    if any(b in line for b in (b"\r", b"\n", b"\x00")):
+        raise _choice_invalid()
+    try:
+        text = line.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise _choice_invalid() from None
+    for key in offered:
+        if key == text:
+            return key
+    raise _choice_invalid()
 
 
 def _prompt(prompt, budget=None):
