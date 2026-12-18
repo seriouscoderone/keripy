@@ -1,0 +1,48 @@
+{
+  "frozen_p1_types_unchanged": {
+    "Observation": true,
+    "RunPolicy": true,
+    "ServiceFailure": true,
+    "ServiceOutcome": true
+  },
+  "limits": "Extracted-definition stdlib probes only; not CLI, protocol, network, LMDB or acceptance tests.",
+  "overflow": {
+    "approved_detection_maximum": 4097,
+    "bytes_consumed": 4608,
+    "contract_counterexample_reproduced": true,
+    "error_code": "SECRET_TOO_LARGE"
+  },
+  "physical_identity": {
+    "contract_counterexample_reproduced": true,
+    "same_path_different_kind_identity_equal": false,
+    "same_physical_path": true,
+    "symlink_alias_identity_equal": false
+  },
+  "python": "3.14.7",
+  "source_sha": "0c2645fd4a56b03742893a2ff051ec95dd4f21f5",
+  "source_sha256": {
+    "src/keri/cli/commands/witness/start.py": "80b7f928eb1dd4a8f2256034268c038bb0d7e2a387e855b1cc536c4a9be78c58",
+    "src/keri/cli/common/catalog.py": "ba5c7ee8897c24c40048209073088fd16dd66e49201747ec29bf682aaf9b970b",
+    "src/keri/cli/common/legacy-catalog.json": "bd613aacaf63ece5660a8a584f0c6dc44c1bb5dcb3d7f36cbfb984dbf7add00a",
+    "src/keri/cli/common/runtime.py": "04a90c39c981a9a494e490ae7408e4392e420feea376eb43657624f89b0b2165",
+    "src/keri/cli/services/locking.py": "63cac272c2dd7660dcfe891ffe2617dc182aec4ea1fc27ffe34d671f7584d226",
+    "src/keri/cli/services/secrets.py": "1386307cff18d9fe9a171ea617b5544caaf8c3191d044073880b3d47ca038702",
+    "src/keri/cli/services/types.py": "06656091d18790345a1940266818cffba07077a792a23d3635ba64bb56c8f7fe"
+  },
+  "witness_default": {
+    "argv": [
+      "witness",
+      "start",
+      "--base",
+      "b",
+      "--alias",
+      "a"
+    ],
+    "claims": 0,
+    "contract_counterexample_reproduced": true,
+    "hold": null,
+    "inert_name": null,
+    "profile_mode": "none",
+    "real_parser_static_name": "witness"
+  }
+}
