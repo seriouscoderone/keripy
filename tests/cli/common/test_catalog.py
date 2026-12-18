@@ -95,15 +95,55 @@ def test_d_installed_catalog_is_the_97_baseline_leaves_plus_installed_sidecars()
     assert sum(1 for d in descriptors if d["status"] == "legacy") == len(seed_paths - set(sidecar))
 
 
+def _installed_sidecar_docs():
+    return {tuple(json.loads(text)["path"]): json.loads(text) for _, text in cat.sidecars()}
+
+
+def _assert_conservative_union(d):
+    """ADR-006 §4.2 effect/mutability consistency, the rule the catalog compiler
+    enforces (catalog._check_effects), restated here so a drift in either fails."""
+    eff = set(d["effects"])
+    name = " ".join(d["path"])
+    assert "read" in eff, name
+    if d["mutability"] == "read":
+        assert eff == {"read"}, name
+    elif d["mutability"] == "local-write":
+        assert "local-write" in eff and not eff & {"kel-irreversible", "tel-irreversible", "network-coord"}, name
+    elif d["mutability"] == "kel-irreversible":
+        assert eff & {"kel-irreversible", "tel-irreversible"} and "network-coord" not in eff, name
+    else:
+        assert d["mutability"] == "network-coord" and "network-coord" in eff, name
+
+
 def test_d_upgraded_descriptors_validate_against_the_packaged_command_schema():
+    # W-31 (W-24/D4, architect #1533/#1641): an upgraded leaf declares its own
+    # mutability/effects in its sidecar (read, local-write, KEL/TEL-irreversible or
+    # network-coord); the compiled descriptor must carry exactly those values and
+    # satisfy the conservative-union rule, instead of being pinned to read-only.
+    sidecar = _installed_sidecar_docs()
+    assert sidecar, "the discovery sidecars are always installed"
     for path in _installed_sidecar_paths():
         d = cat.describe(path)
         assert d["status"] == "upgraded"
         cat.validate_against("urn:keri:kli:command:1", d)
-        assert d["status"] == "upgraded"
         assert "json" in d["formats"] and "human" in d["formats"]
         assert d["exit_codes"] and d["input_schema"] is not None and d["result_schema"] is not None
-        assert d["mutability"] == "read" and d["effects"] == ["read"]
+        assert d["mutability"] == sidecar[path]["mutability"], path
+        assert d["effects"] == sidecar[path]["effects"], path
+        _assert_conservative_union(d)
+
+
+def test_d_legacy_descriptors_keep_their_seed_mutability_and_effects():
+    seed = {tuple(e["path"]): e for e in SEED["commands"]}
+    sidecar = _installed_sidecar_docs()
+    for d in cat.catalog():
+        path = tuple(d["path"])
+        if path in sidecar:
+            continue
+        assert d["status"] == "legacy", path
+        assert d["mutability"] == seed[path]["mutability"], path
+        assert d["effects"] == seed[path]["effects"], path
+        _assert_conservative_union(d)
 
 
 # ---------------------------------------------------------------------------
