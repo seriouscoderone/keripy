@@ -1629,15 +1629,15 @@ def test_a16_handler_level_interrupt_with_cancel_set_is_not_a_cleanup_failure():
     assert err.code == "INTERRUPTED" and err.exit_code == 130
     assert err.observation.local == "unknown" and err.observation.cleanup == "complete"
     assert err.retryable is False and not err.warnings
-    # raised KeyboardInterrupt inside the runner, converted by dispatch to a different interrupted object
+    # raised KeyboardInterrupt inside the runner: dispatch passes nothing (it is run.raised itself)
     run2 = kli.LegacyRun(_budget(), bounded=False)
     run2.started, run2.raised = True, KeyboardInterrupt()
     run2.budget.cancel.mark()
-    err = kli._normalize_legacy(run2, errors.interrupted_error(), None)
+    err = kli._normalize_legacy(run2, None, None)
     assert err.code == "INTERRUPTED" and err.observation.cleanup == "complete" and not err.warnings
     # a real close failure is still reported in that shape
     run2.cleanup_failures.append(RuntimeError("close failed"))
-    err = kli._normalize_legacy(run2, errors.interrupted_error(), None)
+    err = kli._normalize_legacy(run2, None, None)
     assert err.observation.cleanup == "failed" and any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
 
 
@@ -1659,3 +1659,77 @@ def test_a17_gate_stacks_under_the_entering_thread_not_the_constructing_one(monk
     t.start()
     t.join(5)
     assert seen == [True, "from-worker"] and kli._InputGate._stacks == {}
+
+
+# ---- attempt 8: origin by timing (architect #1076/#1077, advisor #1078) ----
+
+def _run_with(record, cancel=False):
+    run = kli.LegacyRun(_budget(), bounded=False)
+    run.started = True
+    raised = RuntimeError("doer failed")
+    if record == "finished":
+        run.outcome = "finished"
+    elif record == "stop":
+        run.outcome = "interrupted"
+    elif record == "raised":
+        run.raised = raised
+    if cancel:
+        run.budget.cancel.mark()
+    return run, raised
+
+
+@pytest.mark.parametrize("record", ["none", "finished", "stop", "raised"])
+@pytest.mark.parametrize("escape", ["none", "same", "kli", "generic"])
+def test_a18_normalization_table_tells_origin_by_timing(record, escape):
+    run, raised = _run_with(record)
+    primary = late = None
+    if escape == "same":
+        late = raised if record == "raised" else None   # the runner's own exception re-raised; otherwise nothing escaped
+    elif escape == "kli":
+        primary = errors.KliError("INTERRUPTED", errors.Category.INTERRUPTED, "typed close error")
+    elif escape == "generic":
+        late = RuntimeError("close failed")
+    err = kli._normalize_legacy(run, primary, late)
+    after = escape in ("kli", "generic")
+    if record == "none":
+        # nothing recorded: whatever escaped is the primary, cleanup from close results only
+        if escape == "kli":
+            assert err.code == "INTERRUPTED" and err.observation.cleanup == "complete" and not err.warnings
+        elif escape == "generic":
+            assert err.code == "INTERNAL_ERROR" and err.observation.cleanup == "complete"
+        else:
+            assert err is None
+    elif record == "finished":
+        if after:
+            assert err.code == "CLEANUP_FAILED" and err.exit_code == 1 and err.observation.cleanup == "failed"
+        else:
+            assert err is None
+    elif record == "stop":
+        assert err.code == "INTERRUPTED" and err.exit_code == 130 and err.observation.local == "unknown"
+        assert err.observation.cleanup == ("failed" if after else "complete")
+        assert bool(err.warnings) is after and err.retryable is False
+    else:  # raised
+        assert err.code == "INTERNAL_ERROR" and err.exit_code == 1
+        assert err.observation.cleanup == ("failed" if after else "complete")
+
+
+def test_a18b_finished_with_cancel_then_a_typed_interrupted_close_is_130_with_failed_cleanup():
+    """Architect #1076: the late KliError(INTERRUPTED) is cleanup, not the record, whatever its code."""
+    run, _ = _run_with("finished", cancel=True)
+    err = kli._normalize_legacy(run, errors.interrupted_error(), None)
+    assert err.code == "INTERRUPTED" and err.exit_code == 130
+    assert err.observation.cleanup == "failed" and any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+
+
+def test_a18c_dispatch_passes_nothing_when_the_escaping_exception_is_the_runners_own(heads, capsys, monkeypatch):
+    """SIGINT raised by hio inside the loop (KeyboardInterrupt from the runner) reaches the dispatcher
+    as run.raised itself: 130, cleanup complete, no warning (the converted object is not 'after')."""
+    seen = _capture_error(monkeypatch)
+
+    class RaiseKI(Forever):
+        def recur(self, tyme):
+            raise KeyboardInterrupt
+    _patch_status_handler(monkeypatch, lambda args: [RaiseKI([])])
+    make_store("x15")
+    assert kli.main(["status", "--name", "x15"]) == 130
+    assert seen[-1].observation.cleanup == "complete" and not seen[-1].warnings

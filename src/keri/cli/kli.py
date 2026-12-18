@@ -439,57 +439,51 @@ class _GatedSigintObserver:
 def _normalize_legacy(run, primary, late):
     """Decide the reported outcome of a legacy dispatch (W-16 c/d).
 
-    A stop recorded by the owned loop (timeout/interrupted) is authoritative
-    over a normal return, an empty outer doer list and any exception raised
-    afterwards by the leaf's own cleanup. Once legacy execution has started,
-    an interruption or timeout reports local/network effects as unknown.
-    Deed-close failures and post-stop exceptions are cleanup failures:
-    appended as a redacted CLEANUP_FAILED warning with cleanup=failed and
-    retryable=False; apparent completion with such a failure is internal/1.
-    Returns a KliError, or None for success."""
+    Origin is told by timing, never by error code or object identity of
+    synthesized errors (architect #1076/#1077, advisor #1078):
+
+    * Before the runner recorded anything (no outcome, nothing raised):
+      whatever escaped the handler is the primary; cleanup comes only from
+      actual deed-close results.
+    * After the runner recorded a result: that record is the primary
+      (timeout 7, interrupted 130, its own exception; a finished loop with
+      the cancel flag set is 130), and any exception that escaped afterwards
+      and is not the runner's own re-raised exception is the leaf's teardown:
+      cleanup=failed with a redacted CLEANUP_FAILED warning, retryable=False,
+      typed or not. A clean finish followed by such an exception is
+      CLEANUP_FAILED/1.
+
+    Once legacy execution has started, an interruption or timeout reports
+    local/network effects as unknown. Returns a KliError, or None for success."""
     from dataclasses import replace
     cleanup_failed = bool(run.cleanup_failures)
-    recorded = None
-    if run.outcome == "timeout":
-        recorded = errors.timeout_error()
-    elif run.outcome == "interrupted":
-        recorded = errors.interrupted_error()
-    elif isinstance(run.raised, errors.KliError):
-        recorded = run.raised
-    elif run.raised is not None and not isinstance(run.raised, KeyboardInterrupt):
-        recorded = errors.internal_error()
-    elif run.budget.cancel.requested:
-        # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer, cleanup)
-        # is 130 even though every doer finished; W-16 d then reports local/network unknown and the
-        # result is not retryable as-is (advisor #1033: a finished rotate must not be re-run blindly).
-        # When dispatch already holds its own INTERRUPTED (gate conversion before the runner, or a
-        # KeyboardInterrupt converted on the way out) that object is the record (review M1): cleanup
-        # status comes only from actual close results or a distinct late exception.
-        if isinstance(primary, errors.KliError) and primary.code == "INTERRUPTED":
-            recorded = primary
+    recorded_run = run.outcome is not None or run.raised is not None
+    if not recorded_run:
+        if primary is None:
+            if late is not None:
+                primary = errors.internal_error()   # ADR-001 §4: a legacy SystemExit (even 0) is not proof of success
+            elif run.budget.cancel.requested:
+                primary = errors.interrupted_error()
+    else:
+        if run.outcome == "timeout":
+            record = errors.timeout_error()
+        elif run.outcome == "interrupted" or run.budget.cancel.requested:
+            # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer,
+            # cleanup) is 130 even though every doer finished (advisor #1033: not retryable as-is).
+            record = errors.interrupted_error()
+        elif isinstance(run.raised, errors.KliError):
+            record = run.raised
+        elif isinstance(run.raised, KeyboardInterrupt):
+            record = errors.interrupted_error()
+        elif run.raised is not None:
+            record = errors.internal_error()
         else:
-            recorded = errors.interrupted_error()
-    if recorded is not None:
-        # The runner's own record is authoritative: anything the leaf raised after it (its finally,
-        # its close) is that leaf's teardown and is reported as cleanup, never as the primary.
-        if primary is not None and primary is not recorded:
+            record = None                        # every doer finished and nothing was observed
+        if primary is not None and primary is not run.raised:
             cleanup_failed = True
         if late is not None and late is not run.raised:
-            cleanup_failed = True        # the runner's own exception re-raised through the leaf is not a cleanup failure (reviewer M1)
-        primary = recorded
-    elif run.outcome == "finished":
-        # Every doer finished: anything raised after that, typed or not, caught by the dispatcher as a
-        # primary or escaping as late, is the leaf's teardown (reviewer M2, architect #991, W-16 c).
-        if primary is not None or late is not None:
             cleanup_failed = True
-        primary = None
-    elif primary is None:
-        if run.budget.cancel.requested:
-            primary = errors.interrupted_error()
-        elif late is not None:
-            primary = errors.internal_error()   # ADR-001 §4: a legacy SystemExit (even 0) is not proof of success
-    elif late is not None:
-        cleanup_failed = True
+        primary = record
     if primary is not None and run.started:
         obs = primary.observation
         if obs.local == "unchanged" and obs.network == "not-started":
@@ -666,16 +660,16 @@ def _dispatch_legacy(renderer, lexed, flags):
                 doers = args.handler(args)
                 if run.outcome is None and run.raised is None:
                     run.runner(doers, 0.0)
-            except KeyboardInterrupt:
-                primary = errors.interrupted_error()
-            except errors.KliError as error:
-                primary = error
-            except SystemExit as leave:
-                _debug_diagnostics(renderer, leave)
-                late = leave
-            except Exception as exc:  # noqa: BLE001 - central boundary, never re-raised
-                _debug_diagnostics(renderer, exc)
-                late = exc
+            except (KeyboardInterrupt, errors.KliError, SystemExit, Exception) as exc:  # noqa: BLE001 - central boundary
+                if exc is run.raised:
+                    pass                      # the runner's own record decides (W-16 c): nothing escaped after it
+                elif isinstance(exc, KeyboardInterrupt):
+                    primary = errors.interrupted_error()
+                elif isinstance(exc, errors.KliError):
+                    primary = exc
+                else:
+                    _debug_diagnostics(renderer, exc)
+                    late = exc
         result = _normalize_legacy(run, primary, late)
         return renderer.error(result) if result is not None else 0
     finally:
