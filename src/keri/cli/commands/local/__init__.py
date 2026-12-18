@@ -4,5 +4,8 @@ KERI
 keri.app.cli.commands.local Package
 
 """
+from .. import _lazy_package
 
-from .watch import watch, WatchDoer
+_lazy_package(globals(), (
+    ('watch', 'watch', 'WatchDoer'),
+))

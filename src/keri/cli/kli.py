@@ -21,6 +21,7 @@ from types import MethodType
 
 from .common import errors
 from .common import catalog as _catalog
+from .common import dispatching
 from .common.catalog import build_parser, lex, public_flags, public_paths
 from .common.locking import acquire_lease
 from .common.outputting import OutputMode, Renderer, command_string, resolve_output
@@ -914,6 +915,25 @@ def _dispatch_discovery(renderer, argv, flags, lexed, mode):
     return errors.EXIT_SUCCESS
 
 
+def _dispatch_upgraded(renderer, lexed, flags, mode):
+    """W-20 / P1-upgraded-dispatch: metadata admission, then one finite
+    budget and the accepted input/flag-only observer installed before the
+    only import (the leaf's adapter), which runs inside the same window
+    through rendering. No legacy parser, LegacyRun or static write profile
+    wraps a typed operation: its declared access graph governs execute()."""
+    prepared = dispatching.prepare(lexed, mode)
+    budget = start_budget(flags)
+    from .services.runtime import sigint_observer     # hio: only after metadata admission
+    gate = _InputGate(budget, bounded=flags.explicit_timeout, non_interactive=flags.non_interactive)
+    # One observer for the whole window (W-17 G04): the registered flag-only observer owns the
+    # token so execute() installs no second one; the gated handler layered inside it is the
+    # same token's input-aware variant (raises only while a gated read is in progress, W-16 b).
+    with sigint_observer(budget.cancel), _GatedSigintObserver(budget.cancel, gate):
+        adapter = dispatching.resolve_adapter(prepared)
+        with gate:
+            return dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
+
+
 def main(argv=None):
     started = time.monotonic()
     argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -939,6 +959,10 @@ def main(argv=None):
             return renderer.error(errors.usage_error("UNKNOWN_COMMAND", did_you_mean=hints, resource_type="command"))
 
         if lexed.leaf is not None and lexed.help:
+            if lexed.leaf["status"] == "upgraded":
+                renderer.stdout.write(dispatching.help_text(lexed.leaf))
+                renderer.stdout.flush()
+                return errors.EXIT_SUCCESS
             return _dispatch_legacy(renderer, lexed, flags)
 
         if lexed.describe or tuple(lexed.path) in _catalog.DISCOVERY_PATHS:
@@ -948,6 +972,9 @@ def main(argv=None):
             if mode.machine:
                 return renderer.error(errors.usage_error("COMMAND_REQUIRED"))
             return _dispatch_legacy(renderer, lexed, flags)
+
+        if lexed.leaf["status"] == "upgraded":
+            return _dispatch_upgraded(renderer, lexed, flags, mode)
 
         if mode.machine or lexed.describe:
             return renderer.error(errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command"))

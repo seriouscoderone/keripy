@@ -61,23 +61,29 @@ BASELINE_PATHS = [
 ]
 
 
-UPGRADED_PATHS = ['capabilities', 'schema']   # W-7 / ADR-002 §5: the two discovery commands
+def _installed_upgraded_paths():
+    """Upgraded paths come only from installed sidecars (W-20 criterion 6): the
+    catalog is baseline-plus-sidecars, never a fixed list of statuses."""
+    return sorted(" ".join(json.loads(text)["path"]) for _, text in cat.sidecars())
 
 
-def test_catalog_has_all_97_baseline_leaves_sorted_and_unique():
+def test_catalog_is_the_97_baseline_leaves_plus_installed_sidecars_sorted_and_unique():
+    upgraded = _installed_upgraded_paths()
+    assert upgraded == ['capabilities', 'schema'], "production ships exactly the two discovery sidecars"
     descriptors = cat.catalog()
     paths = [" ".join(d["path"]) for d in descriptors]
-    assert len(paths) == 99 and len(set(paths)) == 99
+    assert len(paths) == len(set(paths)) == len(set(BASELINE_PATHS) | set(upgraded))
     assert paths == sorted(paths)
-    assert [p for p in paths if p not in UPGRADED_PATHS] == BASELINE_PATHS
-    assert [" ".join(d["path"]) for d in descriptors if d["status"] == "upgraded"] == UPGRADED_PATHS
-    assert all(d["status"] == "legacy" for d in descriptors if " ".join(d["path"]) in BASELINE_PATHS)
+    assert [p for p in paths if p not in upgraded] == [p for p in BASELINE_PATHS if p not in upgraded]
+    assert [" ".join(d["path"]) for d in descriptors if d["status"] == "upgraded"] == upgraded
+    assert all(d["status"] == "legacy" for d in descriptors if " ".join(d["path"]) not in upgraded)
     assert ("escrow",) in cat.groups() and ("escrow",) not in {tuple(d["path"]) for d in descriptors}
     assert ("vc", "registry") in cat.groups() and () in cat.groups()
 
 
-def test_every_legacy_descriptor_validates_against_command_schema():
+def test_every_descriptor_validates_and_non_sidecar_entries_stay_legacy():
     v = _validator("urn:keri:kli:command:1")
+    upgraded = set(_installed_upgraded_paths())
     for d in cat.catalog():
         v.validate(d)
         assert d["command"] == "kli " + " ".join(d["path"])
@@ -85,7 +91,8 @@ def test_every_legacy_descriptor_validates_against_command_schema():
         flags = [f for p in d["parameters"] for f in p["flags"]]
         assert len(names) == len(set(names)) and len(flags) == len(set(flags))
         assert "read" in d["effects"]
-        if " ".join(d["path"]) in UPGRADED_PATHS:
+        if " ".join(d["path"]) in upgraded:
+            assert d["status"] == "upgraded"
             continue
         assert d["status"] == "legacy"
         assert d["formats"] == ["human"] and d["features"] == [] and d["exit_codes"] == []

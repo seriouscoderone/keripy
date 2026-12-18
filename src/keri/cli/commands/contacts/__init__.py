@@ -4,12 +4,15 @@ KERI
 keri.app.cli.commands.contacts Package
 
 """
+from .. import _lazy_package
 
-from .add import ContactAddDoer
-from .delete import delete
-from .find import find
-from .get import get
-from .list import list
-from .query import ContactQueryDoer
-from .rename import rename
-from .replace import replace
+_lazy_package(globals(), (
+    ('add', 'ContactAddDoer'),
+    ('delete', 'delete'),
+    ('find', 'find'),
+    ('get', 'get'),
+    ('list', 'list'),
+    ('query', 'ContactQueryDoer'),
+    ('rename', 'rename'),
+    ('replace', 'replace'),
+))

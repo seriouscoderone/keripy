@@ -4,5 +4,8 @@ KERI
 keri.kli.commands.vc.schema module
 
 """
+from ... import _lazy_package
 
-from .import_ import ImportDoer
+_lazy_package(globals(), (
+    ('import_', 'ImportDoer'),
+))

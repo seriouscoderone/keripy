@@ -1,11 +1,13 @@
 # -*- encoding: utf-8 -*-
-
 """
 KERI
 keri.app.cli.commands.notifications package
 
 """
+from .. import _lazy_package
 
-from .list import NotesDoer
-from .mark import MarkDoer
-from .rem import RemoveDoer
+_lazy_package(globals(), (
+    ('list', 'NotesDoer'),
+    ('mark', 'MarkDoer'),
+    ('rem', 'RemoveDoer'),
+))

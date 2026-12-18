@@ -4,9 +4,12 @@ KERI
 keri.app.cli.commands.ipex Package
 
 """
+from .. import _lazy_package
 
-from .admit import AdmitDoer
-from .grant import GrantDoer
-from .join import JoinDoer
-from .list import ListDoer
-from .spurn import SpurnDoer
+_lazy_package(globals(), (
+    ('admit', 'AdmitDoer'),
+    ('grant', 'GrantDoer'),
+    ('join', 'JoinDoer'),
+    ('list', 'ListDoer'),
+    ('spurn', 'SpurnDoer'),
+))

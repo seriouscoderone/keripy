@@ -4,7 +4,10 @@ KERI
 keri.app.cli.commands.ends Package
 
 """
+from .. import _lazy_package
 
-from .add import RoleDoer
-from .export import ExportDoer
-from .list import RoleDoer
+_lazy_package(globals(), (
+    ('add', 'RoleDoer'),
+    ('export', 'ExportDoer'),
+    ('list', 'RoleDoer'),
+))

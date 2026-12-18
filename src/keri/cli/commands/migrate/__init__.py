@@ -4,7 +4,10 @@ KERI
 keri.app.cli.commands.migrate Package
 
 """
+from .. import _lazy_package
 
-from .list import ListDoer
-from .run import MigrateDoer
-from .show import CleanDoer
+_lazy_package(globals(), (
+    ('list', 'ListDoer'),
+    ('run', 'MigrateDoer'),
+    ('show', 'CleanDoer'),
+))

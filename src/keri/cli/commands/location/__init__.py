@@ -4,5 +4,8 @@ KERI
 keri.app.cli.commands.location Package
 
 """
+from .. import _lazy_package
 
-from .add import add_loc, LocationDoer
+_lazy_package(globals(), (
+    ('add', 'add_loc', 'LocationDoer'),
+))

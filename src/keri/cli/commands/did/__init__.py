@@ -4,5 +4,8 @@ KERI
 keri.app.cli.commands.did Package
 
 """
+from .. import _lazy_package
 
-from .generate import generate
+_lazy_package(globals(), (
+    ('generate', 'generate'),
+))

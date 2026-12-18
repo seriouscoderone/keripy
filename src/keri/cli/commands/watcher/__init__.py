@@ -4,7 +4,10 @@ KERI
 keri.app.cli.commands.watcher Package
 
 """
+from .. import _lazy_package
 
-from .add import add, AddDoer
-from .adjudicate import AdjudicationDoer
-from .list import listWatchers
+_lazy_package(globals(), (
+    ('add', 'add', 'AddDoer'),
+    ('adjudicate', 'AdjudicationDoer'),
+    ('list', 'listWatchers'),
+))

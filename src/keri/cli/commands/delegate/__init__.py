@@ -4,6 +4,9 @@ KERI
 keri.app.cli.commands.delegate Package
 
 """
+from .. import _lazy_package
 
-from .confirm import ConfirmDoer
-from .request import RequestDoer
+_lazy_package(globals(), (
+    ('confirm', 'ConfirmDoer'),
+    ('request', 'RequestDoer'),
+))

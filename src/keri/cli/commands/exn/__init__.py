@@ -4,5 +4,8 @@ KERI
 keri.app.cli.commands.exn Package
 
 """
+from .. import _lazy_package
 
-from .send import SendDoer
+_lazy_package(globals(), (
+    ('send', 'SendDoer'),
+))

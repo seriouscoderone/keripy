@@ -4,8 +4,11 @@ KERI
 keri.app.cli.commands.mailbox Package
 
 """
+from .. import _lazy_package
 
-from .add import AddDoer, add
-from .debug import ReadDoer
-from .list import listMailboxes
-from .update import update
+_lazy_package(globals(), (
+    ('add', 'AddDoer', 'add'),
+    ('debug', 'ReadDoer'),
+    ('list', 'listMailboxes'),
+    ('update', 'update'),
+))

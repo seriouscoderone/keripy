@@ -4,13 +4,16 @@ KERI
 keri.app.cli.commands.multisig Package
 
 """
+from .. import _lazy_package
 
-from .continue_ import ContinueDoer
-from .demo import demo
-from .incept import inceptMultisig, GroupMultisigIncept
-from .interact import interactGroupIdentifier, GroupMultisigInteract
-from .join import join, JoinDoer
-from .notice import NoticeDoer
-from .rotate import rotateGroupIdentifier, GroupMultisigRotate
-from .shell import MultiSigShell
-from .update import update, UpdateDoer
+_lazy_package(globals(), (
+    ('continue_', 'ContinueDoer'),
+    ('demo', 'demo'),
+    ('incept', 'inceptMultisig', 'GroupMultisigIncept'),
+    ('interact', 'interactGroupIdentifier', 'GroupMultisigInteract'),
+    ('join', 'join', 'JoinDoer'),
+    ('notice', 'NoticeDoer'),
+    ('rotate', 'rotateGroupIdentifier', 'GroupMultisigRotate'),
+    ('shell', 'MultiSigShell'),
+    ('update', 'update', 'UpdateDoer'),
+))

@@ -4,7 +4,10 @@ KERI
 keri.app.cli.commands.challenge Package
 
 """
+from .. import _lazy_package
 
-from .generate import generate, generateWords
-from .respond import RespondDoer
-from .verify import VerifyDoer
+_lazy_package(globals(), (
+    ('generate', 'generate', 'generateWords'),
+    ('respond', 'RespondDoer'),
+    ('verify', 'VerifyDoer'),
+))

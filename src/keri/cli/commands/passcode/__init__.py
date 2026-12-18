@@ -1,11 +1,13 @@
 # -*- encoding: utf-8 -*-
-
 """
 KERI
 keri.app.cli.commands.passcode package
 
 """
+from .. import _lazy_package
 
-from .generate import salt
-from .remove import remove
-from .set import set_passcode
+_lazy_package(globals(), (
+    ('generate', 'salt'),
+    ('remove', 'remove'),
+    ('set', 'set_passcode'),
+))

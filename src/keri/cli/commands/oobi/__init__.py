@@ -1,11 +1,13 @@
 # -*- encoding: utf-8 -*-
-
 """
 KERI
 keri.app.cli.commands.oobi package
 
 """
+from .. import _lazy_package
 
-from .clean import list_oobis, oobis
-from .generate import generate
-from .resolve import OobiDoer
+_lazy_package(globals(), (
+    ('clean', 'list_oobis', 'oobis'),
+    ('generate', 'generate'),
+    ('resolve', 'OobiDoer'),
+))

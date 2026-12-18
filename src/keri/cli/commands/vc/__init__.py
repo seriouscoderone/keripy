@@ -1,13 +1,15 @@
 # -*- encoding: utf-8 -*-
-
 """
 KERI
 keri.app.cli.commands.vc package
 
 """
+from .. import _lazy_package
 
-from .create import CredentialIssuer
-from .export import export_credentials, ExportDoer
-from .import_ import ImportDoer
-from .list import ListDoer
-from .revoke import RevokeDoer
+_lazy_package(globals(), (
+    ('create', 'CredentialIssuer'),
+    ('export', 'export_credentials', 'ExportDoer'),
+    ('import_', 'ImportDoer'),
+    ('list', 'ListDoer'),
+    ('revoke', 'RevokeDoer'),
+))
