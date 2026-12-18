@@ -106,20 +106,33 @@ def resolve_slot(slot, values, *, env, budget, interactive=False):
     if len(chosen) > 1:
         raise _error("SECRET_SOURCE_CONFLICT", Category.USAGE, argument=chosen[0])
     deadline = budget.deadline
+    cancel = budget.cancel
+    explicit_read = path is not None or fd is not None
+    if explicit_read and cancel.requested:          # before the read (architect #1103)
+        raise errors.interrupted_error()
     try:
         if literal is not None:
             return ssecrets.load_literal(literal), (argv_warning(slot),)
         if path is not None:
             if path == "-":
-                return ssecrets.load_fd(_STDIN_FD, deadline=deadline), ()
-            return ssecrets.load_file(path, deadline=deadline), ()
-        if fd is not None:
-            return ssecrets.load_fd(fd, deadline=deadline), ()
-        if spec["env"] in env:
+                value = ssecrets.load_fd(_STDIN_FD, deadline=deadline, cancel=cancel)
+            else:
+                value = ssecrets.load_file(path, deadline=deadline, cancel=cancel)
+        elif fd is not None:
+            value = ssecrets.load_fd(fd, deadline=deadline, cancel=cancel)
+        elif spec["env"] in env:
             return ssecrets.load_literal(env[spec["env"]]), ()
+        else:
+            value = None
     except ssecrets.SecretSourceError as err:
+        if err.code == "INTERRUPTED":
+            raise errors.interrupted_error() from None
         argument = chosen[0] if chosen else literal_flag
         raise map_secret_error(err, argument=argument) from None
+    if explicit_read:
+        if cancel.requested:                         # after the read: the same check as before it
+            raise errors.interrupted_error()
+        return value, ()
     return None, ()
 
 
@@ -169,11 +182,14 @@ def guard_passcode_applicability(name, base, *, passcode_selected, creating=Fals
     set aeid + no passcode -> INPUT_REQUIRED, unless interactive=True in
     which case the caller may prompt. Returns the aeid (None/""/qb64) and
     never passes the passcode on."""
-    from ..services.storage import StoreUnsupported, read_aeid   # lmdb/keri stores: never at import time
+    from ..services.storage import StoreUnsupported, cleanup_failed, mark_cleanup_failed, read_aeid   # never at import time
     try:
         aeid = read_aeid(name, base)
-    except StoreUnsupported:
-        raise _error("KEYSTORE_UNREADABLE", Category.CONFLICT, resource_type="keystore") from None
+    except StoreUnsupported as unsupported:
+        error = _error("KEYSTORE_UNREADABLE", Category.CONFLICT, resource_type="keystore")
+        if cleanup_failed(unsupported):
+            mark_cleanup_failed(error)       # W-17 G06: the reopen-close failure travels with the public error
+        raise error from None
     if aeid is None:
         if creating:
             return aeid

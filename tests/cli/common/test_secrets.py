@@ -288,7 +288,7 @@ def test_publish_secret_file_atomic_no_clobber(tmp_path):
     dest.parent.mkdir(mode=0o700)
     result = secrets.publish_secret_file(str(dest), TOKEN)
     assert dict(result) == {"path": str(dest), "mode": "0600", "written": True,
-                            "staging_removed": True, "synced": True}
+                            "staging_removed": True, "synced": True, "dir_closed": True}
     assert dest.read_bytes() == (TOKEN + "\n").encode()
     assert stat.S_IMODE(dest.stat().st_mode) == 0o600
     assert sorted(os.listdir(dest.parent)) == ["salt.txt"]     # no staging left
@@ -915,3 +915,154 @@ def test_invocation_budget_is_thread_local_and_unset_on_other_threads():
     finally:
         existing.set_invocation_budget(None)
     assert seen == [None] and existing.get_invocation_budget() is None
+
+
+from keri.cli.services import secrets as ssecrets
+
+
+# ---- attempt 9 (architect #1103): explicit secret sources observe the caller's cancellation ----
+
+def test_resolve_passcode_fd_refuses_to_read_when_cancel_is_already_set():
+    r, w = os.pipe()
+    try:
+        b = budget()
+        b.cancel.mark()
+        with pytest.raises(errors.KliError) as info:
+            csecrets.resolve_passcode(ns(bran_fd=r), env={}, budget=b, interactive=False)
+        assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130
+    finally:
+        os.close(w)
+        os.close(r)
+
+
+def test_resolve_passcode_fd_idle_pipe_observes_a_cancel_during_the_read():
+    r, w = os.pipe()
+    try:
+        b = budget(10)
+        threading.Timer(0.3, b.cancel.mark).start()
+        start = _time.monotonic()
+        with pytest.raises(errors.KliError) as info:
+            csecrets.resolve_passcode(ns(bran_fd=r), env={}, budget=b, interactive=False)
+        assert info.value.code == "INTERRUPTED" and _time.monotonic() - start < 3.0
+    finally:
+        os.close(w)
+        os.close(r)
+
+
+def test_resolve_passcode_fd_cancel_that_lands_as_the_read_completes_is_seen_after_it(monkeypatch):
+    r, w = os.pipe()
+    os.write(w, PASSCODE.encode())
+    os.close(w)
+    b = budget(10)
+    real = ssecrets.read_bounded
+
+    def read_then_cancel(fd, **kw):
+        data = real(fd, **kw)
+        b.cancel.mark()
+        return data
+    monkeypatch.setattr(ssecrets, "read_bounded", read_then_cancel)
+    try:
+        with pytest.raises(errors.KliError) as info:
+            csecrets.resolve_passcode(ns(bran_fd=r), env={}, budget=b, interactive=False)
+        assert info.value.code == "INTERRUPTED" and PASSCODE not in str(info.value)
+    finally:
+        os.close(r)
+
+
+def test_read_bounded_overflow_consumes_at_most_4097_bytes():
+    """W-17 G17: overflow detection reads limit+1 bytes and no more."""
+    r, w = os.pipe()
+    total = 20000
+
+    def writer():
+        try:
+            os.write(w, b"x" * total)
+        except BrokenPipeError:
+            pass
+        finally:
+            os.close(w)
+    t = threading.Thread(target=writer)
+    t.start()
+    try:
+        with pytest.raises(ssecrets.SecretSourceError) as info:
+            ssecrets.read_bounded(r, deadline=_time.monotonic() + 5)
+        assert info.value.code == "SECRET_TOO_LARGE"
+        import select as _select
+        left = 0
+        while _select.select([r], [], [], 1.0)[0]:
+            chunk = os.read(r, 65536)
+            if not chunk:
+                break
+            left += len(chunk)
+        assert total - left == 4097
+    finally:
+        t.join()
+        os.close(r)
+
+
+def test_existing_hby_body_failure_with_a_failing_close_is_marked_not_replaced(roots, monkeypatch):
+    """W-17 G06: the adapter keeps the body's error and carries the close failure as evidence."""
+    from keri.cli.services import storage as sstorage
+    make_store("mk1")
+    monkeypatch.setattr(existing, "_close_habery", lambda hby: [RuntimeError("close failed")])
+    with pytest.raises(errors.KliError) as info:
+        with existing.existingHby("mk1"):
+            raise errors.KliError("INVALID_STATE", errors.Category.CONFLICT, "body failed")
+    assert info.value.code == "INVALID_STATE" and sstorage.cleanup_failed(info.value) is True
+
+
+# ---- W-17 G18: publication traversal and combined-failure evidence ----
+
+def test_publish_secret_file_refuses_a_symlinked_ancestor_and_creates_nothing(tmp_path):
+    """ADR-003 §3: open through directory descriptors without following symlinks, path components
+    included. A symlinked ancestor is refused before any staging inode exists."""
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (real / "sub").mkdir(mode=0o700)
+    (tmp_path / "link").symlink_to(real)
+    assert dict(secrets.publish_secret_file(str(real / "sub" / "ok"), TOKEN))["written"] is True
+    with pytest.raises(secrets.SecretSourceError) as info:
+        secrets.publish_secret_file(str(tmp_path / "link" / "sub" / "x"), TOKEN)   # the symlink is an ancestor
+    assert info.value.code == "DESTINATION_DIR_UNSAFE"
+    assert os.listdir(real / "sub") == ["ok"] and sorted(os.listdir(tmp_path)) == ["link", "real"]
+
+
+def test_publish_secret_file_write_failure_with_failing_staging_unlink_is_marked_cleanup_failed(tmp_path, monkeypatch):
+    from keri.cli.services import storage
+    d = tmp_path / "d"
+    d.mkdir(mode=0o700)
+    real_write, real_unlink = os.write, os.unlink
+
+    def no_write(fd, data):
+        raise OSError(5, "injected-write")
+    def no_unlink(*args, **kwargs):
+        raise OSError(5, "injected-unlink")
+    monkeypatch.setattr(secrets.os, "write", no_write)
+    monkeypatch.setattr(secrets.os, "unlink", no_unlink)
+    with pytest.raises(secrets.SecretSourceError) as info:
+        secrets.publish_secret_file(str(d / "x"), TOKEN)
+    monkeypatch.setattr(secrets.os, "write", real_write)
+    monkeypatch.setattr(secrets.os, "unlink", real_unlink)
+    assert info.value.code == "PUBLICATION_FAILED" and storage.cleanup_failed(info.value)
+    assert "injected" not in str(info.value) + repr(info.value.args) + repr(vars(info.value))
+    assert not (d / "x").exists() and len(os.listdir(d)) == 1      # the staging inode we could not remove
+
+
+def test_publish_secret_file_post_link_directory_close_failure_keeps_the_written_result(tmp_path, monkeypatch):
+    d = tmp_path / "d"
+    d.mkdir(mode=0o700)
+    real_close = os.close
+
+    def bad_close(fd):
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            is_dir = False
+        real_close(fd)
+        if is_dir:
+            raise OSError(5, "injected-close")
+    monkeypatch.setattr(secrets.os, "close", bad_close)
+    result = secrets.publish_secret_file(str(d / "x"), TOKEN)
+    monkeypatch.setattr(secrets.os, "close", real_close)
+    assert dict(result)["written"] is True and dict(result)["dir_closed"] is False
+    assert (d / "x").read_bytes() == (TOKEN + "\n").encode() and os.listdir(d) == ["x"]

@@ -96,3 +96,32 @@ def test_check_required_args_is_typed_and_silent(capsys):
     assert info.value.code == "MISSING_ARGUMENT" and info.value.argument == "missing_attr"
     config.checkRequiredArgs(ns, ["name"])
     assert capsys.readouterr() == ("", "")
+
+
+# ---- W-17 G15 / ADR-003:70-72: secret-valued configuration is refused as such ----
+
+@pytest.mark.parametrize("field", ["bran", "passcode", "salt", "seed", "passcode-file", "salt_fd", "seedFile"])
+def test_secret_valued_config_field_is_secret_config_forbidden_not_generic(tmp_path, capsys, field):
+    @dataclass
+    class Opts:
+        alias: str = ""
+    path = tmp_path / "opts.json"
+    path.write_text(json.dumps({"alias": "a", field: "0ABCDEFGHIJKLMNOPQRSTUVW"}))
+    with pytest.raises(errors.KliError) as info:
+        config.loadFileOptions(str(path), Opts)
+    assert info.value.code == "SECRET_CONFIG_FORBIDDEN" and info.value.exit_code == 2
+    assert "0ABCDEFGHIJKLMNOPQRSTUVW" not in str(info.value) and "0ABCDEFGHIJKLMNOPQRSTUVW" not in capsys.readouterr().err
+    with pytest.raises(errors.KliError) as info:
+        config.loadConfig(str(path))
+    assert info.value.code == "SECRET_CONFIG_FORBIDDEN"
+
+
+def test_unknown_non_secret_field_stays_config_invalid(tmp_path):
+    @dataclass
+    class Opts:
+        alias: str = ""
+    path = tmp_path / "opts.json"
+    path.write_text(json.dumps({"alias": "a", "colour": "blue"}))
+    with pytest.raises(errors.KliError) as info:
+        config.loadFileOptions(str(path), Opts)
+    assert info.value.code == "CONFIG_INVALID"

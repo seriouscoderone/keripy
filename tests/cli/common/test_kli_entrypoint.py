@@ -969,6 +969,7 @@ def test_r19_sigint_at_a_prompt_inside_a_doer_ends_it_as_interrupted(heads, caps
             return True
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
     import threading
     threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
@@ -989,6 +990,7 @@ def test_r20_timeout_at_a_prompt_inside_a_doer_is_operation_timeout(heads, capsy
             return True
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
     start = _time.monotonic()
     assert kli.main(["status", "--name", "x7", "--timeout", "0.3"]) == 7
@@ -1007,6 +1009,7 @@ def test_r21_eof_at_a_prompt_inside_a_doer_is_input_required(heads, capsys, monk
     r, w = os.pipe()
     os.close(w)
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     _patch_status_handler(monkeypatch, lambda args: [Prompting([])])
     assert kli.main(["status", "--name", "x8"]) == 8
     _, errtxt = capsys.readouterr()
@@ -1159,12 +1162,14 @@ def test_w4_cancel_during_leaf_setup_is_seen_at_the_first_poll(witness_chain, ca
     assert log == ["hby-close", "lease-release"]        # never entered: no "+"/"-"
 
 
-def _capture_error(monkeypatch):
+def _capture_error(monkeypatch, order=None):
     seen = []
     real = kli.Renderer.error
 
     def spy(self, error):
         seen.append(error)
+        if order is not None:
+            order.append("render")
         return real(self, error)
     monkeypatch.setattr(kli.Renderer, "error", spy)
     return seen
@@ -1260,15 +1265,20 @@ def test_a1_input_gate_restores_builtins_by_installed_identity():
     assert builtins.input is orig_in and getpass.getpass is orig_gp
 
 
-def test_a2_piped_multi_line_input_is_preserved_across_prompts(monkeypatch):
+def test_a2_piped_input_is_refused_before_any_byte_is_read(monkeypatch):
+    """ADR-003:155/172 (W-17 G16): no implicit stdin read occurs; a prompt on a non-TTY stdin is
+    INPUT_REQUIRED/8 before input(). Supersedes the attempt-4 piped-remainder case: the buffered
+    reader's leftover handling now matters only for terminal line reads."""
     import builtins
     r, w = os.pipe()
     os.write(w, b"y\nname\n")
     os.close(w)
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     with kli._InputGate(_budget(), bounded=False):
-        assert builtins.input("Join? ") == "y"
-        assert builtins.input("Name? ") == "name"
+        with pytest.raises(errors.KliError) as info:
+            builtins.input("Join? ")
+    assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
+    assert os.read(r, 100) == b"y\nname\n"                    # nothing was consumed
 
 
 def test_a3_runner_recorded_stop_beats_a_later_leaf_kli_error():
@@ -1303,6 +1313,7 @@ def test_a6_idle_input_observes_cancellation_without_a_signal(monkeypatch):
     import builtins, threading
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     budget = _budget()
     threading.Timer(0.3, budget.cancel.mark).start()
     start = _time.monotonic()
@@ -1415,6 +1426,7 @@ def test_rv_m3_cancel_that_lands_during_a_successful_read_is_seen_before_the_lin
     import builtins
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     budget = _budget()
     real_read = os.read
 
@@ -1461,15 +1473,19 @@ def test_rv_mn1_close_all_skips_doist_markers():
     assert run.cleanup_failures == [] and list(doist.deeds) == []
 
 
-def test_rv_mn2_piped_secret_reads_keep_the_remainder_for_the_next_prompt(monkeypatch):
-    import builtins, getpass
+def test_rv_mn2_piped_secret_prompt_is_input_required_and_consumes_nothing(monkeypatch):
+    """ADR-003:155 (W-17 G16): implicit stdin is not an explicit secret source; the gate refuses a
+    secret prompt on a non-TTY stdin without reading (supersedes the piped-remainder case)."""
+    import getpass
     r, w = os.pipe()
     os.write(w, b"p4ss\nalias\n")
     os.close(w)
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     with kli._InputGate(_budget(), bounded=False):
-        assert getpass.getpass("Passcode: ") == "p4ss"
-        assert builtins.input("Alias? ") == "alias"
+        with pytest.raises(errors.KliError) as info:
+            getpass.getpass("Passcode: ")
+    assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
+    assert os.read(r, 100) == b"p4ss\nalias\n"
 
 
 # ---- attempt 5 (architect #991/#992/#993/#996, advisor #1006) ----
@@ -1550,6 +1566,7 @@ def test_a13_sigint_marks_only_the_main_thread_invocation_and_a_worker_polls_its
     import builtins, signal, threading
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     main_budget, worker_budget = _budget(), _budget()
     result = {}
 
@@ -1648,6 +1665,7 @@ def test_a17_gate_stacks_under_the_entering_thread_not_the_constructing_one(monk
     os.write(w, b"from-worker\n")
     os.close(w)
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
+    monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
     gate = kli._InputGate(_budget(), bounded=False)      # constructed on the main thread
     seen = []
 
@@ -1673,18 +1691,26 @@ def _run_with(record, cancel=False):
         run.outcome = "interrupted"
     elif record == "raised":
         run.raised = raised
+    elif record == "raised-kli":
+        raised = errors.KliError("KEYSTORE_AUTH_FAILED", errors.Category.AUTH, "bad passcode")
+        run.raised = raised
     if cancel:
         run.budget.cancel.mark()
     return run, raised
 
 
-@pytest.mark.parametrize("record", ["none", "finished", "stop", "raised"])
+@pytest.mark.parametrize("late_cancel", [False, True])
+@pytest.mark.parametrize("record", ["none", "finished", "stop", "raised", "raised-kli"])
 @pytest.mark.parametrize("escape", ["none", "same", "kli", "generic"])
-def test_a18_normalization_table_tells_origin_by_timing(record, escape):
+def test_a18_normalization_table_tells_origin_by_timing(record, escape, late_cancel):
+    """Every row with and without a cancellation arriving after the record (architect #1097): the
+    flag decides only a clean finish or an empty record; it never replaces a recorded failure."""
     run, raised = _run_with(record)
+    if late_cancel:
+        run.budget.cancel.mark()
     primary = late = None
     if escape == "same":
-        late = raised if record == "raised" else None   # the runner's own exception re-raised; otherwise nothing escaped
+        late = raised if record in ("raised", "raised-kli") else None   # the runner's own exception re-raised
     elif escape == "kli":
         primary = errors.KliError("INTERRUPTED", errors.Category.INTERRUPTED, "typed close error")
     elif escape == "generic":
@@ -1697,13 +1723,23 @@ def test_a18_normalization_table_tells_origin_by_timing(record, escape):
             assert err.code == "INTERRUPTED" and err.observation.cleanup == "complete" and not err.warnings
         elif escape == "generic":
             assert err.code == "INTERNAL_ERROR" and err.observation.cleanup == "complete"
+        elif late_cancel:
+            assert err.code == "INTERRUPTED" and err.exit_code == 130
         else:
             assert err is None
     elif record == "finished":
-        if after:
+        if late_cancel:
+            # observed cancellation beats a mechanical finish; a distinct later exception is cleanup
+            assert err.code == "INTERRUPTED" and err.exit_code == 130 and err.retryable is False
+            assert err.observation.cleanup == ("failed" if after else "complete")
+        elif after:
             assert err.code == "CLEANUP_FAILED" and err.exit_code == 1 and err.observation.cleanup == "failed"
         else:
             assert err is None
+    elif record == "raised-kli":
+        # a recorded typed failure keeps its category even when a cancellation lands during cleanup
+        assert err.code == "KEYSTORE_AUTH_FAILED" and err.exit_code == 4
+        assert err.observation.cleanup == ("failed" if after else "complete")
     elif record == "stop":
         assert err.code == "INTERRUPTED" and err.exit_code == 130 and err.observation.local == "unknown"
         assert err.observation.cleanup == ("failed" if after else "complete")
@@ -1733,3 +1769,372 @@ def test_a18c_dispatch_passes_nothing_when_the_escaping_exception_is_the_runners
     make_store("x15")
     assert kli.main(["status", "--name", "x15"]) == 130
     assert seen[-1].observation.cleanup == "complete" and not seen[-1].warnings
+
+
+# ---- attempt 9 (architect #1102): one flag-only observation from admission through lease release ----
+
+def test_a19_sigint_during_lease_release_is_flag_only_and_every_descriptor_is_released(heads, capsys, monkeypatch):
+    import signal
+    make_store("x16")
+    before = signal.getsignal(signal.SIGINT)
+    real_acquire = kli.acquire_lease
+    seen = {}
+
+    def acquire(profile, **kw):
+        lease = real_acquire(profile, **kw)
+        real_release = lease.release
+
+        def release():
+            seen["fds"] = [fd for _, fd in lease._fds]
+            os.kill(os.getpid(), signal.SIGINT)      # arrives while no gated read is in progress
+            _time.sleep(0.05)
+            real_release()
+            seen["after"] = list(lease._fds)
+        lease.release = release
+        return lease
+    monkeypatch.setattr(kli, "acquire_lease", acquire)
+    _patch_status_handler(monkeypatch, lambda args: [])
+    assert kli.main(["status", "--name", "x16"]) == 0        # the SIGINT after the record changes nothing
+    assert seen["fds"] and seen["after"] == []
+    for fd in seen["fds"]:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_a19b_sigint_during_admission_is_flag_only_and_seen_at_the_first_poll(heads, capsys, monkeypatch):
+    import signal
+    make_store("x17")
+    real_acquire = kli.acquire_lease
+
+    log = []
+
+    def acquire(profile, **kw):
+        os.kill(os.getpid(), signal.SIGINT)          # during admission, before any handler: flag-only
+        _time.sleep(0.05)
+        log.append("after-kill")                     # reached only if the SIGINT did not raise
+        return real_acquire(profile, **kw)           # the lock poll observes the cancel: no lease, 130
+    monkeypatch.setattr(kli, "acquire_lease", acquire)
+    _patch_status_handler(monkeypatch, lambda args: [Forever(log)])
+    seen = _capture_error(monkeypatch)
+    before = signal.getsignal(signal.SIGINT)
+    assert kli.main(["status", "--name", "x17"]) == 130
+    assert log == ["after-kill"]                     # flag-only; nothing entered
+    assert seen[-1].code == "INTERRUPTED" and signal.getsignal(signal.SIGINT) is before
+
+
+# ---- W-17 G02 residual: the lease is released before the result is rendered ----
+
+def _release_fails(monkeypatch):
+    real_acquire = kli.acquire_lease
+    order = []
+
+    def acquire(profile, **kw):
+        lease = real_acquire(profile, **kw)
+        real_release = lease.release
+
+        def release():
+            order.append("release")
+            real_release()
+            return (profile.claims[0].identity,)
+        lease.release = release
+        return lease
+    monkeypatch.setattr(kli, "acquire_lease", acquire)
+    return order
+
+
+def test_a20_lease_release_failure_after_a_clean_run_is_cleanup_failed(heads, capsys, monkeypatch):
+    make_store("x18")
+    order = _release_fails(monkeypatch)
+    _patch_status_handler(monkeypatch, lambda args: [])
+    seen = _capture_error(monkeypatch, order)
+    assert kli.main(["status", "--name", "x18"]) == 1
+    assert seen[-1].code == "CLEANUP_FAILED" and seen[-1].observation.cleanup == "failed"
+    assert order.index("release") < order.index("render")       # released before the result was rendered
+
+
+def test_a20b_lease_release_failure_after_a_typed_failure_keeps_the_failure(heads, capsys, monkeypatch):
+    make_store("x19")
+    order = _release_fails(monkeypatch)
+
+    def handler(args):
+        raise errors.KliError("KEYSTORE_AUTH_FAILED", errors.Category.AUTH, "bad passcode")
+    _patch_status_handler(monkeypatch, handler)
+    seen = _capture_error(monkeypatch, order)
+    assert kli.main(["status", "--name", "x19"]) == 4
+    err = seen[-1]
+    assert err.code == "KEYSTORE_AUTH_FAILED" and err.observation.cleanup == "failed" and err.retryable is False
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+    assert order.index("release") < order.index("render")
+
+
+# ---- W-17 G06: adapter close failures reach the rendered result ----
+
+def _patch_rotate_handler(monkeypatch, fn):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.rotate")
+    monkeypatch.setitem(mod.parser._defaults, "handler", fn)
+
+
+def test_a21_handler_error_marked_cleanup_failed_by_an_adapter_is_reported_as_such(heads, capsys, monkeypatch):
+    from keri.cli.services import storage
+    make_store("x20")
+
+    def handler(args):
+        err = errors.KliError("KEYSTORE_AUTH_FAILED", errors.Category.AUTH, "bad passcode")
+        storage.mark_cleanup_failed(err)          # what existingHby does when a close fails after the body failed
+        raise err
+    _patch_status_handler(monkeypatch, handler)
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["status", "--name", "x20"]) == 4
+    err = seen[-1]
+    assert err.code == "KEYSTORE_AUTH_FAILED" and err.observation.cleanup == "failed" and err.retryable is False
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+
+
+def test_a21b_q5_read_close_failure_is_cleanup_failed_not_internal(heads, capsys, monkeypatch):
+    from keri.cli.services import storage
+    make_store("x21")
+    real_close = storage.ReadSession.close
+
+    def close(self):
+        real_close(self)
+        raise storage.CloseFailed([(None, RuntimeError("close failed"))])
+    monkeypatch.setattr(storage.ReadSession, "close", close)
+    log = []
+    _patch_rotate_handler(monkeypatch, lambda args: log.append("ran") or [])
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["rotate", "--name", "x21", "--alias", "me"]) == 1
+    assert seen[-1].code == "CLEANUP_FAILED" and seen[-1].observation.cleanup == "failed" and log == []
+
+
+def test_a21c_unsupported_store_with_failing_close_keeps_keystore_unreadable_with_cleanup_failed(heads, capsys, monkeypatch):
+    from keri.cli.services import storage
+    make_store("x22")
+
+    def open_(self, klas, *, name, base="", **kw):
+        exc = storage.StoreUnsupported("lmdb-open-failed")
+        storage.mark_cleanup_failed(exc)
+        raise exc
+    monkeypatch.setattr(storage.ReadSession, "open", open_)
+    _patch_rotate_handler(monkeypatch, lambda args: [])
+    seen = _capture_error(monkeypatch)
+    kli.main(["rotate", "--name", "x22", "--alias", "me"])
+    err = seen[-1]
+    assert err.code == "KEYSTORE_UNREADABLE" and err.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
+
+
+# ---- W-17 G08: static leaf defaults are resolved before admission ----
+
+def _poison_witness(monkeypatch, log):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.witness.start")
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append(("ran", args.name)) or [])
+
+
+def test_a22_witness_start_without_name_still_meets_the_based_witness_hold(heads, capsys, monkeypatch):
+    log = []
+    _poison_witness(monkeypatch, log)
+    assert kli.main(["witness", "start", "--base", "b", "--alias", "a"]) == 2
+    assert "based-witness" in capsys.readouterr().err and log == []
+
+
+def test_a22b_witness_start_without_name_is_admitted_as_the_witness_keystore(heads, capsys, monkeypatch):
+    log = []
+    _poison_witness(monkeypatch, log)
+    real_acquire = kli.acquire_lease
+    leased = []
+    monkeypatch.setattr(kli, "acquire_lease", lambda profile, **kw: (leased.append(profile.name), real_acquire(profile, **kw))[1])
+    assert kli.main(["witness", "start", "--alias", "a"]) == 0
+    assert leased == ["witness"] and log == [("ran", "witness")]
+
+
+def test_a22c_witness_start_ignores_the_keystore_name_environment_like_its_leaf(heads, capsys, monkeypatch):
+    """The leaf's own parser has a static default and never reads KLI_KEYSTORE_NAME; admission agrees."""
+    monkeypatch.setenv("KLI_KEYSTORE_NAME", "fromenv")
+    log = []
+    _poison_witness(monkeypatch, log)
+    leased = []
+    real_acquire = kli.acquire_lease
+    monkeypatch.setattr(kli, "acquire_lease", lambda profile, **kw: (leased.append(profile.name), real_acquire(profile, **kw))[1])
+    assert kli.main(["witness", "start", "--alias", "a"]) == 0
+    assert leased == ["witness"] and log == [("ran", "witness")]
+
+
+def test_a22d_prescan_disagreement_on_a_name_the_profile_lacks_is_internal(heads):
+    import argparse
+    from keri.cli.common.runtime import DispatchProfile
+    with pytest.raises(errors.KliError) as info:
+        kli._check_prescan(DispatchProfile(path=("x",)), argparse.Namespace(name="witness", base=""))
+    assert info.value.code == "INTERNAL_ERROR"
+
+
+# ---- W-17 G15: an explicit new-source flag that this release cannot deliver is refused before effects ----
+
+@pytest.mark.parametrize("argv", [
+    ["init", "--name", "g15a", "--nopasscode", "--salt-file", "/dev/null"],
+    ["init", "--name", "g15b", "--nopasscode", "--seed-fd", "0"],
+])
+def test_a23_unwired_secret_source_flag_is_unsupported_not_silently_discarded(heads, capsys, monkeypatch, argv):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    seen = _capture_error(monkeypatch)
+    assert kli.main(argv) == 2 and log == []
+    assert seen[-1].code == "UNSUPPORTED_CAPABILITY" and seen[-1].argument in ("--salt-file", "--seed-fd")
+    assert not os.path.exists(os.path.join(heads[0], "keri", "ks", argv[2]))
+
+
+def test_a23b_salt_environment_on_a_leaf_with_a_salt_slot_is_unsupported(heads, capsys, monkeypatch):
+    import importlib
+    monkeypatch.setenv("KLI_SALT", "0ABCDEFGHIJKLMNOPQRSTUVW")
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["init", "--name", "g15c", "--nopasscode"]) == 2 and log == []
+    assert seen[-1].code == "UNSUPPORTED_CAPABILITY" and "0ABCDEFGHIJKLMNOPQRSTUVW" not in capsys.readouterr().err
+
+
+def test_a23c_salt_environment_is_ignored_by_a_leaf_without_a_salt_slot(heads, capsys, monkeypatch):
+    monkeypatch.setenv("KLI_SALT", "0ABCDEFGHIJKLMNOPQRSTUVW")
+    make_store("g15d")
+    _patch_status_handler(monkeypatch, lambda args: [])
+    assert kli.main(["status", "--name", "g15d"]) == 0
+
+
+
+# ---- W-17 G16: noninteractive policy and init conflicts before prompts or writable setup ----
+
+def test_a24_non_interactive_flag_refuses_every_prompt_even_on_a_terminal(monkeypatch):
+    import builtins
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    with kli._InputGate(_budget(), bounded=False, non_interactive=True):
+        with pytest.raises(errors.KliError) as info:
+            builtins.input("Join? ")
+    assert info.value.code == "INPUT_REQUIRED" and info.value.exit_code == 8
+
+
+def test_a24b_missing_store_init_without_a_passcode_source_is_input_required_before_hio(heads, capsys, monkeypatch):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    seen = _capture_error(monkeypatch)
+    assert kli.main(["init", "--name", "g16a"]) == 8 and log == []          # stdin is not a tty here
+    assert seen[-1].code == "INPUT_REQUIRED"
+    assert not os.path.exists(os.path.join(heads[0], "keri", "ks", "g16a"))
+    assert kli.main(["init", "--name", "g16a", "--non-interactive"]) == 8 and log == []
+
+
+def test_a24c_nopasscode_with_a_selected_passcode_source_conflicts_before_effects(heads, capsys, monkeypatch):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append(args.bran) or [])
+    seen = _capture_error(monkeypatch)
+    monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
+    assert kli.main(["init", "--name", "g16b", "--nopasscode"]) == 2 and log == []
+    assert seen[-1].code == "INVALID_ARGUMENT" and seen[-1].argument == "--nopasscode"
+    assert PASSCODE not in capsys.readouterr().err
+    assert not os.path.exists(os.path.join(heads[0], "keri", "ks", "g16b"))
+
+
+# ---- W-17 G16 / advisor #1192: init seed/aeid combinations are refused before Habery writes a store ----
+
+def _init_refused(heads, monkeypatch, argv, env=None):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    for key, value in (env or {}).items():
+        monkeypatch.setenv(key, value)
+    seen = _capture_error(monkeypatch)
+    code = kli.main(argv)
+    name = argv[argv.index("--name") + 1]
+    created = os.path.exists(os.path.join(heads[0], "keri", "ks", name)) or \
+        os.path.exists(os.path.join(heads[0], "keri", "db", name))
+    return code, log, seen[-1] if seen else None, created
+
+
+SEED = "A" + "B" * 43
+AEID = "B" + "C" * 43
+
+
+@pytest.mark.parametrize("argv, env, argument", [
+    (["init", "--name", "g16s1", "--nopasscode", "--seed", SEED], {}, "--seed"),                      # (a) seed without aeid
+    (["init", "--name", "g16s2", "--nopasscode", "--aeid", AEID, "--seed", SEED], {}, "--nopasscode"),   # (c) seed with --nopasscode
+    (["init", "--name", "g16s3", "--nopasscode", "--aeid", AEID], {}, "--nopasscode"),                 # (b) aeid without seed, unencrypted
+    (["init", "--name", "g16s4", "--aeid", AEID, "--seed", SEED], {"KLI_KEYSTORE_PASSCODE": PASSCODE}, "--seed"),  # (d) seed + passcode
+])
+def test_a25_init_seed_and_aeid_conflicts_are_refused_before_creation(heads, capsys, monkeypatch, argv, env, argument):
+    code, log, err, created = _init_refused(heads, monkeypatch, argv, env)
+    assert code == 2 and log == [] and not created
+    assert err.code == "INVALID_ARGUMENT" and err.argument == argument
+    out = capsys.readouterr().err
+    assert SEED not in out and PASSCODE not in out
+
+
+def test_a25b_seed_with_aeid_is_a_complete_credential_and_needs_no_passcode(heads, capsys, monkeypatch):
+    import importlib
+    mod = importlib.import_module("keri.cli.commands.init")
+    log = []
+    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append((args.seed, args.aeid, args.bran)) or [])
+    assert kli.main(["init", "--name", "g16s5", "--aeid", AEID, "--seed", SEED, "--non-interactive"]) == 0
+    assert log == [(SEED, AEID, None)]
+
+
+# ---- W-17 G07 (legacy runner): nested deeds and nested pure-close owners ----
+
+def test_a26_legacy_failed_parent_close_drains_the_abandoned_nested_deeds():
+    log = []
+    run = kli.LegacyRun(_budget(), bounded=False)
+
+    class Child(Forever):
+        def __init__(self, log, bad=False, **kwa):
+            super().__init__(log, **kwa)
+            self.bad = bad
+
+        def exit(self):
+            self.log.append("-")
+            if self.bad:
+                raise RuntimeError("exit")
+
+    class Stop(_doing.Doer):
+        def recur(self, tyme):
+            run.budget.cancel.mark()
+            return True
+    parent = _doing.DoDoer(doers=[Child(log), Child(log, bad=True)])
+    run.runner([parent, Stop()], expire=0.0)
+    assert run.outcome == "interrupted" and len(run.cleanup_failures) == 1
+    assert log.count("-") == 2 and not parent.deeds
+
+
+def test_a26b_legacy_never_entered_nested_pure_close_owners_are_closed():
+    from keri.db.basing import BaserDoer
+    from keri.vdr import eventing as viring
+    reger = viring.Reger(name="g07n", temp=True, reopen=True)
+
+    class BadEnter(_doing.Doer):
+        def enter(self, **kwa):
+            raise RuntimeError("bind failed")
+    run = kli.LegacyRun(_budget(), bounded=False)
+    with pytest.raises(RuntimeError):
+        run.runner([BadEnter(), _doing.DoDoer(doers=[BaserDoer(baser=reger)])], expire=0.0)
+    assert reger.opened is False
+
+
+def test_a25c_seed_credential_is_refused_on_an_existing_store_before_habery(heads, capsys, monkeypatch):
+    """Advisor #1206 (W-18/Q1 addendum): H-12 refuses any credential against an existing store, a seed
+    included; a matching pair would otherwise pin the aeid through Habery."""
+    make_store("g16s6")                      # unencrypted: no aeid to verify against, refuse (advisor #1206)
+    code, log, err, _ = _init_refused(heads, monkeypatch,
+                                      ["init", "--name", "g16s6", "--aeid", AEID, "--seed", SEED, "--non-interactive"])
+    assert code == 2 and log == [] and err.code == "PASSPHRASE_NOT_APPLICABLE" and err.argument == "--seed"
+    assert SEED not in capsys.readouterr().err
+    make_store("g16s7", bran=PASSCODE)       # encrypted: the seed reaches Habery, which verifies it (architect #1227)
+    code, log, err, _ = _init_refused(heads, monkeypatch,
+                                      ["init", "--name", "g16s7", "--aeid", AEID, "--seed", SEED, "--non-interactive"])
+    assert code == 0 and log == ["ran"]

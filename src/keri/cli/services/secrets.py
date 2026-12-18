@@ -122,26 +122,36 @@ def load_literal(text):
 # bounded reads
 # ---------------------------------------------------------------------------
 
-def read_bounded(fd, *, deadline, now=None, limit=MAX_SECRET_BYTES):
+_CANCEL_POLL = 0.25
+
+
+def read_bounded(fd, *, deadline, now=None, limit=MAX_SECRET_BYTES, cancel=None):
     """Read fd to EOF in bounded chunks, waiting for readiness no longer than
-    the remaining deadline. Reads at most limit+1 bytes to detect overflow.
-    Returns the raw bytes (caller frames them)."""
+    the remaining deadline and polling the caller's cancellation token
+    (``cancel``, anything with ``.requested``) on every wakeup: a marked
+    token ends the read with SecretSourceError("interrupted", "INTERRUPTED")
+    (architect #1103; H2 never waives input cancellation). Reads at most
+    limit+1 bytes to detect overflow. Returns the raw bytes (caller frames
+    them)."""
     import time
     clock = time.monotonic if now is None else now
     buf = bytearray()
     try:
         while True:
+            if cancel is not None and cancel.requested:
+                raise SecretSourceError("interrupted", "INTERRUPTED")
             remaining = deadline - clock()
             if remaining <= 0:
                 raise SecretSourceError("deadline", "SECRET_READ_TIMEOUT")
             try:
-                ready, _, _ = select.select([fd], [], [], remaining)
+                ready, _, _ = select.select([fd], [], [], remaining if cancel is None else min(remaining, _CANCEL_POLL))
             except (OSError, ValueError):
                 raise _unsafe("SECRET_FD_UNSAFE") from None
             if not ready:
-                raise SecretSourceError("deadline", "SECRET_READ_TIMEOUT")
+                continue
             try:
-                chunk = os.read(fd, _CHUNK)
+                # W-17 G17: never consume more than limit+1 bytes from the source.
+                chunk = os.read(fd, min(_CHUNK, limit + 1 - len(buf)))
             except BlockingIOError:
                 continue
             except OSError:
@@ -203,7 +213,7 @@ def _open_nofollow_path(path):
         os.close(dirfd)
 
 
-def load_file(path, *, deadline, now=None):
+def load_file(path, *, deadline, now=None, cancel=None):
     """Open a native secret file safely (no symlink following at any
     component), fstat it (regular, owned by the effective uid, mode exactly
     0600, size bound), then read it bounded and frame it."""
@@ -214,12 +224,12 @@ def load_file(path, *, deadline, now=None):
         except OSError:
             raise _unsafe("SECRET_FILE_UNSAFE") from None
         _check_regular_private(st, "SECRET_FILE_UNSAFE")
-        return frame_scalar(read_bounded(fd, deadline=deadline, now=now))
+        return frame_scalar(read_bounded(fd, deadline=deadline, now=now, cancel=cancel))
     finally:
         os.close(fd)
 
 
-def load_fd(fd, *, deadline, now=None):
+def load_fd(fd, *, deadline, now=None, cancel=None):
     """Read a caller-owned descriptor: refuse 1, 2, negatives and TTYs; accept
     a private regular file (same checks as a path) or a pipe/FIFO. The caller
     keeps the descriptor and its flags; only a dup is used and closed. Data
@@ -246,7 +256,7 @@ def load_fd(fd, *, deadline, now=None):
         os.set_inheritable(dup, False)
         # Do not change the caller's blocking flags: a dup shares the open
         # file description, so readiness is awaited with select instead.
-        return frame_scalar(read_bounded(dup, deadline=deadline, now=now))
+        return frame_scalar(read_bounded(dup, deadline=deadline, now=now, cancel=cancel))
     finally:
         os.close(dup)
 
@@ -322,13 +332,9 @@ def publish_secret_file(path, secret):
     directory, basename = os.path.split(os.path.abspath(path))
     if not basename or basename in (".", ".."):
         raise _invalid("DESTINATION_INVALID")
-    try:
-        dirfd = os.open(directory, _DIR_FLAGS)
-    except OSError as ex:
-        if ex.errno == errno.ENOENT:
-            raise SecretSourceError("missing_resource", "DESTINATION_DIR_NOT_FOUND") from None
-        raise _unsafe("DESTINATION_DIR_UNSAFE") from None
+    dirfd = _open_directory_chain(directory)
     staging = None
+    result = None
     payload = bytearray((secret + "\n").encode("utf-8"))
     try:
         try:
@@ -383,14 +389,56 @@ def publish_secret_file(path, secret):
             synced = True
         except OSError:
             pass
-        return MappingProxyType({"path": path, "mode": "0600", "written": True,
-                                 "staging_removed": staging_removed, "synced": synced})
-    finally:
+        result = {"path": path, "mode": "0600", "written": True,
+                  "staging_removed": staging_removed, "synced": synced}
+    except BaseException as primary:
+        # W-17 G18: a staging inode this call could not remove after its own failure is cleanup
+        # evidence on the primary error (redacted: the marker carries no path or OSError text).
         for i in range(len(payload)):
             payload[i] = 0
         if staging is not None:
             try:
                 os.unlink(staging, dir_fd=dirfd)
             except OSError:
-                pass
-        os.close(dirfd)
+                from .storage import mark_cleanup_failed      # never at import time (cold-path guard)
+                mark_cleanup_failed(primary)
+            staging = None
+        _close_quietly(dirfd)
+        raise
+    for i in range(len(payload)):
+        payload[i] = 0
+    # W-17 G18: the destination is linked; a directory-descriptor close failure is reported on the
+    # written result, never allowed to replace it with a raw exception.
+    result["dir_closed"] = _close_quietly(dirfd)
+    return MappingProxyType(result)
+
+
+def _close_quietly(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _open_directory_chain(directory):
+    """Open an absolute directory path one component at a time through
+    directory descriptors with O_NOFOLLOW (ADR-003 §3, W-17 G18): a symlink
+    anywhere in the chain, ancestors included, is refused before any
+    staging inode exists. Returns the final directory's descriptor."""
+    parts = [p for p in directory.split(os.sep) if p]
+    try:
+        fd = os.open(os.sep, _DIR_FLAGS)
+    except OSError:
+        raise _unsafe("DESTINATION_DIR_UNSAFE") from None
+    for part in parts:
+        try:
+            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+        except OSError as ex:
+            _close_quietly(fd)
+            if ex.errno == errno.ENOENT:
+                raise SecretSourceError("missing_resource", "DESTINATION_DIR_NOT_FOUND") from None
+            raise _unsafe("DESTINATION_DIR_UNSAFE") from None
+        _close_quietly(fd)
+        fd = nxt
+    return fd

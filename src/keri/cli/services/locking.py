@@ -59,13 +59,14 @@ def lock_root(head, alt):
     return os.path.join(head, ".keri" if alt else "keri", "locks")
 
 
-def _check_dir(path):
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != _DIR_MODE:
-        raise LeaseUnsafe("lock directory failed safety checks")
-
-
-def _ensure_root(root):
+def _open_root(root):
+    """Create (0700) and open the lock directory, returning a directory fd
+    verified through the descriptor itself (W-17 G11): the path is
+    physically canonical (symlinked ancestors resolved), the final
+    component is opened O_NOFOLLOW, and ownership/mode are checked on the
+    opened inode, which the lease then keeps for the lifetime of its locks
+    so a later directory swap cannot redirect its lockfiles."""
+    root = os.path.realpath(root)
     try:
         os.makedirs(root, mode=_DIR_MODE, exist_ok=False)
     except FileExistsError:
@@ -73,29 +74,46 @@ def _ensure_root(root):
     except OSError:
         raise LeaseUnsafe("lock directory could not be created") from None
     try:
-        _check_dir(root)
+        dirfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
+        raise LeaseUnsafe("lock directory could not be opened") from None
+    try:
+        st = os.fstat(dirfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != _DIR_MODE:
+            raise LeaseUnsafe("lock directory failed safety checks")
+    except OSError:
+        os.close(dirfd)
         raise LeaseUnsafe("lock directory could not be inspected") from None
+    except LeaseUnsafe:
+        os.close(dirfd)
+        raise
+    return dirfd
 
 
-def _open_lockfile(root, identity):
-    path = os.path.join(root, identity + ".lock")
+def _verify_lockfile(dirfd, fd, name):
+    """The opened descriptor must still be the private regular file the
+    directory names: checked after open and again after flock (W-17 G11)."""
+    try:
+        st = os.fstat(fd)
+        lst = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except OSError:
+        raise LeaseUnsafe("lockfile could not be inspected") from None
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != _FILE_MODE
+            or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)):
+        raise LeaseUnsafe("lockfile failed safety checks")
+
+
+def _open_lockfile(dirfd, identity):
+    name = identity + ".lock"
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        fd = os.open(path, flags, _FILE_MODE)
+        fd = os.open(name, flags, _FILE_MODE, dir_fd=dirfd)
     except OSError:
         raise LeaseUnsafe("lockfile could not be opened") from None
     try:
-        st = os.fstat(fd)
-        lst = os.lstat(path)
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-                or stat.S_IMODE(st.st_mode) != _FILE_MODE
-                or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino)):
-            raise LeaseUnsafe("lockfile failed safety checks")
-    except OSError:
-        os.close(fd)
-        raise LeaseUnsafe("lockfile could not be inspected") from None
-    except LeaseUnsafe:
+        _verify_lockfile(dirfd, fd, name)
+    except BaseException:
         os.close(fd)
         raise
     return fd
@@ -108,6 +126,7 @@ class Lease:
     def __init__(self, root, claims):
         if not isinstance(root, str) or not root:
             raise ValueError("root must be a nonempty path")
+        self._dirfd = None
         merged = {}
         for claim in claims:
             if not isinstance(claim, ResourceClaim):
@@ -131,14 +150,19 @@ class Lease:
         is released."""
         if self._fds:
             raise RuntimeError("lease already acquired")
-        _ensure_root(self.root)
+        self._dirfd = _open_root(self.root)
         try:
             for claim in self.claims:
+                # W-17 G14: the deadline is checked before every resource, free or not;
+                # the explicit zero-lock-timeout one-pass mode keeps its single attempt.
+                if not once and deadline - now() <= 0:
+                    raise LeaseBusy("lock deadline passed before acquiring every claim")
                 op = fcntl.LOCK_EX if claim.mode is AccessMode.WRITE else fcntl.LOCK_SH
-                fd = _open_lockfile(self.root, claim.identity)
+                fd = _open_lockfile(self._dirfd, claim.identity)
                 try:
                     self._flock_until(fd, op | fcntl.LOCK_NB, deadline=deadline, once=once, cancel=cancel,
                                       now=now, sleep=sleep)
+                    _verify_lockfile(self._dirfd, fd, claim.identity + ".lock")   # W-17 G11: unchanged across flock
                 except BaseException:
                     os.close(fd)
                     raise
@@ -167,17 +191,40 @@ class Lease:
 
     def release(self):
         """Unlock and close every held descriptor in reverse order. The
-        lockfiles stay in place for the next holder."""
+        lockfiles stay in place for the next holder. A raise in the middle
+        (any BaseException, a stray KeyboardInterrupt included) never skips
+        the remaining descriptors: the first one is re-raised after every
+        descriptor has been handled (supervisor #1105, architect #1102).
+        Returns the identities whose unlock or close raised an OSError, in
+        release order: cleanup evidence for the caller's result (W-17 G02),
+        never silence."""
+        pending = None
+        failed = []
         while self._fds:
-            _, fd = self._fds.pop()
+            identity, fd = self._fds.pop()
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    failed.append(identity)
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        if identity not in failed:
+                            failed.append(identity)
+            except BaseException as exc:  # noqa: BLE001 - keep releasing the siblings
+                if pending is None:
+                    pending = exc
+        dirfd, self._dirfd = self._dirfd, None
+        if dirfd is not None:
+            try:
+                os.close(dirfd)
             except OSError:
                 pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        if pending is not None:
+            raise pending
+        return tuple(failed)
 
     def __enter__(self):
         """Entering an unacquired lease makes one non-blocking attempt;

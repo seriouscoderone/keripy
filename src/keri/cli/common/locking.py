@@ -21,6 +21,10 @@ def acquire_lease(profile, *, budget, lock_timeout):
     Honours the budget's cancellation while waiting."""
     if not profile.claims:
         return None
+    if budget.expired():
+        # W-17 G14: an expired budget acquires nothing, not even a free lock, and a
+        # zero lock timeout is not an exemption from the budget.
+        raise errors.timeout_error()
     deadline = budget.deadline
     if lock_timeout is not None:
         deadline = min(deadline, time.monotonic() + lock_timeout)

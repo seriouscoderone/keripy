@@ -80,7 +80,10 @@ def make_habery(name, base="", bran=None, aid="a", **kwa):
 # path resolution
 # ---------------------------------------------------------------------------
 
-def test_resolve_store_path_prefers_existing_primary_then_alt_and_creates_nothing(roots):
+def test_resolve_store_path_mirrors_the_writable_opener_and_creates_nothing(roots):
+    """W-17 G12 (advisor #1156): hio's Filer.remake creates a missing primary whenever it can and
+    falls back to the alternate only on failure; an existing alternate is never preferred over a
+    creatable primary."""
     before = tree(roots.scratch)
     sp = storage.resolve_store_path(keeping.Keeper, name="k", base="b")
     assert sp.exists is False and sp.path.startswith(roots.primary)
@@ -88,11 +91,31 @@ def test_resolve_store_path_prefers_existing_primary_then_alt_and_creates_nothin
     assert tree(roots.scratch) == before
     os.makedirs(os.path.join(roots.alt, ".keri", "ks", "b", "k"))
     sp = storage.resolve_store_path(keeping.Keeper, name="k", base="b")
-    assert sp.exists is True and sp.alt is True
-    assert sp.path == os.path.join(roots.alt, ".keri", "ks", "b", "k")
+    assert sp.exists is False and sp.alt is False            # the opener would create the primary
+    assert sp.path == os.path.join(roots.primary, "keri", "ks", "b", "k")
     os.makedirs(os.path.join(roots.primary, "keri", "ks", "b", "k"))
     sp = storage.resolve_store_path(keeping.Keeper, name="k", base="b")
     assert sp.exists is True and sp.alt is False
+    assert tree(roots.scratch) != before and not os.path.exists(os.path.join(roots.primary, "keri", "db"))
+
+
+def test_resolve_store_path_existing_unwritable_primary_falls_to_the_alternate(roots):
+    """W-17 G12: an existing primary is kept only if it is readable and writable (hio verifies
+    F_OK|R_OK|W_OK), even for a readonly open."""
+    if os.geteuid() == 0:
+        pytest.fail("this check cannot run as root: os.access ignores permission bits")
+    primary = os.path.join(roots.primary, "keri", "db", "ro")
+    os.makedirs(primary)
+    os.chmod(primary, 0o500)
+    try:
+        sp = storage.resolve_store_path(basing.Baser, name="ro")
+        assert sp.alt is True and sp.exists is False
+        assert sp.path == os.path.join(roots.alt, ".keri", "db", "ro")
+        os.makedirs(sp.path)
+        sp = storage.resolve_store_path(basing.Baser, name="ro")
+        assert sp.alt is True and sp.exists is True
+    finally:
+        os.chmod(primary, 0o700)
 
 
 def test_resolve_store_path_falls_to_alt_when_primary_head_unusable(roots, tmp_path):
@@ -104,9 +127,12 @@ def test_resolve_store_path_falls_to_alt_when_primary_head_unusable(roots, tmp_p
     assert not os.path.exists(os.path.join(roots.alt, ".keri"))
 
 
-def test_store_exists_checks_both_roots(roots):
+def test_store_exists_follows_the_opener_not_either_root(roots, tmp_path):
     assert storage.store_exists(veventing.Reger, name="al") is False
     os.makedirs(os.path.join(roots.alt, ".keri", "reg", "al"))
+    assert storage.store_exists(veventing.Reger, name="al") is False   # W-17 G12: the opener would create the primary
+    blocker = tmp_path / "primary"
+    blocker.write_text("")                                             # now the primary cannot be created
     assert storage.store_exists(veventing.Reger, name="al") is True
 
 
@@ -226,7 +252,9 @@ def test_rotation_integrity_nontransferable_and_group_cases(roots):
     with storage.ReadSession() as session:
         ks = session.open(keeping.Keeper, name="rot2")
         db = session.open(basing.Baser, name="rot2")
-        assert storage.rotation_integrity(ks, db, pre) == storage.Integrity(True, False, True)
+        # W-17 Q5 (advisor #1125/#1139): a non-transferable AID cannot rotate, so the check is
+        # not applicable; it never reports checked=True or a match.
+        assert storage.rotation_integrity(ks, db, pre) == storage.Integrity(False, False, False)
         unknown = storage.rotation_integrity(ks, db, "E" + "x" * 43)
         assert unknown.checked is False and unknown.digests_match is False   # never a pass
 
@@ -279,3 +307,62 @@ def test_readonly_reopen_failure_with_failing_close_keeps_primary_and_notes_clea
             session.open(Keeper, name="m1")
     assert info.value.reason == "lmdb-open-failed"
     assert any("cleanup" in n for n in getattr(info.value, "__notes__", []))
+
+
+def test_rotation_integrity_missing_sits_with_committed_next_digests_is_invalid(roots):
+    """W-17 Q5: a transferable single controller whose accepted state commits next digests
+    but whose keystore has no key state for it cannot be trusted to rotate: checked, no match."""
+    hby, hab = make_habery("rot5")
+    pre = hab.pre
+    hby.close()
+    with storage.ReadSession() as session:
+        ks = session.open(keeping.Keeper, name="rot5")
+        db = session.open(basing.Baser, name="rot5")
+        assert list(db.states.get(keys=pre).n)                      # committed next digests
+    # remove the key state record out of band
+    from keri.app import keeping as _keeping
+    ks2 = _keeping.Keeper(name="rot5", temp=False, reopen=True)
+    try:
+        assert ks2.sits.rem(keys=pre) is True
+    finally:
+        ks2.close()
+    with storage.ReadSession() as session:
+        ks = session.open(keeping.Keeper, name="rot5")
+        db = session.open(basing.Baser, name="rot5")
+        assert storage.rotation_integrity(ks, db, pre) == storage.Integrity(False, False, True)
+
+
+def test_read_session_keeps_the_body_failure_and_marks_it_when_a_close_fails(roots):
+    """W-17 G06: a close failure never replaces the body's failure; it rides along as cleanup evidence."""
+    hby, hab = make_habery("ro6")
+    hby.close()
+    with pytest.raises(ValueError) as info:
+        with storage.ReadSession() as session:
+            ks = session.open(keeping.Keeper, name="ro6")
+            ks.close = lambda clear=False: (_ for _ in ()).throw(RuntimeError("close failed"))
+            raise ValueError("body failed")
+    assert storage.cleanup_failed(info.value) is True
+
+
+def test_read_session_unsupported_store_with_failing_close_is_marked(roots, monkeypatch):
+    hby, hab = make_habery("ro7")
+    hby.close()
+    real_reopen = keeping.Keeper.reopen
+
+    def reopen(self, **kw):
+        self.close = lambda clear=False: (_ for _ in ()).throw(RuntimeError("close failed"))
+        raise lmdb.Error("open failed")
+    monkeypatch.setattr(keeping.Keeper, "reopen", reopen)
+    with pytest.raises(storage.StoreUnsupported) as info:
+        with storage.ReadSession() as session:
+            session.open(keeping.Keeper, name="ro7")
+    assert storage.cleanup_failed(info.value) is True
+
+
+@pytest.mark.parametrize("name", ["../x", "a/b", ".", "..", "x/../y"])
+def test_resolve_store_path_rejects_traversal_components(roots, name):
+    """W-17 G11: store components are single path components, never traversal."""
+    with pytest.raises(ValueError):
+        storage.resolve_store_path(keeping.Keeper, name=name)
+    with pytest.raises(ValueError):
+        storage.resolve_store_path(keeping.Keeper, name="k", base=name)

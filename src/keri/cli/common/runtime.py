@@ -73,6 +73,7 @@ NOTIFIER_SITES = frozenset({
     ("notifications", "rem"), ("vc", "create"), ("vc", "registry", "incept"), ("vc", "revoke"),
 })
 REGERY_SITES = frozenset({
+    ("escrow", "list"),          # commands/escrow/list.py: Reger(name=hby.name, base=hby.base) (W-17 G09)
     ("init",), ("ipex", "admit"), ("ipex", "grant"), ("ipex", "join"), ("ipex", "list"), ("ipex", "spurn"),
     ("multisig", "join"), ("vc", "create"), ("vc", "export"), ("vc", "import"), ("vc", "list"),
     ("vc", "registry", "incept"), ("vc", "registry", "list"), ("vc", "registry", "status"), ("vc", "revoke"),
@@ -106,6 +107,10 @@ def _parse_number(raw, flag, code, *, positive):
     return value
 
 
+# Literal secret flags owned by the leaves (ADR-003 slots); counted here only to refuse repeats.
+LITERAL_SECRET_FLAGS = frozenset({"--passcode", "--salt", "--seed"})
+
+
 def parse_runtime_flags(argv, env, *, raising=True):
     """Strip the entrypoint-owned runtime flags (and the --*-file/--*-fd
     secret source flags) from argv. Tokens after a bare "--" belong to the
@@ -118,6 +123,7 @@ def parse_runtime_flags(argv, env, *, raising=True):
     once = False
     non_interactive = False
     secret_flags = {}
+    literal_seen = set()
     error = None
 
     def fail(exc):
@@ -135,6 +141,10 @@ def parse_runtime_flags(argv, env, *, raising=True):
             break
         name, has_value, inline = tok.partition("=")
         if name.startswith("--") and name[2:] in RUNTIME_SLOT_FLAGS:
+            if name[2:] in secret_flags:
+                # W-17 G15 / ADR-003:64-65: a singleton source given twice conflicts, equal values included.
+                fail(KliError("SECRET_SOURCE_CONFLICT", Category.USAGE,
+                              "a secret may be supplied through one source only", argument=name))
             if has_value:
                 secret_flags[name[2:]] = inline
                 i += 1
@@ -168,6 +178,11 @@ def parse_runtime_flags(argv, env, *, raising=True):
         elif tok == "--non-interactive":
             non_interactive = True
         else:
+            if name in LITERAL_SECRET_FLAGS:
+                if name in literal_seen:      # W-17 G15: repeated literal source (the leaf's argparse would keep the last)
+                    fail(KliError("SECRET_SOURCE_CONFLICT", Category.USAGE,
+                                  "a secret may be supplied through one source only", argument=name))
+                literal_seen.add(name)
             kept.append(tok)
         i += 1
     explicit = timeout is not None
@@ -219,18 +234,73 @@ class DispatchProfile:
             raise ValueError("claims require a lock root")
 
 
-def _claim(kind, klas, name, base=""):
+# W-17 G08 (architect #1140): static leaf defaults that the inert catalog parser does not carry,
+# pinned to the leaf source. Applied in admission before the environment default, exactly as
+# the leaf's own parser resolves them (explicit > static; the leaf reads no environment).
+STATIC_DEFAULTS = {
+    ("witness", "start"): {"name": "witness"},      # commands/witness/start.py: parser --name default="witness"
+}
+
+
+def apply_static_defaults(path, args):
+    """Fill the leaf's static defaults into an inert pre-parse namespace
+    for attributes it left None. Returns the attributes it set."""
+    applied = []
+    for attribute, value in STATIC_DEFAULTS.get(tuple(path), {}).items():
+        if getattr(args, attribute, None) is None:
+            setattr(args, attribute, value)
+            applied.append(attribute)
+    return tuple(applied)
+
+
+def _filed_name(name, fext="json"):
+    """hio Filer: a filed store's name gets the extension only when it has
+    none (filing.py: os.path.splitext(name)) (W-17 G09)."""
+    return name if os.path.splitext(name)[1] else f"{name}.{fext}"
+
+
+def _claim(kind, klas, name, base="", *, filed=False):
+    """A claim's identity is its physical canonical path alone (W-17 G10):
+    kind is metadata, so kind aliases and symlink aliases of one resource
+    dedupe to one lock. filed=True names the file hio opens (Configer)."""
     from ..services.storage import resolve_store_path
-    resolved = resolve_store_path(klas, name=name, base=base)
+    resolved = resolve_store_path(klas, name=_filed_name(name) if filed else name, base=base)
     return ResourceClaim(kind=kind, path=resolved.path, mode=AccessMode.WRITE,
-                         identity=lock_identity(kind=kind, path=resolved.path)), resolved
+                         identity=lock_identity(path=resolved.path)), resolved
 
 
-def _config_claim(config_dir, config_file):
+def _path_claim(kind, path):
+    """A claim on a file or directory the leaf writes outside the stores
+    (W-17 G09: export --files, ssh export, saidify)."""
+    from ..services.storage import canonical_path
+    path = canonical_path(path)
+    return ResourceClaim(kind=kind, path=path, mode=AccessMode.WRITE, identity=lock_identity(path=path))
+
+
+def _config_claim(config_dir, config_file, base):
+    """The Configer a leaf constructs itself: Configer(name=config_file,
+    base=base, headDirPath=config_dir) opens <head>/keri/cf/<base>/<file>
+    with the filed extension rule; base is "" for init/incept and the
+    Configer default "main" for witness start (W-17 G09)."""
     from ...app.configing import Configer   # library class only; no handler import
+    from ..services.storage import canonical_path
     head = config_dir if config_dir else Configer.HeadDirPath
-    path = os.path.abspath(os.path.expanduser(os.path.join(head, Configer.TailDirPath, config_file + ".json")))
-    return ResourceClaim(kind="cf", path=path, mode=AccessMode.WRITE, identity=lock_identity(kind="cf", path=path))
+    path = canonical_path(os.path.join(head, Configer.TailDirPath, base, _filed_name(config_file)))
+    return ResourceClaim(kind="cf", path=path, mode=AccessMode.WRITE, identity=lock_identity(path=path))
+
+
+def installation_lock_root(klas):
+    """One lock namespace per installation (W-17 G10, architect #1160):
+    the primary lock directory when it is usable or creatable, otherwise
+    the alternate; never derived from where one profile's store resolves."""
+    from ..services.storage import canonical_path, creatable
+    primary = canonical_path(lock_root(klas.HeadDirPath, False))
+    if os.path.isdir(primary):
+        if os.access(primary, os.R_OK | os.W_OK | os.X_OK):
+            return primary
+    elif not os.path.lexists(primary) and creatable(primary):
+        return primary
+    return canonical_path(lock_root(klas.AltHeadDirPath, True))
 
 
 def profile_for(path, args):
@@ -242,6 +312,14 @@ def profile_for(path, args):
     base = getattr(args, "base", None) or ""
     if path in HELD_DEMOS:
         return DispatchProfile(path=path, hold="demo-command")
+    if path == ("saidify",):
+        # commands/saidify.py:40-45 reads and then overwrites --file in place: not resource-free (W-17 G09).
+        target = getattr(args, "file", None)
+        if not target:
+            return DispatchProfile(path=path)   # the legacy parser reports the missing argument
+        from ...app.keeping import Keeper
+        return DispatchProfile(path=path, mode="write", claims=(_path_claim("file", target),),
+                               lock_root=installation_lock_root(Keeper), aeid_guard=False)
     if path in KEYSTORE_FREE or (path == ("version",) and not name) or name is None:
         return DispatchProfile(path=path)
 
@@ -259,16 +337,32 @@ def profile_for(path, args):
     ks_claim, ks_path = _claim("ks", Keeper, name, base)
     claims.append(ks_claim)
     claims.append(_claim("db", Baser, name, base)[0])
-    claims.append(_claim("cf", Configer, name, base)[0])
-    root = lock_root(Keeper.AltHeadDirPath if ks_path.alt else Keeper.HeadDirPath, ks_path.alt)
+    # The Configer actually opened (W-17 G09): a leaf that constructs its own replaces Habery's.
+    config_file = getattr(args, "config_file", None)
+    config_dir = getattr(args, "config_dir", None)
+    if path == ("incept",) and getattr(args, "config", None):
+        claims.append(_config_claim(getattr(args, "config"), name, ""))        # incept.py:162-166
+    elif path == ("init",) and config_file:
+        claims.append(_config_claim(config_dir, config_file, ""))              # init.py:106-109
+    elif path == ("witness", "start") and config_file:
+        claims.append(_config_claim(config_dir, config_file, "main"))          # witness/start.py:135, Configer default base
+    else:
+        claims.append(_claim("cf", Configer, name, base, filed=True)[0])       # Habery's own Configer(name, base)
+    root = installation_lock_root(Keeper)
     notifier = path in NOTIFIER_SITES
     if notifier:
         claims.append(_claim("not", Noter, name, base)[0])
     if path in REGERY_SITES:
         claims.append(_claim("reg", Reger, name, base)[0])
-    config_file = getattr(args, "config_file", None) or (getattr(args, "config", None) if path == ("incept",) else None)
-    if config_file:
-        claims.append(_config_claim(getattr(args, "config_dir", None), config_file))
+    if path in (("export",), ("vc", "export")) and getattr(args, "files", False):
+        claims.append(_path_claim("out", os.getcwd()))                        # export.py:87/104, vc/export.py:123-150
+    if path == ("ssh", "export"):
+        from pathlib import Path
+        filename = getattr(args, "username", None) or getattr(args, "alias", None)
+        if filename:
+            ssh = os.path.join(str(Path.home()), ".ssh")                      # ssh/export.py:65/76
+            claims.append(_path_claim("out", os.path.join(ssh, filename)))
+            claims.append(_path_claim("out", os.path.join(ssh, f"{filename}.pub")))
 
     mode = "create" if path in CREATE_SITES else "write"
     own_loop = False

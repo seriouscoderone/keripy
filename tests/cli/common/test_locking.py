@@ -14,7 +14,7 @@ import time
 import pytest
 
 from keri.cli.services import locking
-from keri.cli.services.types import AccessMode, ResourceClaim
+from keri.cli.services.types import AccessMode, Cancellation, ExecutionBudget, ResourceClaim
 
 
 def claim(identity, mode=AccessMode.WRITE, kind="ks", path="/scratch/x"):
@@ -307,3 +307,114 @@ def test_acquire_lease_cancelled_wait_is_interrupted(root):
     finally:
         holder.release()
     assert info.value.code == "INTERRUPTED" and info.value.exit_code == 130
+
+
+def test_release_closes_every_sibling_even_when_one_close_raises_a_base_exception(root, monkeypatch):
+    """Supervisor #1105 / architect #1102: a raise in the middle of release() (a stray KeyboardInterrupt,
+    for example) still unlocks and closes the remaining descriptors, then propagates."""
+    from keri.cli.services import locking
+    lease = locking.Lease(root, (claim("a" * 64), claim("b" * 64), claim("c" * 64)))
+    lease.acquire(deadline=time.monotonic() + 2)
+    held = [fd for _, fd in lease._fds]
+    assert len(held) == 3
+    real_close = os.close
+    victim = held[1]
+
+    def close_once_raises(fd):
+        if fd == victim and not getattr(close_once_raises, "done", False):
+            close_once_raises.done = True
+            real_close(fd)
+            raise KeyboardInterrupt
+        return real_close(fd)
+    monkeypatch.setattr(os, "close", close_once_raises)
+    with pytest.raises(KeyboardInterrupt):
+        lease.release()
+    assert lease._fds == []
+    for fd in held:
+        with pytest.raises(OSError):
+            os.fstat(fd)                  # every descriptor is closed
+
+
+def test_acquire_lease_expired_budget_takes_no_free_lock(root, monkeypatch):
+    """W-17 G14: an ordinary budget that has already expired acquires nothing, even when every lock is free."""
+    budget = ExecutionBudget(started=0.0, deadline=0.0, cancel=Cancellation())
+    opened = []
+    monkeypatch.setattr(locking, "_open_lockfile", lambda *a: opened.append(a))
+    with pytest.raises(errors.KliError) as info:
+        clocking.acquire_lease(profile(root, "a1" * 32), budget=budget, lock_timeout=None)
+    assert info.value.code == "OPERATION_TIMEOUT" and info.value.exit_code == 7
+    assert opened == []                                   # no lockfile was even opened
+
+
+def test_acquire_lease_zero_lock_timeout_with_expired_budget_is_not_success(root, monkeypatch):
+    budget = ExecutionBudget(started=0.0, deadline=0.0, cancel=Cancellation())
+    with pytest.raises(errors.KliError) as info:
+        clocking.acquire_lease(profile(root, "b2" * 32), budget=budget, lock_timeout=0)
+    assert info.value.code == "OPERATION_TIMEOUT"
+
+
+def test_release_reports_the_descriptors_whose_unlock_or_close_failed(root, monkeypatch):
+    """W-17 G02 residual: ordinary OSErrors during release are evidence, not silence."""
+    lease = locking.Lease(root, (claim("c1" * 32), claim("d2" * 32)))
+    lease.acquire(deadline=time.monotonic() + 2)
+    victim = lease._fds[0][1]
+    real_close = os.close
+
+    def close(fd):
+        real_close(fd)
+        if fd == victim:
+            raise OSError("late close failure")
+    monkeypatch.setattr(os, "close", close)
+    failed = lease.release()
+    assert failed == ("c1" * 32,) and lease._fds == []
+    assert locking.Lease(root, (claim("c1" * 32), claim("d2" * 32))).acquire(deadline=time.monotonic() + 2) is None
+
+
+# ---- W-17 G11: protected-directory and inode stability ----
+
+def test_lease_retains_a_verified_directory_fd_and_opens_lockfiles_relative_to_it(root):
+    lease = locking.Lease(root, (claim("e1" * 32),))
+    lease.acquire(deadline=time.monotonic() + 2)
+    dirfd = lease._dirfd
+    try:
+        st = os.fstat(dirfd)
+        assert stat.S_ISDIR(st.st_mode)
+        real = os.stat(root)
+        assert (st.st_dev, st.st_ino) == (real.st_dev, real.st_ino)
+    finally:
+        lease.release()
+    assert lease._dirfd is None
+    with pytest.raises(OSError):
+        os.fstat(dirfd)                                          # closed with the lease
+
+
+def test_lockfile_replaced_between_open_and_flock_is_unsafe(root, monkeypatch):
+    ident = "f2" * 32
+    real_flock = locking.fcntl.flock
+
+    def swap_then_flock(fd, op):
+        path = os.path.join(root, ident + ".lock")
+        os.unlink(path)                                          # an attacker replaces the file under us
+        with open(path, "w"):
+            pass
+        os.chmod(path, 0o600)
+        return real_flock(fd, op)
+    monkeypatch.setattr(locking.fcntl, "flock", swap_then_flock)
+    with pytest.raises(locking.LeaseUnsafe):
+        locking.Lease(root, (claim(ident),)).acquire(deadline=time.monotonic() + 2)
+
+
+def test_lease_root_is_physically_canonical_so_symlinked_ancestors_do_not_split_locks(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    a = locking.Lease(str(link / "locks"), (claim("a3" * 32),))
+    a.acquire(deadline=time.monotonic() + 2)
+    try:
+        assert os.path.exists(real / "locks" / ("a3" * 32 + ".lock"))
+        b = locking.Lease(str(real / "locks"), (claim("a3" * 32),))
+        with pytest.raises(locking.LeaseBusy):
+            b.acquire(deadline=time.monotonic() + 0.2)
+    finally:
+        a.release()

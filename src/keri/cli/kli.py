@@ -23,7 +23,7 @@ from .common import errors
 from .common.catalog import build_parser, lex, public_flags, public_paths
 from .common.locking import acquire_lease
 from .common.outputting import OutputMode, Renderer, command_string, resolve_output
-from .common.runtime import namespace_warning, parse_runtime_flags, profile_for, start_budget
+from .common.runtime import apply_static_defaults, namespace_warning, parse_runtime_flags, profile_for, start_budget
 from .common.secrets import guard_passcode_applicability, resolve_passcode, runtime_slot_values
 from .common.terming import color_enabled, set_machine_mode
 
@@ -178,6 +178,7 @@ class LegacyRun:
         Newest first, each in its own try. Every other never-entered doer is
         left alone: its exit() may assume enter() ran. The witness Mailboxer
         has no owning doer at all (pre-existing library gap, recorded)."""
+        from hio.base import doing as _hio_doing
         from hio.core.http import serving as http_serving
         from hio.core.tcp import serving as tcp_serving
         from ..db.basing import BaserDoer
@@ -188,8 +189,14 @@ class LegacyRun:
                     doer.exit()
                 except Exception as ex:  # noqa: BLE001 - every owner is still attempted
                     self.cleanup_failures.append(ex)
+            elif isinstance(doer, _hio_doing.DoDoer):
+                # W-17 G07: a never-entered parent still holds its children's constructor-opened
+                # resources; its pure-close owners are reached the same way (their closes are
+                # idempotent, so a child hio already exited is closed at most once more harmlessly).
+                self._close_unentered(doer.doers)
 
     def _close_all(self, doist):
+        from .services.runtime import drain_nested
         self._entered_doers = [doer for _, _, doer in doist.deeds if doer is not None]
         while doist.deeds:
             dog, retyme, doer = doist.deeds.pop()
@@ -199,6 +206,9 @@ class LegacyRun:
                 dog.close()
             except Exception as ex:  # noqa: BLE001 - every deed is still attempted
                 self.cleanup_failures.append(ex)
+        # W-17 G07: deeds a parent DoDoer left behind (a child close that raised, or a parent popped
+        # by Doist.recur after raising) are drained the same way as the root deeds.
+        self.cleanup_failures.extend(drain_nested(doist.doers))
         for doer in doist.doers:
             if getattr(doer, "done", None) is None:
                 try:
@@ -240,9 +250,10 @@ class _InputGate:
     _installed_input = None     # the exact dispatcher objects installed (a classmethod binds afresh per access)
     _installed_getpass = None
 
-    def __init__(self, budget, *, bounded):
+    def __init__(self, budget, *, bounded, non_interactive=False):
         self.budget = budget
         self.bounded = bounded
+        self.non_interactive = non_interactive   # W-17 G16: --non-interactive refuses every prompt
         self.waiting = False
         self._thread = None               # the entering thread's ident (review minor: not the constructing one)
         self._leftover = bytearray()      # bytes read past the first newline, kept for the next prompt
@@ -328,6 +339,15 @@ class _InputGate:
         if fd is None:
             raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
                                   "input is required and no bounded reader is available here")
+        if self.non_interactive or not os.isatty(fd):
+            # ADR-003:155/172 (W-17 G16): no implicit stdin read occurs. Missing required input with
+            # --non-interactive or a non-TTY stdin is INPUT_REQUIRED/8 before input()/getpass(); explicit
+            # file/fd sources are the noninteractive path.
+            raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                  "input is required but this invocation is not interactive",
+                                  argument="--passcode" if secret else None,
+                                  suggested_action="pass the value explicitly (a file or descriptor source for a "
+                                                   "secret) or run on a terminal without --non-interactive")
         if secret and os.isatty(fd):
             from .common.existing import _Cancelled, _read_secret
             try:
@@ -456,7 +476,8 @@ def _normalize_legacy(run, primary, late):
     Once legacy execution has started, an interruption or timeout reports
     local/network effects as unknown. Returns a KliError, or None for success."""
     from dataclasses import replace
-    cleanup_failed = bool(run.cleanup_failures)
+    from .services.storage import cleanup_failed as _marked
+    cleanup_failed = bool(run.cleanup_failures) or any(_marked(e) for e in (primary, late, run.raised) if e is not None)
     recorded_run = run.outcome is not None or run.raised is not None
     if not recorded_run:
         if primary is None:
@@ -465,18 +486,23 @@ def _normalize_legacy(run, primary, late):
             elif run.budget.cancel.requested:
                 primary = errors.interrupted_error()
     else:
-        if run.outcome == "timeout":
-            record = errors.timeout_error()
-        elif run.outcome == "interrupted" or run.budget.cancel.requested:
-            # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer,
-            # cleanup) is 130 even though every doer finished (advisor #1033: not retryable as-is).
-            record = errors.interrupted_error()
-        elif isinstance(run.raised, errors.KliError):
+        # Precedence (architect #1097, advisor #1099): recorded raise, then recorded timeout/interrupted; the cancel flag only decides a
+        # loop that finished cleanly. A cancellation arriving after a recorded failure (SIGINT during
+        # cleanup) never replaces that failure's category.
+        if isinstance(run.raised, errors.KliError):
             record = run.raised
         elif isinstance(run.raised, KeyboardInterrupt):
             record = errors.interrupted_error()
         elif run.raised is not None:
             record = errors.internal_error()
+        elif run.outcome == "timeout":
+            record = errors.timeout_error()
+        elif run.outcome == "interrupted":
+            record = errors.interrupted_error()
+        elif run.budget.cancel.requested:
+            # ADR-005 §3/85: a cancellation observed by the flag (last recurrence, a finalizer,
+            # cleanup) is 130 even though every doer finished (advisor #1033: not retryable as-is).
+            record = errors.interrupted_error()
         else:
             record = None                        # every doer finished and nothing was observed
         if primary is not None and primary is not run.raised:
@@ -492,14 +518,27 @@ def _normalize_legacy(run, primary, late):
             obs = replace(obs, cleanup="complete")
         primary = primary.with_observation(obs)
     if cleanup_failed:
-        warning = {"code": "CLEANUP_FAILED", "message": "a resource did not close cleanly; inspect before retrying"}
-        if primary is None:
-            return errors.internal_error("CLEANUP_FAILED",
-                                         observation=replace(errors.UNKNOWN_OBSERVATION, cleanup="failed"),
-                                         warnings=(warning,))
-        return primary.with_observation(replace(primary.observation, cleanup="failed"), retryable=False,
-                                        warnings=primary.warnings + (warning,))
+        return _cleanup_failed(primary)
     return primary
+
+
+def _cleanup_failed(primary):
+    """Decorate a decided result with a cleanup failure: a success becomes
+    CLEANUP_FAILED/1; an error keeps its code with cleanup=failed, the
+    redacted warning and retryable=False."""
+    from dataclasses import replace
+    warning = {"code": "CLEANUP_FAILED", "message": "a resource did not close cleanly; inspect before retrying"}
+    if primary is None:
+        return errors.internal_error("CLEANUP_FAILED",
+                                     observation=replace(errors.UNKNOWN_OBSERVATION, cleanup="failed"),
+                                     warnings=(warning,))
+    if any(w["code"] == "CLEANUP_FAILED" for w in primary.warnings):
+        return primary.with_observation(replace(primary.observation, cleanup="failed"), retryable=False)
+    return primary.with_observation(replace(primary.observation, cleanup="failed"), retryable=False,
+                                    warnings=primary.warnings + (warning,))
+
+
+_normalize_legacy.cleanup_failed = _cleanup_failed
 
 
 def _debug_diagnostics(renderer, exc):
@@ -524,14 +563,42 @@ def _env_default(args, attribute, env_name):
         setattr(args, attribute, os.environ[env_name])
 
 
+def _seed_on_existing_store():
+    # W-18 memo (architect #1227/#1233): existing empty-aeid target plus a selected credential is
+    # PASSPHRASE_NOT_APPLICABLE/2 whatever the credential; the seed is not a bypass.
+    return errors.usage_error("PASSPHRASE_NOT_APPLICABLE", argument="--seed",
+                              message="a seed credential cannot be applied to an existing unencrypted keystore")
+
+
+def _refuse_unwired_sources(flags, pre, env):
+    """W-17 G15 / ADR-003: only the passcode slot is delivered to legacy
+    leaves in this release. An explicit salt/seed/new file or fd source, or
+    a salt/seed environment selection on a leaf that has that slot, is
+    refused truthfully before any effect instead of being accepted and
+    ignored (init would otherwise derive from a random salt)."""
+    from .common.secrets import RUNTIME_SLOT_FLAGS, SLOTS
+    for flag in flags.secret_flags:
+        if RUNTIME_SLOT_FLAGS[flag][0] != "passcode":
+            raise errors.usage_error("UNSUPPORTED_CAPABILITY", argument="--" + flag,
+                                     message="this secret source is not delivered to this command in this release")
+    for slot in ("salt", "seed"):
+        spec = SLOTS[slot]
+        if spec["env"] in env and hasattr(pre, spec["dests"][0]):
+            raise errors.usage_error("UNSUPPORTED_CAPABILITY", argument=spec["env"],
+                                     message="this secret source is not delivered to this command in this release")
+
+
 def _admit(renderer, lexed, flags, budget):
     """ADR-006 §1 admission before any legacy import: profile, holds,
     secrets (H-12 guard), lease. Returns (profile, passcode, lease)."""
     pre = _pre_args(lexed, list(lexed.argv))
     if pre is None:
         return None, None, None            # the legacy parser reports the usage error
-    _env_default(pre, "name", "KLI_KEYSTORE_NAME")
-    _env_default(pre, "base", "KLI_KEYSTORE_BASE")
+    static = apply_static_defaults(lexed.path, pre)     # W-17 G08: the leaf's own static default wins over the env
+    if "name" not in static:
+        _env_default(pre, "name", "KLI_KEYSTORE_NAME")
+    if "base" not in static:
+        _env_default(pre, "base", "KLI_KEYSTORE_BASE")
     profile = profile_for(lexed.path, pre)
     if profile.hold is not None:
         raise errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command",
@@ -542,23 +609,71 @@ def _admit(renderer, lexed, flags, budget):
     if profile.mode == "none":
         return profile, None, None
 
+    _refuse_unwired_sources(flags, pre, os.environ)
     for key, value in runtime_slot_values(flags.secret_flags).items():
         setattr(pre, key, value)
     passcode, warnings = resolve_passcode(pre, env=os.environ, budget=budget)
     for warning in warnings:
         renderer.diagnostic(f"{warning['code']}: {warning['message']}")
     interactive = not flags.non_interactive and sys.stdin.isatty()
-    guard_passcode_applicability(profile.name, profile.base, passcode_selected=passcode is not None,
-                                 creating=profile.mode == "create", interactive=interactive)
-    lease = acquire_lease(profile, budget=budget, lock_timeout=flags.lock_timeout)
-    if profile.rotation_guard:
-        # ADR-005 lines 243-244: revalidate after the move to the exclusive lease, before any writable access.
+    if lexed.path == ("init",):
+        # W-17 G16 / ADR-003:109-116,172 (advisor #1192): every Habery rejection lands after ks/db are
+        # written, so init's secret-combination conflicts are decided here, before any prompt, HIO start
+        # or writable open. Seed+aeid is the complete credential; a seed alone cannot authenticate.
+        nopasscode = bool(getattr(pre, "nopasscode", False))
+        seed, aeid = getattr(pre, "seed", None), getattr(pre, "aeid", None)
+        if nopasscode and passcode is not None:
+            raise errors.usage_error("INVALID_ARGUMENT", argument="--nopasscode",
+                                     message="--nopasscode conflicts with a selected passcode source")
+        if seed is not None and aeid is None:
+            raise errors.usage_error("INVALID_ARGUMENT", argument="--seed",
+                                     message="--seed requires an explicit --aeid")
+        if nopasscode and (seed is not None or aeid is not None):
+            raise errors.usage_error("INVALID_ARGUMENT", argument="--nopasscode",
+                                     message="--nopasscode conflicts with --aeid/--seed (an encrypted store)")
+        if seed is not None and passcode is not None:
+            raise errors.usage_error("INVALID_ARGUMENT", argument="--seed",
+                                     message="--seed conflicts with a passcode from any source")
+        if seed is None and not nopasscode and passcode is None and not interactive:
+            raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                  "an encrypted keystore needs a passcode and this invocation is not interactive",
+                                  argument="--passcode",
+                                  suggested_action="pass --passcode-file PATH or --passcode-fd N, set "
+                                                   "KLI_KEYSTORE_PASSCODE, or use --nopasscode")
+    seed_credential = lexed.path == ("init",) and getattr(pre, "seed", None) is not None
+
+    def guard():
+        from .services.storage import CloseFailed, cleanup_failed
         try:
-            _rotation_precheck(renderer, profile, getattr(pre, "alias", None))
-        except BaseException:
-            if lease is not None:
-                lease.release()
+            aeid = guard_passcode_applicability(profile.name, profile.base,
+                                                passcode_selected=passcode is not None or seed_credential,
+                                                creating=profile.mode == "create", interactive=interactive)
+        except CloseFailed:
+            raise _cleanup_failed(None) from None     # W-17 G06: a readonly check whose store did not close
+        except errors.KliError as error:
+            if cleanup_failed(error):
+                raise _cleanup_failed(error) from None
+            if seed_credential and error.code == "PASSPHRASE_NOT_APPLICABLE":
+                # Advisor #1206 (W-18/Q1): against an existing store with no aeid, a seed credential is
+                # refused under H-12 like a passcode (Habery would pin a matching aeid onto it). Against
+                # a store whose aeid is set it passes to Habery, which verifies it, as a passcode does
+                # (architect #1227: no blanket refusal beyond #1206).
+                raise _seed_on_existing_store() from None
             raise
+    guard()
+    lease = acquire_lease(profile, budget=budget, lock_timeout=flags.lock_timeout)
+    try:
+        if lease is not None:
+            # W-17 G13: the H12 observation made before the wait is stale once the exclusive lease is
+            # held (another process may have created or re-keyed the store meanwhile): revalidate.
+            guard()
+        if profile.rotation_guard:
+            # ADR-005 lines 243-244: revalidate after the move to the exclusive lease, before any writable access.
+            _rotation_precheck(renderer, profile, getattr(pre, "alias", None))
+    except BaseException:
+        if lease is not None:
+            lease.release()
+        raise
     from .common import existing
     existing.set_invocation_budget(budget)   # legacy prompts (existingHby/setupHby) share the budget
     return profile, passcode, lease
@@ -571,7 +686,8 @@ def _rotation_precheck(renderer, profile, alias):
     is INVALID_STATE (5). A leftover replay row only warns (H-5 pending).
     A group AID or an alias the store does not know is left to the handler."""
     from .common.errors import Category, KliError
-    from .services.storage import ReadSession, StoreMissing, StoreUnsupported, rotation_integrity
+    from .services.storage import (CloseFailed, ReadSession, StoreMissing, StoreUnsupported, cleanup_failed,
+                                   rotation_integrity)
     if not alias:
         return
     try:
@@ -586,10 +702,16 @@ def _rotation_precheck(renderer, profile, alias):
             integrity = rotation_integrity(ks, db, pre)
     except StoreMissing:
         return
+    except CloseFailed:
+        # W-17 G06: the readonly check completed but a store did not close: CLEANUP_FAILED / 1.
+        raise _cleanup_failed(None) from None
     except StoreUnsupported as unsupported:
-        raise KliError("KEYSTORE_UNREADABLE", Category.CONFLICT,
-                       "the keystore could not be read without writing; inspect it with the previous kli",
-                       resource_type="keystore") from None
+        error = KliError("KEYSTORE_UNREADABLE", Category.CONFLICT,
+                         "the keystore could not be read without writing; inspect it with the previous kli",
+                         resource_type="keystore")
+        if cleanup_failed(unsupported):
+            error = _cleanup_failed(error)       # W-17 G06: the reopen-close failure is not discarded
+        raise error from None
     if not integrity.checked:
         return
     if not integrity.digests_match:
@@ -609,73 +731,110 @@ def _check_prescan(profile, args):
     for attribute in ("name", "base"):
         expected = getattr(profile, attribute, None)
         actual = getattr(args, attribute, None)
-        if expected is not None and actual is not None and str(actual) != str(expected):
+        # W-17 G08: a store the legacy parser names that admission did not (or vice versa) is a
+        # mismatch too; an unexplained None is not agreement.
+        if str(actual or "") != str(expected or ""):
             raise errors.internal_error()
 
 
 def _dispatch_legacy(renderer, lexed, flags):
     """Human-mode legacy dispatch. Returns an exit code."""
-    lease = None
-    profile = passcode = None
     budget = start_budget(flags)   # here, so machine-mode guards import no scheduler
     from .common import existing
     outer_budget = existing.get_invocation_budget()   # restored on exit: a nested invocation never clears its caller's
+    gate = _InputGate(budget, bounded=flags.explicit_timeout, non_interactive=flags.non_interactive)
+    # W-15 E5 / ADR-005 (architect #1102): one flag-only observation spans admission (secrets, lease),
+    # the handler window, normalization/rendering and the lease release. SIGINT raises only while a
+    # gated read is in progress; everywhere else it marks the shared token. The input binding itself
+    # is scoped to the handler window below.
+    with _GatedSigintObserver(budget.cancel, gate):
+        return _dispatch_admitted(renderer, lexed, flags, budget, gate, existing, outer_budget)
+
+
+def _dispatch_admitted(renderer, lexed, flags, budget, gate, existing, outer_budget):
+    """Admission, the leaf, and the lease: the lease is released before the
+    result is rendered, so a release failure is part of the rendered result
+    (W-17 G02) and no pristine result can be invalidated afterwards."""
+    lease = None
+    release_failed = ()
     try:
-        if lexed.leaf is not None and not lexed.help:
-            profile, passcode, lease = _admit(renderer, lexed, flags, budget)
-
-        parser = _legacy_parser()
-        try:
-            args = parser.parse_args(list(lexed.argv))
-        except _ParseFailure as failure:
-            error = _classify_parse_failure(failure, public_flags(lexed.path))
-            renderer.diagnostic(failure.parser.format_usage().rstrip("\n"))
-            return renderer.error(error)
-        except SystemExit as leave:  # --help / --version
-            return 0 if leave.code in (0, None) else renderer.error(errors.usage_error("INVALID_ARGUMENT"))
-
-        if not hasattr(args, "handler"):
-            parser.print_help()
-            return 0
-
-        if profile is not None:
-            _check_prescan(profile, args)
-            if hasattr(args, "bran") and passcode is not None:
-                args.bran = passcode
-            if profile.notifier_based and profile.base:
-                warning = namespace_warning()
-                renderer.diagnostic(f"{warning['code']}: {warning['message']}")
-
-        if flags.explicit_timeout and budget.expired():
-            return renderer.error(errors.timeout_error())   # admission/input/lock consumed the budget
-        run = LegacyRun(budget, bounded=flags.explicit_timeout)
-        if profile is not None and profile.own_loop:
-            args._kli_witness_runner = run.runner      # W-16 choice A: the leaf's nested loop is ours
-        gate = _InputGate(budget, bounded=flags.explicit_timeout)
-        primary = None
-        late = None
-        with _GatedSigintObserver(budget.cancel, gate), gate:
-            try:
-                run.started = True        # W-16 d: legacy execution begins at handler invocation
-                doers = args.handler(args)
-                if run.outcome is None and run.raised is None:
-                    run.runner(doers, 0.0)
-            except (KeyboardInterrupt, errors.KliError, SystemExit, Exception) as exc:  # noqa: BLE001 - central boundary
-                if exc is run.raised:
-                    pass                      # the runner's own record decides (W-16 c): nothing escaped after it
-                elif isinstance(exc, KeyboardInterrupt):
-                    primary = errors.interrupted_error()
-                elif isinstance(exc, errors.KliError):
-                    primary = exc
-                else:
-                    _debug_diagnostics(renderer, exc)
-                    late = exc
-        result = _normalize_legacy(run, primary, late)
-        return renderer.error(result) if result is not None else 0
+        admitted = _admit_and_run(renderer, lexed, flags, budget, gate)
+        lease = admitted.pop("lease", None)
+        if lease is not None:
+            release_failed = lease.release()
+            lease = None
     finally:
         existing.set_invocation_budget(outer_budget)
-        if lease is not None:
+        if lease is not None:                    # only when _admit_and_run itself raised
             lease.release()
+    result = admitted.get("error")
+    if release_failed:
+        result = _normalize_legacy.cleanup_failed(result)
+    if result is not None:
+        return renderer.error(result)
+    return admitted.get("code", 0)
+
+
+def _admit_and_run(renderer, lexed, flags, budget, gate):
+    """Returns {"lease", "error", "code"}: the lease (if any) is always
+    handed back for the caller to release before rendering."""
+    out = {}
+    profile = passcode = None
+    if lexed.leaf is not None and not lexed.help:
+        profile, passcode, lease = _admit(renderer, lexed, flags, budget)
+        out["lease"] = lease
+
+    parser = _legacy_parser()
+    try:
+        args = parser.parse_args(list(lexed.argv))
+    except _ParseFailure as failure:
+        error = _classify_parse_failure(failure, public_flags(lexed.path))
+        renderer.diagnostic(failure.parser.format_usage().rstrip("\n"))
+        out["error"] = error
+        return out
+    except SystemExit as leave:  # --help / --version
+        if leave.code not in (0, None):
+            out["error"] = errors.usage_error("INVALID_ARGUMENT")
+        return out
+
+    if not hasattr(args, "handler"):
+        parser.print_help()
+        return out
+
+    if profile is not None:
+        _check_prescan(profile, args)
+        if hasattr(args, "bran") and passcode is not None:
+            args.bran = passcode
+        if profile.notifier_based and profile.base:
+            warning = namespace_warning()
+            renderer.diagnostic(f"{warning['code']}: {warning['message']}")
+
+    if flags.explicit_timeout and budget.expired():
+        out["error"] = errors.timeout_error()   # admission/input/lock consumed the budget
+        return out
+    run = LegacyRun(budget, bounded=flags.explicit_timeout)
+    if profile is not None and profile.own_loop:
+        args._kli_witness_runner = run.runner      # W-16 choice A: the leaf's nested loop is ours
+    primary = None
+    late = None
+    with gate:
+        try:
+            run.started = True        # W-16 d: legacy execution begins at handler invocation
+            doers = args.handler(args)
+            if run.outcome is None and run.raised is None:
+                run.runner(doers, 0.0)
+        except (KeyboardInterrupt, errors.KliError, SystemExit, Exception) as exc:  # noqa: BLE001 - central boundary
+            if exc is run.raised:
+                pass                      # the runner's own record decides (W-16 c): nothing escaped after it
+            elif isinstance(exc, KeyboardInterrupt):
+                primary = errors.interrupted_error()
+            elif isinstance(exc, errors.KliError):
+                primary = exc
+            else:
+                _debug_diagnostics(renderer, exc)
+                late = exc
+    out["error"] = _normalize_legacy(run, primary, late)
+    return out
 
 
 def main(argv=None):

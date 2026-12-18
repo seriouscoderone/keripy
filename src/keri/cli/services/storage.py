@@ -17,7 +17,7 @@ from dataclasses import dataclass
 
 import lmdb
 
-from ...core.coring import Diger
+from ...core.coring import Diger, Prefixer
 from ...kering import ConfigurationError, DatabaseError
 from ...app.keeping import riKey
 
@@ -55,40 +55,67 @@ class StorePath:
     alt: bool
 
 
+def _component(value, label, *, required):
+    """A store name/base is exactly one path component: no separators, no
+    '.'/'..', never absolute (W-17 G11: traversal is rejected, not resolved)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    if not value:
+        if required:
+            raise ValueError(f"{label} must be a nonempty path component")
+        return
+    seps = {os.sep} | ({os.altsep} if os.altsep else set())
+    if os.path.isabs(value) or any(sep in value for sep in seps) or value in (".", ".."):
+        raise ValueError(f"{label} must be a single relative path component")
+
+
+def canonical_path(path):
+    """Physical canonical form of a path (W-17 G10, architect #1161):
+    existing ancestors are resolved through symlinks, the missing tail keeps
+    its validated components, so one physical resource has one path and one
+    identity before and after it is created."""
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
 def _candidate(klas, head, tail, base, name):
-    return os.path.abspath(os.path.expanduser(os.path.join(head, tail, base, name)))
+    return canonical_path(os.path.join(head, tail, base, name))
 
 
-def _head_usable(head, tail):
-    """Mirror hio's remake decision without creating anything: the primary
-    head is used when the tail directory exists and is accessible, or when
-    the first missing ancestor can be created (its parent is writable)."""
-    probe = os.path.join(head, tail)
+def creatable(path):
+    """Would os.makedirs(path) succeed? See _creatable."""
+    return _creatable(path)
+
+
+def _creatable(path):
+    """Would os.makedirs(path) succeed? The nearest existing ancestor must
+    be a directory writable and searchable by us, and every ancestor below
+    it is created by makedirs itself (hio Filer.remake, advisor #1156)."""
+    probe = path
     while probe and not os.path.exists(probe):
         parent = os.path.dirname(probe)
         if parent == probe:
             return False
         probe = parent
-    return os.access(probe, os.F_OK | os.R_OK | os.W_OK | os.X_OK) and os.path.isdir(probe)
+    return os.path.isdir(probe) and os.access(probe, os.W_OK | os.X_OK)
 
 
 def resolve_store_path(klas, *, name, base=""):
-    """Resolve the directory hio would open for klas/base/name without
-    creating it: an existing primary path first, then an existing alternate
-    path, otherwise the primary if its head is usable, else the alternate."""
-    if not isinstance(name, str) or not name or os.path.isabs(name):
-        raise ValueError("name must be a nonempty relative path component")
-    if not isinstance(base, str) or os.path.isabs(base):
-        raise ValueError("base must be a relative path component or empty")
+    """Resolve the directory hio's Filer.remake would open for klas/base/name
+    without creating anything, so a readonly reader and the writable opener
+    agree (W-17 G12): an existing primary is kept only when it is readable
+    and writable; a missing primary is used when makedirs would succeed;
+    otherwise the alternate, whatever its state (hio uses an existing
+    alternate without any access check)."""
+    _component(name, "name", required=True)
+    _component(base, "base", required=False)
     primary = _candidate(klas, klas.HeadDirPath, klas.TailDirPath, base, name)
     alternate = _candidate(klas, klas.AltHeadDirPath, klas.AltTailDirPath, base, name)
     if os.path.exists(primary):
-        return StorePath(klas, name, base, primary, True, False)
-    if os.path.exists(alternate):
-        return StorePath(klas, name, base, alternate, True, True)
-    if _head_usable(klas.HeadDirPath, klas.TailDirPath):
+        if os.access(primary, os.F_OK | os.R_OK | os.W_OK):
+            return StorePath(klas, name, base, primary, True, False)
+    elif _creatable(primary):
         return StorePath(klas, name, base, primary, False, False)
-    return StorePath(klas, name, base, alternate, False, True)
+    return StorePath(klas, name, base, alternate, os.path.exists(alternate), True)
 
 
 def store_exists(klas, *, name, base=""):
@@ -129,6 +156,7 @@ class ReadSession:
             exc = StoreUnsupported(reason)
             if failure is not None:
                 exc.add_note("cleanup failed: the store did not close")
+                mark_cleanup_failed(exc)
             raise exc from None
         return store
 
@@ -146,9 +174,32 @@ class ReadSession:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, exc_type, exc, tb):
+        if exc is None:
+            self.close()
+            return False
+        try:
+            self.close()
+        except CloseFailed:
+            mark_cleanup_failed(exc)     # W-17 G06: the body's failure is kept; the close failure rides along
         return False
+
+
+def mark_cleanup_failed(exc):
+    """Attach cleanup evidence to an exception that is about to propagate
+    (W-17 G06): the primary failure is kept, and the normalizer at the
+    boundary reports cleanup=failed with the redacted warning. Notes are
+    for humans; this attribute is the result channel."""
+    try:
+        exc.kli_cleanup_failed = True
+    except AttributeError:
+        pass
+    return exc
+
+
+def cleanup_failed(exc):
+    """True when an adapter marked this exception with a cleanup failure."""
+    return bool(getattr(exc, "kli_cleanup_failed", False))
 
 
 def _quiet_close(store):
@@ -187,17 +238,25 @@ def rotation_integrity(ks, db, pre):
     state record position by position (equal length, pub[i] digests to
     n[i] under n[i]'s code), and report a leftover replay row at the next
     rotation index. Group AIDs are not applicable and unknown AIDs cannot be
-    checked: both report checked=False and never a pass."""
+    checked: both report checked=False and never a pass. An identifier that
+    cannot rotate at all (non-transferable prefix, or an accepted state with
+    no next-key digests: the read-only equivalent of Kever.transferable,
+    advisor W-17 Q5 #1125/#1139) is likewise not applicable, never a pass,
+    and raises nothing here: the library refuses the rotation itself. A
+    rotatable single controller with no stored key state is checked and
+    does not match (INVALID_STATE at the caller)."""
     state = db.states.get(keys=pre)
     if state is None:
         return Integrity(False, False, False)
     hab = db.habs.get(keys=(pre,))
     if hab is not None and getattr(hab, "mid", None):
         return Integrity(False, False, False)
-    sit = ks.sits.get(keys=pre)
     committed = list(state.n)
+    if not committed or not Prefixer(qb64=pre).transferable:
+        return Integrity(False, False, False)          # cannot rotate: not applicable
+    sit = ks.sits.get(keys=pre)
     if sit is None:
-        return Integrity(digests_match=not committed, residue=False, checked=True)
+        return Integrity(digests_match=False, residue=False, checked=True)
     pubs = list(sit.nxt.pubs)
     match = len(pubs) == len(committed)
     if match:

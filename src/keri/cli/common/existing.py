@@ -16,6 +16,7 @@ from ...db import Baser
 from keri.kering import Version
 from dataclasses import replace
 
+from ..services.storage import mark_cleanup_failed
 from .errors import PRISTINE_OBSERVATION, UNKNOWN_OBSERVATION, Category, KliError
 from .secrets import guard_passcode_applicability
 
@@ -118,6 +119,7 @@ def _open_habery(name, base, bran, cf, temp, version):
         failures = _close_stores(ks, db, conf)
         if failures:
             exc.add_note(f"cleanup failed: {len(failures)} store(s) did not close")
+            mark_cleanup_failed(exc)        # W-17 G06: evidence for the normalizer, not just a note
         raise
 
 
@@ -253,6 +255,7 @@ def existingHby(name, base="", bran=None):
         failures = _close_habery(hby)
         if failures:
             exc.add_note(f"cleanup failed: {len(failures)} store(s) did not close")
+            mark_cleanup_failed(exc)        # W-17 G06
         raise
     else:
         failures = _close_habery(hby)

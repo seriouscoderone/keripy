@@ -33,14 +33,40 @@ class RequiredArgumentError(KliError, ValueError):
     ValueError (checkRequiredArgs' previous contract) still handle."""
 
 
+_SECRET_FIELDS = frozenset({"bran", "passcode", "salt", "seed", "new"})
+
+
+def _secret_field(key):
+    """A config key that names a secret or a secret source (ADR-003:70-72):
+    passcode/bran/salt/seed/new, with any file/fd suffix, in snake, kebab
+    or camel spelling."""
+    if not isinstance(key, str):
+        return False
+    flat = key.replace("-", "_")
+    flat = "".join("_" + c.lower() if c.isupper() else c for c in flat).strip("_").lower()
+    base = flat
+    for suffix in ("_file", "_fd"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return base in _SECRET_FIELDS
+
+
 def _read_json(path, argument=None):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except FileNotFoundError:
         raise _not_found(argument) from None
     except (IsADirectoryError, PermissionError, UnicodeDecodeError, JSONDecodeError):
         raise _invalid(argument) from None
+    if isinstance(data, dict) and any(_secret_field(k) for k in data):
+        # W-17 G15 / ADR-003:70-72: secret-valued configuration is refused as such, never as a generic
+        # unknown field; the value is never echoed.
+        raise KliError("SECRET_CONFIG_FORBIDDEN", Category.USAGE,
+                       "configuration files may not carry secrets or secret sources", argument=argument,
+                       suggested_action="supply the secret through its flag, file, descriptor or environment "
+                                        "variable instead")
+    return data
 
 
 @dataclass

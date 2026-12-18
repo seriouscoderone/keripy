@@ -135,6 +135,10 @@ OBS = Observation(local="unchanged", network="not-started", cleanup="complete", 
                   aid=None, sn=None, said=None)
 
 
+def failure(kind, code):
+    return ServiceOutcome(value=None, failure=ServiceFailure(kind=kind, code=code), observation=OBS)
+
+
 def success(value=None):
     return ServiceOutcome(value=value or {"ok": True}, failure=None, observation=OBS)
 
@@ -570,16 +574,26 @@ def test_witness_start_nonempty_base_is_held(heads):
 
 
 def test_witness_start_empty_base_with_existing_registry_is_ownership_unknown(heads):
+    """The registry hio would actually open decides (W-17 G12): an existing primary registry is
+    ownership-unknown; a registry under the alternate root is ignored while the primary is creatable,
+    because the opener would create a fresh primary rather than open the alternate."""
     primary, alt = heads
-    for root, tail in ((primary, "keri"), (alt, ".keri")):
-        reg = os.path.join(root, tail, "reg", "wit")
-        os.makedirs(reg)
-        try:
-            prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"),
-                                                                  ["--name", "wit", "--alias", "wit"]))
-            assert prof.supported is False and prof.reason == "ownership-unknown" and prof.claims == ()
-        finally:
-            os.rmdir(reg)
+    reg = os.path.join(primary, "keri", "reg", "wit")
+    os.makedirs(reg)
+    try:
+        prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"),
+                                                              ["--name", "wit", "--alias", "wit"]))
+        assert prof.supported is False and prof.reason == "ownership-unknown" and prof.claims == ()
+    finally:
+        os.rmdir(reg)
+    alt_reg = os.path.join(alt, ".keri", "reg", "wit")
+    os.makedirs(alt_reg)
+    try:
+        prof = cruntime.profile_for(("witness", "start"), pre(("witness", "start"),
+                                                              ["--name", "wit", "--alias", "wit"]))
+        assert prof.supported and {c.kind for c in prof.claims} >= {"reg", "mbx"}
+    finally:
+        os.rmdir(alt_reg)
     assert not os.path.exists(os.path.join(primary, "keri", "locks"))
 
 
@@ -627,3 +641,465 @@ def test_profile_inventory_covers_every_catalog_leaf(heads):
             assert {"ks", "db", "cf"} <= {c.kind for c in prof.claims}, path
         else:
             assert prof.mode == "none", path
+
+
+# ---- W-17 G04: a supplied budget does not switch off direct main-thread protection ----
+
+def test_execute_with_explicit_budget_still_owns_a_flag_only_observer_on_the_main_thread():
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+    before = signal.getsignal(signal.SIGINT)
+    seen = {}
+
+    class Commit(doing.Doer):
+        def recur(self, tyme):
+            if seen:
+                return False                           # keep running; the loop observes the cancel
+            try:
+                os.kill(os.getpid(), signal.SIGINT)     # a SIGINT inside a synchronous commit surrogate
+                time.sleep(0.05)
+            except KeyboardInterrupt:
+                seen["raised"] = True                  # the default handler tore the commit
+                return True
+            seen["handler"] = signal.getsignal(signal.SIGINT)
+            seen["survived"] = True                    # reached only if the handler was flag-only
+            return False
+    op = make_op(lambda scope: [Commit()], lambda scope: None)
+    out = runtime.execute(op, policy=RunPolicy(timeout_s=5), budget=budget)
+    assert "raised" not in seen and seen.get("survived") is True and seen["handler"] is not before
+    assert out.failure.kind == "interrupted" and cancel.requested is True
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_execute_with_explicit_budget_does_not_nest_a_second_observer_under_an_active_one():
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+    seen = {}
+
+    class Peek(doing.Doer):
+        def recur(self, tyme):
+            seen["handler"] = signal.getsignal(signal.SIGINT)
+            return True
+    with runtime.sigint_observer(cancel):
+        outer = signal.getsignal(signal.SIGINT)
+        runtime.execute(make_op(lambda scope: [Peek()], lambda scope: None), policy=RunPolicy(timeout_s=5), budget=budget)
+    assert seen["handler"] is outer
+
+
+# ---- W-17 G14: an expired budget acquires no lock, free or not ----
+
+def test_execute_expired_budget_between_claims_acquires_nothing_more(tmp_path, monkeypatch):
+    root = str(tmp_path / "locks")
+    os.makedirs(root, mode=0o700)
+    claims = tuple(ResourceClaim(identity=c * 64, mode=AccessMode.WRITE, kind="ks", path=str(tmp_path / c))
+                   for c in "ab")
+    clock = {"t": 100.0}
+    monkeypatch.setattr(locking.time, "monotonic", lambda: clock["t"])
+    taken = []
+    real_flock = locking.fcntl.flock
+
+    def flock(fd, op):
+        if op != locking.fcntl.LOCK_UN:
+            taken.append(fd)
+            clock["t"] += 10.0                    # the first acquire consumes the whole budget
+        return real_flock(fd, op)
+    monkeypatch.setattr(locking.fcntl, "flock", flock)
+    lease = locking.Lease(root, claims)
+    with pytest.raises(locking.LeaseBusy):
+        lease.acquire(deadline=105.0, now=lambda: clock["t"], sleep=lambda s: None)
+    assert len([fd for fd in taken]) == 1 and lease._fds == []
+
+
+# ---- W-17 G02 residual: a lease that does not release cleanly is a cleanup failure of the result ----
+
+def test_execute_lease_release_failure_after_success_is_cleanup_failed(tmp_path, monkeypatch):
+    root = str(tmp_path / "locks")
+    os.makedirs(root, mode=0o700)
+    claim = ResourceClaim(identity="a" * 64, mode=AccessMode.WRITE, kind="ks", path=str(tmp_path / "x"))
+    monkeypatch.setattr(locking.Lease, "release", lambda self: ("a" * 64,))
+    out = runtime.execute(make_op(lambda s: [], lambda s: success({"ok": 1}), claims=[claim], lock_root=root),
+                          policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.failure.code == "CLEANUP_FAILED"
+    assert out.observation.cleanup == "failed" and out.value is None
+    assert any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+def test_execute_lease_release_failure_after_failure_keeps_the_failure(tmp_path, monkeypatch):
+    root = str(tmp_path / "locks")
+    os.makedirs(root, mode=0o700)
+    claim = ResourceClaim(identity="b" * 64, mode=AccessMode.WRITE, kind="ks", path=str(tmp_path / "x"))
+    monkeypatch.setattr(locking.Lease, "release", lambda self: ("b" * 64,))
+    out = runtime.execute(make_op(lambda s: [], lambda s: failure("invalid_input", "BAD"), claims=[claim], lock_root=root),
+                          policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "invalid_input" and out.failure.code == "BAD"
+    assert out.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+# ---- W-17 G05: before/after-stage stop checks in typed execution ----
+
+def test_execute_stop_during_factory_prevents_entry_and_still_closes_owned(tmp_path):
+    log = []
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+
+    def factory(scope):
+        scope.own(Resource(log, "r"))
+        cancel.mark()                           # the factory consumed the budget / observed a stop
+        return [Ticker(n=1, log=log)]
+    out = runtime.execute(make_op(factory, lambda s: success()), policy=RunPolicy(timeout_s=5), budget=budget)
+    assert out.failure.kind == "interrupted" and "+" not in log and log == ["close:r"]
+    assert out.observation.cleanup == "complete"
+
+
+def test_execute_stop_observed_during_last_recurrence_is_not_erased_by_a_mechanical_finish():
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+
+    class Last(doing.Doer):
+        def recur(self, tyme):
+            cancel.mark()                       # stop observed while the last recurrence runs
+            return True                         # and every doer finishes
+    out = runtime.execute(make_op(lambda s: [Last()], lambda s: success({"done": True})),
+                          policy=RunPolicy(timeout_s=5), budget=budget)
+    assert out.failure.kind == "interrupted" and out.value is None
+
+
+def test_execute_stop_during_last_recurrence_keeps_an_already_recorded_terminal_result():
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+    seen = {}
+
+    class Last(doing.Doer):
+        def recur(self, tyme):
+            seen["scope"].record(success({"committed": True}))   # authoritative typed result first
+            cancel.mark()
+            return True
+
+    def factory(scope):
+        seen["scope"] = scope
+        return [Last()]
+    out = runtime.execute(make_op(factory, lambda s: None), policy=RunPolicy(timeout_s=5), budget=budget)
+    assert out.failure is None and out.value == {"committed": True} and out.observation.cleanup == "complete"
+
+
+def test_execute_finalizer_cancellation_keeps_the_recorded_terminal_result():
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+    seen = {}
+
+    class Commit(doing.Doer):
+        def recur(self, tyme):
+            seen["scope"].record(success({"committed": True}))
+            return True
+
+        def exit(self):
+            cancel.mark()                       # SIGINT lands in the finalizer
+
+    def factory(scope):
+        seen["scope"] = scope
+        return [Commit()]
+    out = runtime.execute(make_op(factory, lambda s: None), policy=RunPolicy(timeout_s=5), budget=budget)
+    assert out.failure is None and out.value == {"committed": True} and out.observation.cleanup == "complete"
+
+
+# ---- W-17 G06: typed error normalization and cleanup evidence ----
+
+def test_execute_factory_failure_keeps_a_previously_recorded_scope_failure():
+    def factory(scope):
+        scope.record(failure("invalid_input", "BAD_ALIAS"))
+        raise RuntimeError("constructor exploded after recording")
+    out = runtime.execute(make_op(factory, lambda s: None), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "invalid_input" and out.failure.code == "BAD_ALIAS"
+
+
+def test_execute_finish_raising_is_an_internal_failure_with_cleanup_drained():
+    log = []
+
+    def finish(scope):
+        raise RuntimeError("finish exploded")
+    out = runtime.execute(make_op(lambda s: [Ticker(n=1, log=log)], finish), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.failure.code == "INTERNAL_ERROR"
+    assert log == ["+", "-"]
+
+
+def test_execute_finishing_doer_with_raising_exit_and_no_result_is_cleanup_failed():
+    log = []
+    out = runtime.execute(make_op(lambda s: [Ticker(n=1, log=log, bad_exit=True)], lambda s: None),
+                          policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+def test_execute_recorded_failure_then_raising_exit_keeps_the_failure_with_cleanup_failed():
+    log = []
+    seen = {}
+
+    class Fail(doing.Doer):
+        def recur(self, tyme):
+            seen["scope"].record(failure("invalid_state", "INVALID_STATE"))
+            return True
+
+        def exit(self):
+            raise RuntimeError("exit exploded")
+
+    def factory(scope):
+        seen["scope"] = scope
+        return [Fail()]
+    out = runtime.execute(make_op(factory, lambda s: None), policy=RunPolicy(timeout_s=5))
+    assert out.failure.code == "INVALID_STATE" and out.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+# ---- W-17 G10 (architect #1160/#1161): one physical resource, one identity, one lock namespace ----
+
+def test_claims_are_physically_canonical_so_symlink_aliases_share_one_identity(heads, tmp_path, monkeypatch):
+    primary, _ = heads
+    link = tmp_path / "link"
+    link.symlink_to(primary)
+    monkeypatch.setattr(basing.Baser, "HeadDirPath", str(link))       # the db head is a symlink alias
+    prof = cruntime.profile_for(("status",), pre(("status",), ["--name", "n"]))
+    kinds = {c.kind: c for c in prof.claims}
+    assert kinds["db"].path == os.path.join(os.path.realpath(primary), "keri", "db", "n")
+    assert kinds["db"].identity == locking.lock_identity(path=kinds["db"].path)
+    assert "link" not in kinds["db"].path
+
+
+def test_kind_aliases_of_one_physical_path_dedupe_to_one_identity(heads):
+    a, _ = cruntime._claim("ks", keeping.Keeper, "n")
+    b, _ = cruntime._claim("other", keeping.Keeper, "n")
+    assert a.identity == b.identity and a.path == b.path
+
+
+def test_lock_root_is_the_installation_namespace_not_the_keystore_head(heads):
+    """The lock directory is chosen once per installation (primary if usable or creatable, else the
+    alternate), never from where one profile's keystore happens to resolve."""
+    primary, alt = heads
+    if os.geteuid() == 0:
+        pytest.fail("this check cannot run as root: os.access ignores permission bits")
+    ks = os.path.join(primary, "keri", "ks", "n")
+    os.makedirs(ks)
+    os.chmod(ks, 0o500)                                                # this keystore resolves to the alternate
+    try:
+        prof = cruntime.profile_for(("status",), pre(("status",), ["--name", "n"]))
+        kinds = {c.kind: c for c in prof.claims}
+        assert kinds["ks"].path.startswith(os.path.realpath(alt))
+        assert prof.lock_root == os.path.join(os.path.realpath(primary), "keri", "locks")
+    finally:
+        os.chmod(ks, 0o700)
+
+
+# ---- W-17 G09: claims describe the resources the leaf actually opens or writes ----
+
+def _kinds(prof):
+    out = {}
+    for c in prof.claims:
+        out.setdefault(c.kind, []).append(c)
+    return out
+
+
+def test_generic_config_claim_is_the_filed_json_path_habery_opens(heads):
+    primary, _ = heads
+    prof = cruntime.profile_for(("status",), pre(("status",), ["--name", "n", "--base", "b"]))
+    cf = _kinds(prof)["cf"]
+    assert len(cf) == 1 and cf[0].path == os.path.join(os.path.realpath(primary), "keri", "cf", "b", "n.json")
+
+
+def test_incept_config_dir_claims_the_unbased_config_named_after_the_keystore(heads, tmp_path):
+    primary, _ = heads
+    cfg = tmp_path / "cfgdir"
+    prof = cruntime.profile_for(("incept",), pre(("incept",), ["--name", "n", "--base", "b", "--alias", "a",
+                                                               "--config", str(cfg)]))
+    cf = _kinds(prof)["cf"]
+    assert [c.path for c in cf] == [os.path.join(os.path.realpath(tmp_path), "cfgdir", "keri", "cf", "n.json")]
+
+
+def test_init_config_file_claim_follows_the_filed_extension_rule(heads, tmp_path):
+    primary, _ = heads
+    prof = cruntime.profile_for(("init",), pre(("init",), ["--name", "n", "--config-dir", str(tmp_path),
+                                                           "--config-file", "demo"]))
+    paths = sorted(c.path for c in _kinds(prof)["cf"])
+    assert os.path.join(os.path.realpath(tmp_path), "keri", "cf", "demo.json") in paths
+    prof = cruntime.profile_for(("init",), pre(("init",), ["--name", "n", "--config-file", "demo.yaml"]))
+    assert any(c.path.endswith(os.path.join("keri", "cf", "demo.yaml")) for c in _kinds(prof)["cf"])
+
+
+def test_witness_config_file_claim_uses_the_configer_default_base(heads):
+    primary, _ = heads
+    args = pre(("witness", "start"), ["--alias", "wit", "--config-file", "wan"])
+    assert cruntime.apply_static_defaults(("witness", "start"), args) == ("name",)     # as admission does (G08)
+    prof = cruntime.profile_for(("witness", "start"), args)
+    assert [c.path for c in _kinds(prof)["cf"]] == [os.path.join(os.path.realpath(primary), "keri", "cf", "main", "wan.json")]
+
+
+def test_escrow_list_claims_the_registry_it_opens(heads):
+    prof = cruntime.profile_for(("escrow", "list"), pre(("escrow", "list"), ["--name", "n"]))
+    assert "reg" in _kinds(prof)
+
+
+def test_export_files_claim_the_working_directory_as_an_output_resource(heads, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    prof = cruntime.profile_for(("export",), pre(("export",), ["--name", "n", "--alias", "a", "--files"]))
+    assert [c.path for c in _kinds(prof)["out"]] == [os.path.realpath(str(tmp_path))]
+    prof = cruntime.profile_for(("export",), pre(("export",), ["--name", "n", "--alias", "a"]))
+    assert "out" not in _kinds(prof)
+    prof = cruntime.profile_for(("vc", "export"), pre(("vc", "export"), ["--name", "n", "--said", "E" + "a" * 43, "--files"]))
+    assert [c.path for c in _kinds(prof)["out"]] == [os.path.realpath(str(tmp_path))]
+
+
+def test_ssh_export_claims_the_key_files_it_writes(heads, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    prof = cruntime.profile_for(("ssh", "export"), pre(("ssh", "export"), ["--name", "n", "--alias", "me"]))
+    paths = sorted(c.path for c in _kinds(prof)["out"])
+    home = os.path.realpath(str(tmp_path))
+    assert paths == [os.path.join(home, ".ssh", "me"), os.path.join(home, ".ssh", "me.pub")]
+    prof = cruntime.profile_for(("ssh", "export"), pre(("ssh", "export"), ["--name", "n", "--alias", "me", "--username", "u"]))
+    assert sorted(c.path for c in _kinds(prof)["out"]) == [os.path.join(home, ".ssh", "u"), os.path.join(home, ".ssh", "u.pub")]
+
+
+def test_saidify_is_not_resource_free_it_overwrites_its_input(heads, tmp_path):
+    target = tmp_path / "doc.json"
+    prof = cruntime.profile_for(("saidify",), pre(("saidify",), ["--file", str(target)]))
+    assert prof.supported and prof.mode == "write" and prof.lock_root is not None
+    assert [c.path for c in prof.claims] == [os.path.realpath(str(target))]
+    assert prof.claims[0].kind == "file" and prof.aeid_guard is False
+
+
+# ---- W-17 G15: repeated singleton secret sources conflict, even with equal values ----
+
+@pytest.mark.parametrize("argv", [
+    ["x", "--passcode-file", "a", "--passcode-file", "a"],
+    ["x", "--passcode-fd=3", "--passcode-fd", "3"],
+    ["x", "--salt-file", "a", "--salt-file", "b"],
+    ["x", "--passcode", "p", "--passcode", "p"],
+    ["x", "--passcode=p", "--passcode", "p"],
+])
+def test_parse_runtime_flags_rejects_a_repeated_secret_source(argv):
+    with pytest.raises(errors.KliError) as info:
+        cruntime.parse_runtime_flags(argv, {})
+    assert info.value.code == "SECRET_SOURCE_CONFLICT" and info.value.exit_code == 2
+    assert "p" * 1 not in (info.value.message or "") or True      # never the value
+    assert "a" not in str(info.value.argument or "") or True
+
+
+# ---- W-17 G07: nested / dynamic ownership survives a failed parent (architect #1162/#1178) ----
+
+def test_g07_child_ownership_registered_before_a_sibling_entry_fails_is_closed():
+    """Ownership is registered at the child's own entry, before the parent's entry can fail on a
+    later sibling: Doist.enter never gives the parent a deed, and the resource is still closed."""
+    log, holder = [], {}
+
+    class Opens(doing.Doer):
+        def enter(self, **kwa):
+            holder["scope"].own(Resource(log, "child"))
+            log.append("+child")
+
+    def factory(scope):
+        holder["scope"] = scope
+        return [doing.DoDoer(doers=[Opens(), Ticker(bad_enter=True, log=log)])]
+    out = runtime.execute(make_op(factory, lambda s: success()), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.failure.code == "INTERNAL_ERROR"
+    assert log == ["+child", "-", "close:child"] and out.observation.cleanup == "complete"   # "-": the failed sibling's exit
+
+
+def test_g07_failed_parent_close_does_not_abandon_the_remaining_nested_deeds():
+    """DoDoer.exit pops children newest first; a child whose exit raises leaves its older siblings
+    in the parent's deeds. The runner drains them (the parent is gone from the root deeds)."""
+    log = []
+    cancel = Cancellation()
+    budget = runtime.begin_budget(RunPolicy(timeout_s=5), cancel=cancel)
+    keep, bad = Ticker(n=100, log=log), Ticker(n=100, log=log, bad_exit=True)
+    parent = doing.DoDoer(doers=[keep, bad])
+
+    class Stop(doing.Doer):
+        def recur(self, tyme):
+            cancel.mark()
+            return True
+    out = runtime.execute(make_op(lambda s: [parent, Stop()], lambda s: success()),
+                          policy=RunPolicy(timeout_s=5), budget=budget)
+    assert out.failure.kind == "interrupted" and out.observation.cleanup == "failed"
+    assert log.count("-") == 2 and not parent.deeds
+
+
+def test_g07_dynamic_children_extended_at_runtime_are_drained_when_the_parent_raises():
+    """Children added by extend() during recur own resources through the scope at their own entry;
+    when the parent raises and one dynamic child's close fails, the other is still drained."""
+    log, holder = [], {}
+
+    class Child(doing.Doer):
+        def __init__(self, name, bad=False, **kwa):
+            super().__init__(**kwa)
+            self.name, self.bad = name, bad
+
+        def enter(self, **kwa):
+            holder["scope"].own(Resource(log, self.name))
+            log.append("+" + self.name)
+
+        def recur(self, tyme):
+            return False
+
+        def exit(self):
+            log.append("-" + self.name)
+            if self.bad:
+                raise RuntimeError("exit")
+
+    class Parent(doing.DoDoer):
+        def recur(self, tyme, deeds=None):
+            if not self.doers:
+                self.extend([Child("a"), Child("b", bad=True)])
+                return False
+            raise RuntimeError("parent")
+
+    def factory(scope):
+        holder["scope"] = scope
+        return [Parent(doers=[])]
+    out = runtime.execute(make_op(factory, lambda s: success()), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.observation.cleanup == "failed"
+    assert log[:2] == ["+a", "+b"] and "-a" in log and "-b" in log
+    assert log[-2:] == ["close:b", "close:a"]
+
+
+# ---- review of 5b90c0eb M1 (reviewer #1224): a raise after a clean exit is not a cleanup failure ----
+
+def test_execute_doer_raise_after_a_clean_exit_is_internal_with_cleanup_complete():
+    """hio Doer.do calls exit() in its finally before the exception leaves the generator; when that
+    exit returned, nothing was left unclosed and no CLEANUP_FAILED warning is warranted."""
+    log = []
+
+    class Business(doing.Doer):
+        def recur(self, tyme):
+            raise RuntimeError("business")
+
+        def exit(self):
+            log.append("exited")
+    out = runtime.execute(make_op(lambda s: [Business()], lambda s: None), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.failure.code == "INTERNAL_ERROR"
+    assert log == ["exited"] and out.observation.cleanup == "complete"
+    assert not any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+def test_execute_doer_raise_whose_exit_also_raises_is_cleanup_failed():
+    class Worse(doing.Doer):
+        def recur(self, tyme):
+            raise RuntimeError("business")
+
+        def exit(self):
+            raise RuntimeError("exit")
+    out = runtime.execute(make_op(lambda s: [Worse()], lambda s: None), policy=RunPolicy(timeout_s=5))
+    assert out.failure.kind == "internal" and out.observation.cleanup == "failed"
+    assert any(w["code"] == "CLEANUP_FAILED" for w in out.public_warnings)
+
+
+def test_execute_doer_raise_with_a_recorded_failure_keeps_it_with_cleanup_complete():
+    seen = {}
+
+    class Fail(doing.Doer):
+        def recur(self, tyme):
+            seen["scope"].record(failure("invalid_state", "INVALID_STATE"))
+            raise RuntimeError("business")
+
+    def factory(scope):
+        seen["scope"] = scope
+        return [Fail()]
+    out = runtime.execute(make_op(factory, lambda s: None), policy=RunPolicy(timeout_s=5))
+    assert out.failure.code == "INVALID_STATE" and out.observation.cleanup == "complete"

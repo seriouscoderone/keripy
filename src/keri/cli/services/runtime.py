@@ -44,6 +44,15 @@ def _is_main_thread():
     return threading.current_thread() is threading.main_thread()
 
 
+_ACTIVE_OBSERVERS = 0           # main-thread observers currently installed by this module
+
+
+def observer_active():
+    """True while a main-thread SIGINT observer from this module is
+    installed (W-17 G04: execute() infers nothing from budget presence)."""
+    return _ACTIVE_OBSERVERS > 0
+
+
 @contextmanager
 def _observer(cancel, raise_interrupt):
     if not isinstance(cancel, Cancellation):
@@ -56,10 +65,13 @@ def _observer(cancel, raise_interrupt):
         cancel.mark()
         if raise_interrupt:
             raise KeyboardInterrupt
+    global _ACTIVE_OBSERVERS
     previous = signal.signal(signal.SIGINT, handler)
+    _ACTIVE_OBSERVERS += 1
     try:
         yield cancel
     finally:
+        _ACTIVE_OBSERVERS -= 1
         signal.signal(signal.SIGINT, previous)
 
 
@@ -122,16 +134,22 @@ def _failure(kind, code, observation=_UNKNOWN, **details):
                           observation=observation)
 
 
+_CLEANUP_WARNING = {"code": "CLEANUP_FAILED", "message": "a resource did not close cleanly; inspect before retrying"}
+
+
 def _with_cleanup_failed(outcome):
     """Normalize a cleanup failure: a recorded success becomes an internal
     CLEANUP_FAILED failure that keeps its observed effects; a recorded
     failure keeps its kind/code with cleanup marked failed."""
     observation = replace(outcome.observation, cleanup="failed")
+    warnings = tuple(outcome.public_warnings)
+    if not any(w["code"] == "CLEANUP_FAILED" for w in warnings):
+        warnings += (_CLEANUP_WARNING,)             # W-17 G06: the redacted warning always rides along
     if outcome.failure is None:
         return ServiceOutcome(value=None,
                               failure=ServiceFailure(kind="internal", code="CLEANUP_FAILED"),
-                              observation=observation, public_warnings=outcome.public_warnings)
-    return replace(outcome, observation=observation)
+                              observation=observation, public_warnings=warnings)
+    return replace(outcome, observation=observation, public_warnings=warnings)
 
 
 def execute(operation, *, policy, budget=None):
@@ -144,7 +162,10 @@ def execute(operation, *, policy, budget=None):
         raise TypeError("operation must be an Operation")
     if not isinstance(policy, RunPolicy):
         raise TypeError("policy must be a RunPolicy")
-    own_observer = budget is None and _is_main_thread()
+    # W-17 G04: a supplied budget does not establish that an observer exists. On the
+    # main thread the flag-only observer is owned here unless one of ours is already
+    # installed; workers install nothing and use their own token.
+    own_observer = _is_main_thread() and not observer_active()
     if budget is None:
         budget = begin_budget(policy)
     elif not isinstance(budget, ExecutionBudget):
@@ -191,11 +212,17 @@ def _execute(operation, policy, budget):
         except LeaseUnsafe:
             return _failure("authentication", "LOCK_UNSAFE", _PRISTINE)
     scope = ExecutionScope(budget, policy, lease)
+    release_failed = ()
     try:
-        return _run(operation, scope)
+        outcome = _run(operation, scope)
     finally:
         if lease is not None:
-            lease.release()
+            release_failed = lease.release()
+    if release_failed:
+        # W-17 G02: the lease is finalized before the result is decided; a descriptor
+        # that did not unlock/close cleanly is a cleanup failure of this result.
+        outcome = _with_cleanup_failed(outcome)
+    return outcome
 
 
 def _run(operation, scope):
@@ -211,17 +238,32 @@ def _run(operation, scope):
         else:
             try:
                 doist.doers = list(operation.factory(scope))
-                doist.enter()           # inside the try: a failing later enter leaves earlier doers running
-            except Exception:  # noqa: BLE001 - constructor/entry failure is an internal failure
-                outcome = _failure("internal", "INTERNAL_ERROR")
+            except Exception:  # noqa: BLE001 - constructor failure is an internal failure
+                outcome = scope.outcome or _failure("internal", "INTERNAL_ERROR")   # W-17 G06: a recorded failure stays
             else:
-                outcome = _loop(operation, scope, doist)
+                # W-17 G05: a stop observed while the factory ran (it may have consumed the
+                # deadline or seen the cancel) prevents any entry work; what the factory
+                # already owns is closed below.
+                if scope.outcome is not None:
+                    outcome = scope.outcome
+                elif budget.cancel.requested:
+                    outcome = _failure("interrupted", "INTERRUPTED")
+                elif budget.expired():
+                    outcome = _failure("deadline", "OPERATION_TIMEOUT")
+                else:
+                    try:
+                        doist.enter()   # inside the try: a failing later enter leaves earlier doers running
+                    except Exception:  # noqa: BLE001 - entry failure is an internal failure
+                        outcome = scope.outcome or _failure("internal", "INTERNAL_ERROR")
+                    else:
+                        outcome = _loop(operation, scope, doist)
     finally:
         while doist.deeds:
             try:
                 doist.exit()
             except Exception as ex:  # noqa: BLE001 - keep draining
                 cleanup_errors.append(ex)
+        cleanup_errors.extend(drain_nested(doist.doers))
         cleanup_errors.extend(scope._close_owned())
     if outcome is None:
         outcome = _failure("internal", "NO_TERMINAL_RESULT")
@@ -229,10 +271,55 @@ def _run(operation, scope):
         return _with_cleanup_failed(outcome)
     if outcome.observation.cleanup == "unknown":
         # The runner drained its root scheduler and closed every owned
-        # resource without error. This covers the owned tree only; children
-        # a nested DoDoer abandoned are outside this claim (W-3/Q2).
+        # resource without error (nested deeds are drained with their
+        # parents by Doist.exit; W-17 G07).
         outcome = replace(outcome, observation=replace(outcome.observation, cleanup="complete"))
     return outcome
+
+
+_CLOSE_PHASES = frozenset({"exit", "cease", "abort"})
+
+
+def _raised_during_close(exc):
+    """True when the exception escaped from a doer close phase (hio exit/cease/abort
+    hooks) rather than from its recur: the traceback then holds such a frame."""
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name in _CLOSE_PHASES:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def drain_nested(doers, _seen=None):
+    """Close the deeds a parent DoDoer left behind (W-17 G07). Doist.exit only
+    drains root deeds; a child whose close raised abandons its older siblings
+    inside DoDoer.exit, and a parent that raised was popped by Doist.recur, so
+    it is no longer in the root deeds at all. Walks the doer tree (dynamic
+    children extended at runtime included), closes every remaining nested
+    deed, and returns the exceptions raised while doing so."""
+    errors = []
+    seen = _seen if _seen is not None else set()
+    for doer in list(doers or ()):
+        if id(doer) in seen or not isinstance(doer, doing.DoDoer):
+            continue
+        seen.add(id(doer))
+        while doer.deeds:
+            try:
+                doer.exit()            # pops and closes its remaining deeds newest first
+            except Exception as ex:  # noqa: BLE001 - keep draining the rest
+                errors.append(ex)
+        errors.extend(drain_nested(doer.doers, seen))
+    return errors
+
+
+def _finish(operation, scope):
+    """Call the operation's finish; a raise there is an internal failure of
+    the operation, never an escape from execute() (W-17 G06)."""
+    try:
+        return operation.finish(scope)
+    except Exception:  # noqa: BLE001 - normalized at the boundary
+        return _failure("internal", "INTERNAL_ERROR")
 
 
 def _loop(operation, scope, doist):
@@ -246,26 +333,33 @@ def _loop(operation, scope, doist):
         started = time.monotonic()
         try:
             doist.recur()
-        except Exception:  # noqa: BLE001 - a doer raised (its own exit included)
-            result = operation.finish(scope)
+        except Exception as raised:  # noqa: BLE001 - a doer raised (its own exit included)
+            # Review of 5b90c0eb M1 (reviewer #1224, advisor #1228): hio Doer.do runs exit() in its
+            # finally before the exception leaves the generator, so a business raise after a clean exit
+            # left nothing unclosed. Cleanup is failed only when the escaping exception came out of a
+            # close phase (an exit/cease/abort frame: the raiser's own, or a nested child's close that
+            # stopped a DoDoer's exit part-way; the rest of that parent is drained by drain_nested).
+            result = _finish(operation, scope)
             if result is not None:
                 scope.record(result)
-                return _with_cleanup_failed(scope.outcome)
-            return scope.outcome or _failure("internal", "INTERNAL_ERROR")
+            outcome = scope.outcome or _failure("internal", "INTERNAL_ERROR")
+            return _with_cleanup_failed(outcome) if _raised_during_close(raised) else outcome
         passes += 1
-        result = operation.finish(scope)
+        # W-17 G05: an already recorded terminal result is authoritative; otherwise a stop
+        # observed during this recurrence cannot be erased by a mechanical completion.
+        if scope.outcome is not None:
+            return scope.outcome
+        if budget.cancel.requested:
+            return _failure("interrupted", "INTERRUPTED")
+        if budget.expired():
+            return _failure("deadline", "OPERATION_TIMEOUT")
+        result = _finish(operation, scope)
         if result is not None:
             scope.record(result)
-            return scope.outcome
-        if scope.outcome is not None:
             return scope.outcome
         if scope.policy.once:
             return _failure("pending", "OPERATION_PENDING")
         if not doist.deeds:
             return _failure("internal", "NO_TERMINAL_RESULT")
-        if budget.cancel.requested:
-            return _failure("interrupted", "INTERRUPTED")
         remaining = budget.remaining()
-        if remaining <= 0:
-            return _failure("deadline", "OPERATION_TIMEOUT")
         time.sleep(max(0.0, min(TOCK - (time.monotonic() - started), remaining)))
