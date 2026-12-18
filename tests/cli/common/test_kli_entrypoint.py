@@ -67,9 +67,27 @@ def _installed_upgraded_paths():
     return sorted(" ".join(json.loads(text)["path"]) for _, text in cat.sidecars())
 
 
+def _installed_sidecar_docs():
+    return {" ".join(json.loads(text)["path"]): json.loads(text) for _, text in cat.sidecars()}
+
+
+# W-27 (architect #1498/#1499): the legacy-runtime fixture is root `rename`, a baseline
+# leaf that stays legacy through Phase 2-3. Every test that runs it patches the handler
+# first (`_patch_legacy_handler`); the real rename never executes here.
+LEGACY = "rename"
+LEGACY_MODULE = "keri.cli.commands." + LEGACY
+
+
+def _legacy(*extra, name="x"):
+    """argv for the legacy fixture: `rename --name <name> --alias old new [extra...]`."""
+    return [LEGACY, "--name", name, "--alias", "old", "new", *extra]
+
+
 def test_catalog_is_the_97_baseline_leaves_plus_installed_sidecars_sorted_and_unique():
     upgraded = _installed_upgraded_paths()
-    assert upgraded == ['capabilities', 'schema'], "production ships exactly the two discovery sidecars"
+    assert upgraded == sorted(set(upgraded)) and {"capabilities", "schema"} <= set(upgraded)
+    assert LEGACY not in upgraded, "the legacy-runtime fixture must stay a legacy leaf"
+    assert set(upgraded) - set(BASELINE_PATHS) <= {"capabilities", "schema"}, "new leaves arrive only as discovery sidecars"
     descriptors = cat.catalog()
     paths = [" ".join(d["path"]) for d in descriptors]
     assert len(paths) == len(set(paths)) == len(set(BASELINE_PATHS) | set(upgraded))
@@ -101,23 +119,41 @@ def test_every_descriptor_validates_and_non_sidecar_entries_stay_legacy():
 
 def test_effects_are_a_conservative_union_consistent_with_mutability():
     by_path = {" ".join(d["path"]): d for d in cat.catalog()}
+    sidecar = _installed_sidecar_docs()
+    # W-27 (architect #1533): an upgraded path declares its own mutability/effects in its
+    # sidecar and the compiled catalog must carry them unchanged (catalog fidelity).
+    for name, doc in sidecar.items():
+        assert by_path[name]["status"] == "upgraded", name
+        assert by_path[name]["mutability"] == doc["mutability"], name
+        assert by_path[name]["effects"] == doc["effects"], name
+
+    def seed(name, mutability, effects=None):
+        """Seed-derived expectation for a path that has no sidecar (legacy entry)."""
+        if name in sidecar:
+            return
+        assert by_path[name]["status"] == "legacy", name
+        assert by_path[name]["mutability"] == mutability, name
+        if effects is not None:
+            assert set(by_path[name]["effects"]) == set(effects), name
+
     # architect ruling #280 / advisor #269: store-opening legacy reads disclose local-write
-    assert by_path["status"]["mutability"] == "local-write"
-    assert by_path["saidify"]["mutability"] == "local-write"  # truncates --file in place (#304)
+    seed("status", "local-write", {"read", "local-write"})
+    seed(LEGACY, "local-write", {"read", "local-write"})
+    seed("saidify", "local-write")  # truncates --file in place (#304)
     # reviewer M1: demo runs three group incepts (stores, group KEL, send); witnesses makeHab a KEL
-    assert by_path["multisig demo"]["mutability"] == "network-coord"
-    assert set(by_path["multisig demo"]["effects"]) == {"read", "local-write", "kel-irreversible", "network-coord"}
+    seed("multisig demo", "network-coord", {"read", "local-write", "kel-irreversible", "network-coord"})
     for name in ("witness demo", "witness start"):
-        assert by_path[name]["mutability"] == "network-coord" and "kel-irreversible" in by_path[name]["effects"], name
-    assert set(by_path["status"]["effects"]) == {"read", "local-write"}
+        seed(name, "network-coord")
+        assert "kel-irreversible" in by_path[name]["effects"], name
     # pure non-store reads stay read-only
     for name in ("time", "nonce", "salt", "passcode generate", "challenge generate"):
-        assert by_path[name]["mutability"] == "read" and by_path[name]["effects"] == ["read"]
+        seed(name, "read", {"read"})
     # the nine evidenced leaves carry network-coord
     for name in ("vc list", "ipex list", "kevers", "vc registry status", "ends add", "location add",
                  "mailbox add", "contacts add", "watcher add"):
-        assert "network-coord" in by_path[name]["effects"], name
-        assert by_path[name]["mutability"] == "network-coord"
+        seed(name, "network-coord")
+        if name not in sidecar:
+            assert "network-coord" in by_path[name]["effects"], name
     # irreversible KEL/TEL mutations are disclosed
     assert "kel-irreversible" in by_path["rotate"]["effects"]
     assert "kel-irreversible" in by_path["rollback"]["effects"]
@@ -137,13 +173,14 @@ def test_effects_are_a_conservative_union_consistent_with_mutability():
 
 
 def test_keystore_parameters_expose_env_names_and_secret_flags_only_as_metadata():
-    d = cat.describe(("status",))
+    d = cat.describe((LEGACY,))
+    assert d["status"] == "legacy"
     params = {p["name"]: p for p in d["parameters"]}
     assert params["name"]["flags"] == ["--name", "-n"] and params["name"]["env"] == ["KLI_KEYSTORE_NAME"]
     assert params["base"]["env"] == ["KLI_KEYSTORE_BASE"]
     assert params["passcode"]["flags"] == ["--passcode", "-p"] and params["passcode"]["secret"] is True
     assert params["passcode"]["env"] == ["KLI_KEYSTORE_PASSCODE"]
-    assert params["verbose"]["arity"] == "0" and params["alias"]["arity"] == "1"
+    assert params["alias"]["arity"] == "1" and params["new"]["flags"] == [] and params["new"]["arity"] == "1"
     init = {p["name"]: p for p in cat.describe(("init",))["parameters"]}
     assert init["salt"]["secret"] is True and init["seed"]["secret"] is True
     assert all("default" not in p for p in d["parameters"])
@@ -180,9 +217,9 @@ def test_capabilities_payload_validates_and_revision_is_recomputable():
 def test_build_parser_is_fresh_strict_and_resolves_no_environment(monkeypatch):
     monkeypatch.setenv("KLI_KEYSTORE_NAME", "from-env")
     monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", "S3CR3T")
-    p = cat.build_parser(cat.describe(("status",)))
-    ns = p.parse_args(["--name", "x", "--verbose"])
-    assert ns.name == "x" and ns.verbose is True and ns.passcode is None
+    p = cat.build_parser(cat.describe((LEGACY,)))
+    ns = p.parse_args(["--name", "x", "--alias", "old", "new"])
+    assert ns.name == "x" and ns.alias == "old" and ns.new == "new" and ns.passcode is None
     assert p.allow_abbrev is False
     assert p.parse_args([]).name is None   # no environment default captured
     assert "S3CR3T" not in p.format_help()
@@ -296,7 +333,7 @@ def test_lex_unknown_option_does_not_swallow_a_selector():
 
 
 def test_public_flags_and_paths_are_installed_tables():
-    assert {"--name", "-n", "--alias", "-a", "--verbose", "-V", "--base", "-b", "--passcode", "-p"} <= cat.public_flags(("status",))
+    assert {"--name", "-n", "--alias", "-a", "--base", "-b", "--passcode", "-p"} <= cat.public_flags((LEGACY,))
     assert "status" in cat.public_paths() and "vc registry incept" in cat.public_paths()
 
 
@@ -369,12 +406,12 @@ def test_m2_machine_mode_without_command_is_command_required(clean_env, capsys):
 
 
 def test_m3_m4_machine_request_on_legacy_leaf_is_unsupported(clean_env, capsys, monkeypatch):
-    assert kli.main(["--output", "json", "status", "--name", "x"]) == 2
+    assert kli.main(["--output", "json", *_legacy()]) == 2
     rec, _ = _json_line(capsys)
-    assert rec["error"]["code"] == "UNSUPPORTED_CAPABILITY" and rec["command"] == "kli status"
+    assert rec["error"]["code"] == "UNSUPPORTED_CAPABILITY" and rec["command"] == "kli " + LEGACY
     assert rec["error"]["details"]["resource_type"] == "command"
     monkeypatch.setenv("KLI_OUTPUT", "ndjson")
-    assert kli.main(["status", "--name", "x"]) == 2
+    assert kli.main(_legacy()) == 2
     rec, _ = _json_line(capsys)
     assert rec["error"]["code"] == "UNSUPPORTED_CAPABILITY"
 
@@ -391,12 +428,12 @@ def test_m5_m6_unknown_command(clean_env, capsys):
 
 
 def test_m7_m8_m9_selector_usage_errors(clean_env, capsys, monkeypatch):
-    assert kli.main(["--output", "json", "status", "--output", "json"]) == 2
+    assert kli.main(["--output", "json", LEGACY, "--output", "json"]) == 2
     assert _json_line(capsys)[0]["error"]["code"] == "DUPLICATE_OUTPUT"
-    assert kli.main(["status", "--output"]) == 2
+    assert kli.main([LEGACY, "--output"]) == 2
     assert _json_line(capsys)[0]["error"]["code"] == "INVALID_OUTPUT"
     monkeypatch.setenv("KLI_OUTPUT", "bogus")
-    assert kli.main(["status", "--name", "x"]) == 2
+    assert kli.main(_legacy()) == 2
     rec, _ = _json_line(capsys)
     assert rec["error"]["code"] == "INVALID_OUTPUT" and rec["error"]["details"]["argument"] == "KLI_OUTPUT"
     assert "bogus" not in json.dumps(rec)
@@ -404,33 +441,33 @@ def test_m7_m8_m9_selector_usage_errors(clean_env, capsys, monkeypatch):
 
 def test_m10_m11_help_is_human_text_exit_zero(clean_env, capsys, monkeypatch):
     monkeypatch.setenv("KLI_OUTPUT", "bogus")
-    assert kli.main(["--output", "human", "status", "--help"]) == 0
+    assert kli.main(["--output", "human", LEGACY, "--help"]) == 0
     out, _ = capsys.readouterr()
     assert out.startswith("usage:") and "{" not in out
     monkeypatch.delenv("KLI_OUTPUT")
-    for argv in (["status", "--help"], ["--output", "json", "status", "--help"]):
+    for argv in ([LEGACY, "--help"], ["--output", "json", LEGACY, "--help"]):
         assert kli.main(argv) == 0
         out, _ = capsys.readouterr()
         assert out.startswith("usage:") and "{" not in out
 
 
 def test_m12_double_dash_stays_human_and_rejects_unknown_tokens(clean_env, capsys):
-    assert kli.main(["status", "--name", "x", "--", "--output", "json"]) == 2
+    assert kli.main(_legacy("--", "--output", "json")) == 2
     out, errtxt = capsys.readouterr()
     assert "{" not in out and "UNRECOGNIZED_ARGUMENT" in errtxt
 
 
 def test_m13_raw_argv_never_echoed(clean_env, capsys):
-    assert kli.main(["status", "--name", "x", "--verbose", SENTINEL]) == 2
+    assert kli.main(_legacy(SENTINEL)) == 2
     out, errtxt = capsys.readouterr()
     assert SENTINEL not in out and SENTINEL not in errtxt and "UNRECOGNIZED_ARGUMENT" in errtxt
-    assert kli.main(["--output", "json", "status", "--name", "x", "--verbose", SENTINEL]) == 2
+    assert kli.main(["--output", "json", *_legacy(SENTINEL)]) == 2
     rec, errtxt = _json_line(capsys)
     assert SENTINEL not in json.dumps(rec) and SENTINEL not in errtxt
 
 
 def test_m14_abbreviation_is_rejected_with_public_hint(clean_env, capsys):
-    assert kli.main(["status", "--name", "x", "--nam", "y"]) == 2
+    assert kli.main(_legacy("--nam", "y")) == 2
     out, errtxt = capsys.readouterr()
     assert "UNRECOGNIZED_ARGUMENT" in errtxt and "--name" in errtxt and "--nam " not in errtxt
 
@@ -444,23 +481,24 @@ def test_m15_group_help_human_and_command_required_machine(clean_env, capsys):
     assert rec["error"]["code"] == "COMMAND_REQUIRED" and rec["command"] == "kli vc"
 
 
-def _patch_status_handler(monkeypatch, fn):
-    """The legacy handler is bound into the module parser's defaults at import time."""
+def _patch_legacy_handler(monkeypatch, fn):
+    """The legacy handler is bound into the module parser's defaults at import time.
+    Patching it is what keeps the real `rename` from ever running in these tests."""
     import importlib
-    status_mod = importlib.import_module("keri.cli.commands.status")
-    monkeypatch.setitem(status_mod.parser._defaults, "handler", fn)
+    legacy_mod = importlib.import_module(LEGACY_MODULE)
+    monkeypatch.setitem(legacy_mod.parser._defaults, "handler", fn)
 
 
 def test_m16_handler_exception_is_internal_without_secret_text(heads, capsys, monkeypatch):
     make_store("x")
     def boom(args):
         raise RuntimeError(SENTINEL)
-    _patch_status_handler(monkeypatch, boom)
-    assert kli.main(["status", "--name", "x"]) == 1
+    _patch_legacy_handler(monkeypatch, boom)
+    assert kli.main(_legacy()) == 1
     out, errtxt = capsys.readouterr()
     assert SENTINEL not in out and SENTINEL not in errtxt and "INTERNAL_ERROR" in errtxt
     monkeypatch.setenv("DEBUG_KLI", "1")
-    assert kli.main(["status", "--name", "x"]) == 1
+    assert kli.main(_legacy()) == 1
     out, errtxt = capsys.readouterr()
     assert SENTINEL not in errtxt and "keri.cli.kli:" in errtxt and "builtins.RuntimeError" in errtxt
 
@@ -469,13 +507,13 @@ def test_m17_handler_systemexit_is_internal(heads, capsys, monkeypatch):
     make_store("x")
     def leave(args):
         raise SystemExit(-1)
-    _patch_status_handler(monkeypatch, leave)
-    assert kli.main(["status", "--name", "x"]) == 1
+    _patch_legacy_handler(monkeypatch, leave)
+    assert kli.main(_legacy()) == 1
 
     def leave0(args):
         raise SystemExit(0)
-    _patch_status_handler(monkeypatch, leave0)
-    assert kli.main(["status", "--name", "x"]) == 1
+    _patch_legacy_handler(monkeypatch, leave0)
+    assert kli.main(_legacy()) == 1
 
 
 
@@ -490,14 +528,14 @@ def test_m20_describe_on_legacy_leaf_is_inert_metadata(clean_env, capsys, monkey
         return real_import(name, *a, **k)
     monkeypatch.setattr(importlib, "import_module", guard)
     monkeypatch.delitem(sys.modules, "keri.cli.commands", raising=False)
-    monkeypatch.delitem(sys.modules, "keri.cli.commands.status", raising=False)
-    assert kli.main(["status", "--describe"]) == 0
+    monkeypatch.delitem(sys.modules, LEGACY_MODULE, raising=False)
+    assert kli.main([LEGACY, "--describe"]) == 0
     out, errtxt = capsys.readouterr()
-    assert errtxt == "" and json.loads(out) == cat.describe(("status",))
-    assert kli.main(["--output", "json", "status", "--describe"]) == 0
+    assert errtxt == "" and json.loads(out) == cat.describe((LEGACY,))
+    assert kli.main(["--output", "json", LEGACY, "--describe"]) == 0
     rec = _json_line(capsys)[0]
-    assert rec["ok"] is True and rec["data"] == cat.describe(("status",)) and rec["data"]["status"] == "legacy"
-    assert "keri.cli.commands.status" not in sys.modules
+    assert rec["ok"] is True and rec["data"] == cat.describe((LEGACY,)) and rec["data"]["status"] == "legacy"
+    assert LEGACY_MODULE not in sys.modules
 
 
 
@@ -513,8 +551,8 @@ def _run(argv, **kwa):
 
 
 @pytest.mark.parametrize("argv,code", [
-    ([], 0), (["--output", "json"], 2), (["--output", "json", "status", "--name", "x"], 2),
-    (["nosuch"], 2), (["status", "--output"], 2),
+    ([], 0), (["--output", "json"], 2), (["--output", "json", *_legacy()], 2),
+    (["nosuch"], 2), ([LEGACY, "--output"], 2),
 ])
 def test_p_cold_exit_codes_match_matrix(argv, code):
     assert _run(argv, stdin=subprocess.DEVNULL).returncode == code
@@ -529,7 +567,7 @@ def test_p_cold_machine_error_is_utf8_even_under_ascii_io():
 
 def test_p_cold_legacy_guard_imports_no_handlers():
     code = ("import sys, keri.cli.kli as k\n"
-            "rc = k.main(['--output','json','status','--name','x'])\n"
+            "rc = k.main(['--output','json'] + %r)\n" % _legacy() +
             "sys.stderr.write(repr((rc, sorted(m for m in sys.modules if m.startswith(('keri.cli.commands','hio.base','lmdb','keri.app'))))))\n")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert r.stderr.strip() == "(2, [])", r.stderr
@@ -629,21 +667,21 @@ def _run_on_pty(argv, env_extra):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="pty")
 def test_m2_machine_mode_help_on_a_tty_has_no_ansi():
-    code, out = _run_on_pty(["--output", "json", "status", "--help"], {})
+    code, out = _run_on_pty(["--output", "json", LEGACY, "--help"], {})
     assert code == 0 and b"usage:" in out and b"\x1b[" not in out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="pty")
 def test_m2_clicolor_zero_disables_help_colour_on_a_tty():
-    code, out = _run_on_pty(["status", "--help"], {"CLICOLOR": "0"})
+    code, out = _run_on_pty([LEGACY, "--help"], {"CLICOLOR": "0"})
     assert code == 0 and b"usage:" in out and b"\x1b[" not in out
-    code, out = _run_on_pty(["status", "--name", "x", "--nam", "y"], {"CLICOLOR": "0"})
+    code, out = _run_on_pty(_legacy("--nam", "y"), {"CLICOLOR": "0"})
     assert code == 2 and b"\x1b[" not in out
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="pty")
 def test_m2_machine_error_on_a_tty_is_plain_json():
-    code, out = _run_on_pty(["--output", "json", "status", "--name", "x"], {"CLICOLOR_FORCE": "1"})
+    code, out = _run_on_pty(["--output", "json", *_legacy()], {"CLICOLOR_FORCE": "1"})
     assert code == 2 and b"\x1b[" not in out
     json.loads(out.decode("utf-8").strip().splitlines()[-1])
 
@@ -656,7 +694,7 @@ def _record_handler(monkeypatch, seen):
     def handler(args):
         seen.append(args)
         return []
-    _patch_status_handler(monkeypatch, handler)
+    _patch_legacy_handler(monkeypatch, handler)
 
 
 def _poison_import(monkeypatch, module):
@@ -711,7 +749,7 @@ def test_r5_missing_keystore_is_not_found_before_handler_and_creates_nothing(hea
     primary, _ = heads
     seen = []
     _record_handler(monkeypatch, seen)
-    assert kli.main(["status", "--name", "nope"]) == 3
+    assert kli.main(_legacy(name="nope")) == 3
     _, errtxt = capsys.readouterr()
     assert "KEYSTORE_NOT_FOUND" in errtxt and seen == []
     assert not os.path.exists(os.path.join(primary, "keri", "ks"))
@@ -722,11 +760,11 @@ def test_r6_h12_passcode_on_unencrypted_store_is_refused_before_handler(heads, c
     seen = []
     _record_handler(monkeypatch, seen)
     monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
-    assert kli.main(["status", "--name", "plain"]) == 2
+    assert kli.main(_legacy(name="plain")) == 2
     _, errtxt = capsys.readouterr()
     assert "PASSPHRASE_NOT_APPLICABLE" in errtxt and PASSCODE not in errtxt and seen == []
     monkeypatch.delenv("KLI_KEYSTORE_PASSCODE")
-    assert kli.main(["status", "--name", "plain", "--passcode", PASSCODE]) == 2
+    assert kli.main(_legacy("--passcode", PASSCODE, name="plain")) == 2
     _, errtxt = capsys.readouterr()
     assert PASSCODE not in errtxt
 
@@ -738,16 +776,16 @@ def test_r7_encrypted_store_resolves_passcode_from_file_env_and_argv(heads, caps
     f = tmp_path / "pc"
     f.write_text(PASSCODE + "\n")
     os.chmod(f, 0o600)
-    assert kli.main(["status", "--name", "enc", "--passcode-file", str(f)]) == 0
+    assert kli.main(_legacy("--passcode-file", str(f), name="enc")) == 0
     assert seen[0].bran == PASSCODE
     out, errtxt = capsys.readouterr()
     assert PASSCODE not in out + errtxt
     seen.clear()
     monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
-    assert kli.main(["status", "--name", "enc"]) == 0 and seen[0].bran == PASSCODE
+    assert kli.main(_legacy(name="enc")) == 0 and seen[0].bran == PASSCODE
     monkeypatch.delenv("KLI_KEYSTORE_PASSCODE")
     seen.clear()
-    assert kli.main(["status", "--name", "enc", "--passcode", PASSCODE]) == 0 and seen[0].bran == PASSCODE
+    assert kli.main(_legacy("--passcode", PASSCODE, name="enc")) == 0 and seen[0].bran == PASSCODE
     _, errtxt = capsys.readouterr()
     assert "SECRET_ON_ARGV" in errtxt and PASSCODE not in errtxt
     r, w = os.pipe()
@@ -755,7 +793,7 @@ def test_r7_encrypted_store_resolves_passcode_from_file_env_and_argv(heads, caps
     os.close(w)
     seen.clear()
     try:
-        assert kli.main(["status", "--name", "enc", "--passcode-fd", str(r)]) == 0 and seen[0].bran == PASSCODE
+        assert kli.main(_legacy("--passcode-fd", str(r), name="enc")) == 0 and seen[0].bran == PASSCODE
     finally:
         os.close(r)
 
@@ -764,10 +802,10 @@ def test_r8_encrypted_store_without_passcode_non_interactive_is_input_required(h
     make_store("enc2", bran=PASSCODE)
     seen = []
     _record_handler(monkeypatch, seen)
-    assert kli.main(["status", "--name", "enc2", "--non-interactive"]) == 8
+    assert kli.main(_legacy("--non-interactive", name="enc2")) == 8
     _, errtxt = capsys.readouterr()
     assert "INPUT_REQUIRED" in errtxt and seen == []
-    assert kli.main(["status", "--name", "enc2"]) == 8   # stdin is not a tty: same fail-fast guard
+    assert kli.main(_legacy(name="enc2")) == 8   # stdin is not a tty: same fail-fast guard
     assert seen == []
 
 
@@ -790,22 +828,22 @@ def test_r10_held_lease_is_keystore_busy_within_lock_timeout(heads, capsys, monk
     make_store("busy")
     seen = []
     _record_handler(monkeypatch, seen)
-    prof = cruntime.profile_for(("status",), cat.build_parser(cat.describe(("status",))).parse_args(
-        ["--name", "busy"]))
+    prof = cruntime.profile_for((LEGACY,), cat.build_parser(cat.describe((LEGACY,))).parse_args(
+        ["--name", "busy", "--alias", "old", "new"]))
     holder = slocking.Lease(prof.lock_root, prof.claims)
     holder.acquire(deadline=_time.monotonic() + 10)
     try:
         start = _time.monotonic()
-        assert kli.main(["status", "--name", "busy", "--lock-timeout", "0.2"]) == 6
+        assert kli.main(_legacy("--lock-timeout", "0.2", name="busy")) == 6
         assert _time.monotonic() - start < 3.0
         _, errtxt = capsys.readouterr()
         assert "KEYSTORE_BUSY" in errtxt and seen == []
         start = _time.monotonic()
-        assert kli.main(["status", "--name", "busy", "--lock-timeout", "0"]) == 6
+        assert kli.main(_legacy("--lock-timeout", "0", name="busy")) == 6
         assert _time.monotonic() - start < 1.0
     finally:
         holder.release()
-    assert kli.main(["status", "--name", "busy"]) == 0 and len(seen) == 1
+    assert kli.main(_legacy(name="busy")) == 0 and len(seen) == 1
     with slocking.Lease(prof.lock_root, prof.claims) as lease:   # released again after the run
         assert lease.held
 
@@ -835,14 +873,14 @@ def test_r12_sigint_handler_is_restored_after_dispatch(heads, capsys, monkeypatc
     make_store("x2")
     _record_handler(monkeypatch, [])
     before = signal.getsignal(signal.SIGINT)
-    assert kli.main(["status", "--name", "x2"]) == 0
+    assert kli.main(_legacy(name="x2")) == 0
     assert signal.getsignal(signal.SIGINT) is before
 
 
 
 def test_r14_help_paths_touch_no_store(heads, capsys):
     primary, _ = heads
-    assert kli.main(["status", "--help"]) == 0
+    assert kli.main([LEGACY, "--help"]) == 0
     assert not os.path.exists(primary)
 
 
@@ -851,7 +889,7 @@ def test_r14_help_paths_touch_no_store(heads, capsys):
 def test_r17_budget_already_spent_before_handler_is_timeout_without_running_it(heads, capsys, monkeypatch):
     make_store("x5")
     seen = []
-    _patch_status_handler(monkeypatch, lambda args: seen.append("ran") or [])
+    _patch_legacy_handler(monkeypatch, lambda args: seen.append("ran") or [])
     real = cruntime.start_budget
 
     def spent(flags):
@@ -859,7 +897,7 @@ def test_r17_budget_already_spent_before_handler_is_timeout_without_running_it(h
         _time.sleep(flags.timeout + 0.05)
         return b
     monkeypatch.setattr(kli, "start_budget", spent)
-    assert kli.main(["status", "--name", "x5", "--timeout", "0.1"]) == 7 and seen == []
+    assert kli.main(_legacy("--timeout", "0.1", name="x5")) == 7 and seen == []
 
 
 from hio.base import doing as _doing
@@ -887,8 +925,8 @@ def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
 
     def interrupted(args):
         raise KeyboardInterrupt
-    _patch_status_handler(monkeypatch, interrupted)
-    assert kli.main(["status", "--name", "x"]) == 130
+    _patch_legacy_handler(monkeypatch, interrupted)
+    assert kli.main(_legacy()) == 130
     _, errtxt = capsys.readouterr()
     assert "INTERRUPTED" in errtxt
 
@@ -898,27 +936,27 @@ def test_m18_m19_interrupt_paths_exit_130(heads, capsys, monkeypatch):
         os.kill(os.getpid(), signal.SIGINT)   # flag-only during the handler: nothing is raised here
         _time.sleep(0.05)
         return [Forever(log)]
-    _patch_status_handler(monkeypatch, signalled)
+    _patch_legacy_handler(monkeypatch, signalled)
     before = signal.getsignal(signal.SIGINT)
-    assert kli.main(["status", "--name", "x"]) == 130
+    assert kli.main(_legacy()) == 130
     assert log == [] and signal.getsignal(signal.SIGINT) is before   # cancelled before any deed is entered
 
 
 def test_normal_run_returns_zero_when_every_doer_finishes(heads, capsys, monkeypatch):
     make_store("x")
-    _patch_status_handler(monkeypatch, lambda args: [])
-    assert kli.main(["status", "--name", "x"]) == 0
+    _patch_legacy_handler(monkeypatch, lambda args: [])
+    assert kli.main(_legacy()) == 0
 
 
 def test_r3_runtime_flags_are_stripped_before_legacy_parse(heads, capsys, monkeypatch):
     make_store("x")
     seen = []
     _record_handler(monkeypatch, seen)
-    assert kli.main(["status", "--name", "x", "--once", "--non-interactive", "--lock-timeout", "1"]) == 0
+    assert kli.main(_legacy("--once", "--non-interactive", "--lock-timeout", "1")) == 0
     assert seen[0].name == "x"
-    assert kli.main(["--timeout", "4.5", "status", "--name", "x"]) == 0
+    assert kli.main(["--timeout", "4.5", *_legacy()]) == 0
     monkeypatch.setenv("KLI_TIMEOUT", "2")
-    assert kli.main(["status", "--name", "x"]) == 0 and len(seen) == 3
+    assert kli.main(_legacy()) == 0 and len(seen) == 3
 
 
 def test_r13_commit_window_sigint_is_flag_only_and_polled_between_recurrences(heads, capsys, monkeypatch):
@@ -935,22 +973,22 @@ def test_r13_commit_window_sigint_is_flag_only_and_polled_between_recurrences(he
                 _time.sleep(0.05)
                 log.append("commit-done")      # reached only if nothing was raised into the commit
             return False
-    _patch_status_handler(monkeypatch, lambda args: [Committing(log)])
-    assert kli.main(["status", "--name", "slow"]) == 130
+    _patch_legacy_handler(monkeypatch, lambda args: [Committing(log)])
+    assert kli.main(_legacy(name="slow")) == 130
     assert log == ["+", "commit", "commit-done", "-"]
 
 
 def test_r15_legacy_deadline_is_the_remaining_budget_checked_between_recurrences(heads, capsys, monkeypatch):
     make_store("x3")
     log = []
-    _patch_status_handler(monkeypatch, lambda args: _time.sleep(0.3) or [Forever(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: _time.sleep(0.3) or [Forever(log)])
     start = _time.monotonic()
-    assert kli.main(["status", "--name", "x3", "--timeout", "0.6"]) == 7
+    assert kli.main(_legacy("--timeout", "0.6", name="x3")) == 7
     assert 0.5 < _time.monotonic() - start < 1.5 and log == ["+", "-"]
     _, errtxt = capsys.readouterr()
     assert "OPERATION_TIMEOUT" in errtxt
     log.clear()
-    assert kli.main(["status", "--name", "x3"]) == 0 if False else True   # default: legacy unbounded (H2)
+    assert kli.main(_legacy(name="x3")) == 0 if False else True   # default: legacy unbounded (H2)
 
 
 def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, monkeypatch):
@@ -997,11 +1035,11 @@ def test_r19_sigint_at_a_prompt_inside_a_doer_ends_it_as_interrupted(heads, caps
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
-    _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [Prompting(log)])
     import threading
     threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
     start = _time.monotonic()
-    assert kli.main(["status", "--name", "x6"]) == 130
+    assert kli.main(_legacy(name="x6")) == 130
     assert _time.monotonic() - start < 3.0 and log == ["+", "ask", "-"]
     os.close(w)
 
@@ -1018,9 +1056,9 @@ def test_r20_timeout_at_a_prompt_inside_a_doer_is_operation_timeout(heads, capsy
     r, w = os.pipe()
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
-    _patch_status_handler(monkeypatch, lambda args: [Prompting(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [Prompting(log)])
     start = _time.monotonic()
-    assert kli.main(["status", "--name", "x7", "--timeout", "0.3"]) == 7
+    assert kli.main(_legacy("--timeout", "0.3", name="x7")) == 7
     assert _time.monotonic() - start < 3.0 and log == ["+", "-"]
     os.close(w)
 
@@ -1037,8 +1075,8 @@ def test_r21_eof_at_a_prompt_inside_a_doer_is_input_required(heads, capsys, monk
     os.close(w)
     monkeypatch.setattr("sys.stdin", os.fdopen(r))
     monkeypatch.setattr(os, "isatty", lambda fd: True)      # a terminal prompt (ADR-003:172: pipes are refused)
-    _patch_status_handler(monkeypatch, lambda args: [Prompting([])])
-    assert kli.main(["status", "--name", "x8"]) == 8
+    _patch_legacy_handler(monkeypatch, lambda args: [Prompting([])])
+    assert kli.main(_legacy(name="x8")) == 8
     _, errtxt = capsys.readouterr()
     assert "INPUT_REQUIRED" in errtxt
 
@@ -1055,8 +1093,8 @@ def test_r22_sigint_outside_a_prompt_stays_flag_only_even_with_the_input_shim(he
                 _time.sleep(0.05)
                 log.append("commit-done")
             return False
-    _patch_status_handler(monkeypatch, lambda args: [Committing(log)])
-    assert kli.main(["status", "--name", "x9"]) == 130
+    _patch_legacy_handler(monkeypatch, lambda args: [Committing(log)])
+    assert kli.main(_legacy(name="x9")) == 130
     assert log == ["+", "commit", "commit-done", "-"]
 
 
@@ -1073,10 +1111,10 @@ def test_r23_every_deed_is_closed_when_one_exit_raises_and_the_primary_result_is
         def recur(self, tyme):
             return True
     # success path: both deeds closed, cleanup failure reported as CLEANUP_FAILED (ADR-005 §4)
-    _patch_status_handler(monkeypatch, lambda args: [Forever(log), BadExit(log), Forever(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [Forever(log), BadExit(log), Forever(log)])
     import threading
     threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
-    assert kli.main(["status", "--name", "x10"]) == 130
+    assert kli.main(_legacy(name="x10")) == 130
     assert log.count("-") == 2 and log.count("bad-exit") == 1
     _, errtxt = capsys.readouterr()
     assert "INTERRUPTED" in errtxt and "cleanup" in errtxt.lower()
@@ -1094,9 +1132,9 @@ def test_r23_every_deed_is_closed_when_one_exit_raises_and_the_primary_result_is
 def test_r24_interrupted_and_timeout_after_the_handler_started_say_state_is_unknown(heads, capsys, monkeypatch):
     make_store("x11")
     log = []
-    _patch_status_handler(monkeypatch, lambda args: [Forever(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [Forever(log)])
     seen = _capture_error(monkeypatch)
-    assert kli.main(["status", "--name", "x11", "--timeout", "0.2"]) == 7
+    assert kli.main(_legacy("--timeout", "0.2", name="x11")) == 7
     assert seen[-1].observation.local == "unknown" and seen[-1].observation.network == "unknown"
     assert seen[-1].observation.cleanup == "complete"
 
@@ -1330,9 +1368,9 @@ def test_a5_handler_side_effect_then_typed_failure_reports_unknown_effects(heads
 
     def handler(args):
         raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED, "need a passcode")
-    _patch_status_handler(monkeypatch, handler)
+    _patch_legacy_handler(monkeypatch, handler)
     seen = _capture_error(monkeypatch)
-    assert kli.main(["status", "--name", "x12"]) == 8
+    assert kli.main(_legacy(name="x12")) == 8
     assert seen[-1].observation.local == "unknown" and seen[-1].observation.network == "unknown"
 
 
@@ -1371,8 +1409,8 @@ def test_a8_nested_admission_restores_the_outer_invocation_budget(heads, capsys,
     outer = _budget(9)
     existing.set_invocation_budget(outer)
     try:
-        _patch_status_handler(monkeypatch, lambda args: [])
-        assert kli.main(["status", "--name", "x13"]) == 0
+        _patch_legacy_handler(monkeypatch, lambda args: [])
+        assert kli.main(_legacy(name="x13")) == 0
         assert existing.get_invocation_budget() is outer
     finally:
         existing.set_invocation_budget(None)
@@ -1642,10 +1680,10 @@ def test_a15_observed_cancellation_beats_a_mechanical_finish(heads, capsys, monk
             os.kill(os.getpid(), signal.SIGINT)      # flag-only: we are inside recur()
             log.append("after-sigint")
             return True                               # and this is the last recurrence
-    _patch_status_handler(monkeypatch, lambda args: [LastRecurrenceSigint(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [LastRecurrenceSigint(log)])
     seen = _capture_error(monkeypatch)
     make_store("x14")
-    assert kli.main(["status", "--name", "x14"]) == 130
+    assert kli.main(_legacy(name="x14")) == 130
     err = seen[-1]
     assert err.code == "INTERRUPTED" and err.observation.local == "unknown" and err.retryable is False
     assert err.observation.cleanup == "complete" and "-" in log     # exit ran
@@ -1792,9 +1830,9 @@ def test_a18c_dispatch_passes_nothing_when_the_escaping_exception_is_the_runners
     class RaiseKI(Forever):
         def recur(self, tyme):
             raise KeyboardInterrupt
-    _patch_status_handler(monkeypatch, lambda args: [RaiseKI([])])
+    _patch_legacy_handler(monkeypatch, lambda args: [RaiseKI([])])
     make_store("x15")
-    assert kli.main(["status", "--name", "x15"]) == 130
+    assert kli.main(_legacy(name="x15")) == 130
     assert seen[-1].observation.cleanup == "complete" and not seen[-1].warnings
 
 
@@ -1820,8 +1858,8 @@ def test_a19_sigint_during_lease_release_is_flag_only_and_every_descriptor_is_re
         lease.release = release
         return lease
     monkeypatch.setattr(kli, "acquire_lease", acquire)
-    _patch_status_handler(monkeypatch, lambda args: [])
-    assert kli.main(["status", "--name", "x16"]) == 0        # the SIGINT after the record changes nothing
+    _patch_legacy_handler(monkeypatch, lambda args: [])
+    assert kli.main(_legacy(name="x16")) == 0        # the SIGINT after the record changes nothing
     assert seen["fds"] and seen["after"] == []
     for fd in seen["fds"]:
         with pytest.raises(OSError):
@@ -1842,10 +1880,10 @@ def test_a19b_sigint_during_admission_is_flag_only_and_seen_at_the_first_poll(he
         log.append("after-kill")                     # reached only if the SIGINT did not raise
         return real_acquire(profile, **kw)           # the lock poll observes the cancel: no lease, 130
     monkeypatch.setattr(kli, "acquire_lease", acquire)
-    _patch_status_handler(monkeypatch, lambda args: [Forever(log)])
+    _patch_legacy_handler(monkeypatch, lambda args: [Forever(log)])
     seen = _capture_error(monkeypatch)
     before = signal.getsignal(signal.SIGINT)
-    assert kli.main(["status", "--name", "x17"]) == 130
+    assert kli.main(_legacy(name="x17")) == 130
     assert log == ["after-kill"]                     # flag-only; nothing entered
     assert seen[-1].code == "INTERRUPTED" and signal.getsignal(signal.SIGINT) is before
 
@@ -1873,9 +1911,9 @@ def _release_fails(monkeypatch):
 def test_a20_lease_release_failure_after_a_clean_run_is_cleanup_failed(heads, capsys, monkeypatch):
     make_store("x18")
     order = _release_fails(monkeypatch)
-    _patch_status_handler(monkeypatch, lambda args: [])
+    _patch_legacy_handler(monkeypatch, lambda args: [])
     seen = _capture_error(monkeypatch, order)
-    assert kli.main(["status", "--name", "x18"]) == 1
+    assert kli.main(_legacy(name="x18")) == 1
     assert seen[-1].code == "CLEANUP_FAILED" and seen[-1].observation.cleanup == "failed"
     assert order.index("release") < order.index("render")       # released before the result was rendered
 
@@ -1886,9 +1924,9 @@ def test_a20b_lease_release_failure_after_a_typed_failure_keeps_the_failure(head
 
     def handler(args):
         raise errors.KliError("KEYSTORE_AUTH_FAILED", errors.Category.AUTH, "bad passcode")
-    _patch_status_handler(monkeypatch, handler)
+    _patch_legacy_handler(monkeypatch, handler)
     seen = _capture_error(monkeypatch, order)
-    assert kli.main(["status", "--name", "x19"]) == 4
+    assert kli.main(_legacy(name="x19")) == 4
     err = seen[-1]
     assert err.code == "KEYSTORE_AUTH_FAILED" and err.observation.cleanup == "failed" and err.retryable is False
     assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
@@ -1911,9 +1949,9 @@ def test_a21_handler_error_marked_cleanup_failed_by_an_adapter_is_reported_as_su
         err = errors.KliError("KEYSTORE_AUTH_FAILED", errors.Category.AUTH, "bad passcode")
         storage.mark_cleanup_failed(err)          # what existingHby does when a close fails after the body failed
         raise err
-    _patch_status_handler(monkeypatch, handler)
+    _patch_legacy_handler(monkeypatch, handler)
     seen = _capture_error(monkeypatch)
-    assert kli.main(["status", "--name", "x20"]) == 4
+    assert kli.main(_legacy(name="x20")) == 4
     err = seen[-1]
     assert err.code == "KEYSTORE_AUTH_FAILED" and err.observation.cleanup == "failed" and err.retryable is False
     assert any(w["code"] == "CLEANUP_FAILED" for w in err.warnings)
@@ -2028,8 +2066,8 @@ def test_a23b_salt_environment_on_a_leaf_with_a_salt_slot_is_unsupported(heads, 
 def test_a23c_salt_environment_is_ignored_by_a_leaf_without_a_salt_slot(heads, capsys, monkeypatch):
     monkeypatch.setenv("KLI_SALT", "0ABCDEFGHIJKLMNOPQRSTUVW")
     make_store("g15d")
-    _patch_status_handler(monkeypatch, lambda args: [])
-    assert kli.main(["status", "--name", "g15d"]) == 0
+    _patch_legacy_handler(monkeypatch, lambda args: [])
+    assert kli.main(_legacy(name="g15d")) == 0
 
 
 

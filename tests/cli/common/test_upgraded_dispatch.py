@@ -276,9 +276,12 @@ def test_r_upgraded_help_is_descriptor_text_without_import(scratch, tmp_path):
 
 
 def test_r_legacy_leaf_machine_request_still_fails_2_before_import(scratch):
-    r = _run(scratch, ["status", "--name", "x", "--output", "json"], poison=True, W20_STRICT="1")
+    # W-27: the legacy probe is root `rename` (architect #1498); it has no sidecar in the
+    # scratch tree, so a machine request is refused before its module is ever imported.
+    assert not (scratch["src"] / "keri/cli/commands/rename.spec.json").exists()
+    r = _run(scratch, ["rename", "--name", "x", "--alias", "old", "new", "--output", "json"], poison=True, W20_STRICT="1")
     assert r.returncode == 2 and _one_json(r)["error"]["code"] == "UNSUPPORTED_CAPABILITY"
-    assert "keri.cli.commands.status" not in _modules(r)
+    assert "keri.cli.commands.rename" not in _modules(r)
 
 
 # ---------------------------------------------------------------------------

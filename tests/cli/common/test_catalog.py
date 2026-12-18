@@ -77,18 +77,28 @@ def test_d_sidecar_discovery_imports_no_command_package():
     assert all(name.endswith(".spec.json") for name in names)
 
 
-def test_d_installed_catalog_has_97_legacy_plus_two_upgraded_leaves():
+def _installed_sidecar_paths():
+    """W-27: upgraded leaves are whatever sidecars are installed, never a fixed pair."""
+    return sorted(tuple(json.loads(text)["path"]) for _, text in cat.sidecars())
+
+
+def test_d_installed_catalog_is_the_97_baseline_leaves_plus_installed_sidecars():
     descriptors = cat.catalog()
-    assert len(descriptors) == 99
-    upgraded = [d for d in descriptors if d["status"] == "upgraded"]
-    assert sorted(tuple(d["path"]) for d in upgraded) == [("capabilities",), ("schema",)]
-    assert [tuple(d["path"]) for d in descriptors] == sorted(tuple(d["path"]) for d in descriptors)
-    assert sum(1 for d in descriptors if d["status"] == "legacy") == 97
+    sidecar = _installed_sidecar_paths()
+    seed_paths = {tuple(d["path"]) for d in json.loads(cat._seed_text())["commands"]}
+    assert len(seed_paths) == 97
+    assert {("capabilities",), ("schema",)} <= set(sidecar) and len(sidecar) == len(set(sidecar))
+    assert set(sidecar) - seed_paths <= {("capabilities",), ("schema",)}
+    paths = [tuple(d["path"]) for d in descriptors]
+    assert paths == sorted(paths) and len(paths) == len(set(paths)) == len(seed_paths | set(sidecar))
+    assert sorted(tuple(d["path"]) for d in descriptors if d["status"] == "upgraded") == sidecar
+    assert sum(1 for d in descriptors if d["status"] == "legacy") == len(seed_paths - set(sidecar))
 
 
 def test_d_upgraded_descriptors_validate_against_the_packaged_command_schema():
-    for path in (("capabilities",), ("schema",)):
+    for path in _installed_sidecar_paths():
         d = cat.describe(path)
+        assert d["status"] == "upgraded"
         cat.validate_against("urn:keri:kli:command:1", d)
         assert d["status"] == "upgraded"
         assert "json" in d["formats"] and "human" in d["formats"]

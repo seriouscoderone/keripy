@@ -1,11 +1,12 @@
 # -*- encoding: utf-8 -*-
 """
 W-20 / P1-upgraded-dispatch criterion 6: the catalog grows by sidecar only.
-The compiler is exercised with the installed sidecars plus a synthetic
-upgraded descriptor for an existing baseline leaf, proving the override,
-duplicate and validation rules without touching the production tree.
+The compiler is exercised against an isolated baseline (the frozen seed plus
+whatever sidecars are installed, captured once) and synthetic upgraded
+descriptors for a baseline leaf that has no sidecar and for a new nested leaf,
+proving the override, duplicate and validation rules without touching the
+production tree and without pinning which leaves ship upgraded (W-27).
 """
-import copy
 import json
 
 import pytest
@@ -14,6 +15,29 @@ from keri.cli.common import catalog as cat
 from keri.cli.common import errors
 
 BASELINE_LEAVES = 97
+# The legacy-runtime fixture (architect #1498): a baseline leaf that never ships a sidecar.
+LEGACY_LEAF = ("rename",)
+
+
+class Baseline:
+    """Seed + installed sidecars, compiled once, isolated from later synthetic growth."""
+
+    def __init__(self):
+        self.seed = json.loads(cat._seed_text())
+        self.sidecars = list(cat.sidecars())
+        self.tables = cat._compile(self.seed, list(self.sidecars))
+        self.seed_paths = {tuple(d["path"]) for d in self.seed["commands"]}
+        self.upgraded = {tuple(json.loads(text)["path"]) for _, text in self.sidecars}
+
+    def compile(self, extra):
+        return cat._compile(json.loads(json.dumps(self.seed)), list(self.sidecars) + list(extra))
+
+
+@pytest.fixture(scope="module")
+def baseline():
+    b = Baseline()
+    assert LEGACY_LEAF in b.seed_paths and LEGACY_LEAF not in b.upgraded
+    return b
 
 
 def _upgraded(path, **over):
@@ -29,46 +53,52 @@ def _upgraded(path, **over):
     return json.dumps(doc)
 
 
-def _compile(extra):
-    return cat._compile(json.loads(cat._seed_text()), list(cat.sidecars()) + list(extra))
-
-
 def _leaves(tables):
     return [tuple(d["path"]) for d in tables.commands]
 
 
-def test_installed_sidecars_are_exactly_the_discovery_commands():
-    names = sorted(name for name, _ in cat.sidecars())
-    assert names == ["capabilities.spec.json", "schema.spec.json"]
-    tables = _compile(())
-    assert len(tables.commands) == BASELINE_LEAVES + 2
-    assert sorted(" ".join(d["path"]) for d in tables.commands if d["status"] == "upgraded") == ["capabilities", "schema"]
+def test_installed_sidecars_are_the_only_upgraded_leaves(baseline):
+    names = sorted(name for name, _ in baseline.sidecars)
+    assert all(name.endswith(".spec.json") for name in names) and len(names) == len(set(names))
+    assert {"capabilities.spec.json", "schema.spec.json"} <= set(names)
+    assert len(baseline.seed_paths) == BASELINE_LEAVES
+    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",)}
+    assert len(baseline.tables.commands) == len(baseline.seed_paths | baseline.upgraded)
+    assert {tuple(d["path"]) for d in baseline.tables.commands if d["status"] == "upgraded"} == baseline.upgraded
+    assert all(d["status"] == "legacy" for d in baseline.tables.commands
+               if tuple(d["path"]) not in baseline.upgraded)
 
 
-def test_a_sidecar_for_a_baseline_leaf_overrides_the_seed_entry_in_place():
-    tables = _compile([("status.spec.json", _upgraded(("status",)))])
+def test_a_sidecar_for_a_baseline_leaf_overrides_the_seed_entry_in_place(baseline):
+    before = _leaves(baseline.tables)
+    tables = baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF))])
     paths = _leaves(tables)
-    assert len(paths) == BASELINE_LEAVES + 2 and len(set(paths)) == len(paths)
-    assert paths == sorted(paths)
-    status = tables.by_path[("status",)]
-    assert status["status"] == "upgraded" and status["formats"] == ["human", "json"]
-    assert sum(1 for d in tables.commands if d["status"] == "upgraded") == 3
+    assert paths == before, "overriding a baseline leaf adds no path"
+    assert len(set(paths)) == len(paths) and paths == sorted(paths)
+    promoted = tables.by_path[LEGACY_LEAF]
+    assert promoted["status"] == "upgraded" and promoted["formats"] == ["human", "json"]
+    upgraded_now = {tuple(d["path"]) for d in tables.commands if d["status"] == "upgraded"}
+    assert upgraded_now == baseline.upgraded | {LEGACY_LEAF}
     for d in tables.commands:
-        if tuple(d["path"]) not in {("status",), ("capabilities",), ("schema",)}:
+        if tuple(d["path"]) not in upgraded_now:
             assert d["status"] == "legacy"
             assert d["formats"] == ["human"] and d["features"] == [] and d["exit_codes"] == []
             assert d["input_schema"] is None and d["result_schema"] is None
+    # the isolated baseline is untouched by the synthetic growth
+    assert baseline.tables.by_path[LEGACY_LEAF]["status"] == "legacy"
 
 
-def test_a_nested_sidecar_adds_a_new_leaf_and_keeps_the_group():
-    tables = _compile([("vc/w20new.spec.json", _upgraded(("vc", "w20new")))])
+def test_a_nested_sidecar_adds_a_new_leaf_and_keeps_the_group(baseline):
+    assert ("vc", "w20new") not in baseline.tables.by_path
+    tables = baseline.compile([("vc/w20new.spec.json", _upgraded(("vc", "w20new")))])
     assert ("vc", "w20new") in tables.by_path and ("vc",) in tables.groups
-    assert len(tables.commands) == BASELINE_LEAVES + 3
+    assert len(tables.commands) == len(baseline.tables.commands) + 1
     assert _leaves(tables) == sorted(_leaves(tables))
 
 
-def test_every_compiled_descriptor_validates_against_the_frozen_command_schema():
-    tables = _compile([("status.spec.json", _upgraded(("status",))), ("vc/w20new.spec.json", _upgraded(("vc", "w20new")))])
+def test_every_compiled_descriptor_validates_against_the_frozen_command_schema(baseline):
+    tables = baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF)),
+                               ("vc/w20new.spec.json", _upgraded(("vc", "w20new")))])
     for d in tables.commands:
         cat.validate_against("urn:keri:kli:command:1", d)
         assert d["command"] == "kli " + " ".join(d["path"])
@@ -77,22 +107,32 @@ def test_every_compiled_descriptor_validates_against_the_frozen_command_schema()
         assert len(names) == len(set(names)) and len(flags) == len(set(flags))
 
 
-def test_duplicate_upgraded_paths_fail_closed():
+def test_duplicate_upgraded_paths_fail_closed(baseline):
     with pytest.raises(errors.KliError) as e:
-        _compile([("status.spec.json", _upgraded(("status",))), ("x/status.spec.json", _upgraded(("status",)))])
+        baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF)), ("x/rename.spec.json", _upgraded(LEGACY_LEAF))])
     assert e.value.code == "CATALOG_INVALID" and e.value.exit_code == 1
-
-
-def test_an_invalid_sidecar_fails_closed_without_partial_tables():
+    # a second copy of an already-installed sidecar path is a duplicate too
+    installed = sorted(baseline.upgraded)[0]
     with pytest.raises(errors.KliError) as e:
-        _compile([("status.spec.json", _upgraded(("status",), status="legacy"))])
+        baseline.compile([("x/dup.spec.json", _upgraded(installed))])
+    assert e.value.code == "CATALOG_INVALID"
+
+
+def test_an_invalid_sidecar_fails_closed_without_partial_tables(baseline):
+    with pytest.raises(errors.KliError) as e:
+        baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF, status="legacy"))])
     assert e.value.code == "CATALOG_INVALID"
     with pytest.raises(errors.KliError):
-        _compile([("broken.spec.json", "{not json")])
+        baseline.compile([("broken.spec.json", "{not json")])
+    with pytest.raises(errors.KliError) as e:   # under-classified effects stay refused
+        baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF, mutability="read", effects=["read", "local-write"]))])
+    assert e.value.code == "CATALOG_INVALID"
 
 
-def test_is_upgraded_follows_the_compiled_tables(monkeypatch):
-    tables = _compile([("status.spec.json", _upgraded(("status",)))])
+def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
+    tables = baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF))])
     monkeypatch.setattr(cat, "_load", lambda: tables)
-    assert cat.is_upgraded(("status",)) and cat.is_upgraded(("schema",))
+    assert cat.is_upgraded(LEGACY_LEAF) and cat.is_upgraded(("schema",))
     assert not cat.is_upgraded(("rotate",)) and not cat.is_upgraded(("vc", "create"))
+    monkeypatch.setattr(cat, "_load", lambda: baseline.tables)
+    assert not cat.is_upgraded(LEGACY_LEAF)
