@@ -1,0 +1,257 @@
+{
+  "contract_version": "1",
+  "command": "kli list",
+  "path": [
+    "list"
+  ],
+  "status": "upgraded",
+  "summary": "List the local identifiers of a keystore in record-key (prefix) order, one 'alias (prefix)' line each. --verbose adds each identifier's current accepted event (null/'no accepted event' when there is none, e.g. a pending group); it never shows history (see kli status --verbose). --limit N bounds a page, --cursor resumes after an opaque position from the previous page's next_cursor, --fields alias,prefix,kind,namespace,accepted,current_event projects each row and always keeps prefix. Opens the keystore readonly; no Habery, no creation, no repair.",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "verbose": {
+        "type": "boolean"
+      },
+      "limit": {
+        "type": "string",
+        "pattern": "^[1-9][0-9]{0,5}$"
+      },
+      "cursor": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "fields": {
+        "type": "string",
+        "pattern": "^(alias|prefix|kind|namespace|accepted|current_event)(,(alias|prefix|kind|namespace|accepted|current_event)){0,5}$"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "verbose",
+      "flags": [
+        "--verbose",
+        "-V"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "limit",
+      "flags": [
+        "--limit"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "cursor",
+      "flags": [
+        "--cursor"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "fields",
+      "flags": [
+        "--fields"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "identifiers"
+    ],
+    "properties": {
+      "identifiers": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "prefix"
+          ],
+          "properties": {
+            "alias": {
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "single",
+                "group",
+                "external",
+                "external-group"
+              ]
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "accepted": {
+              "type": "boolean"
+            },
+            "current_event": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "v",
+                    "t",
+                    "d",
+                    "i",
+                    "s"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "item_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "prefix"
+    ],
+    "properties": {
+      "alias": {
+        "type": "string"
+      },
+      "prefix": {
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "single",
+          "group",
+          "external",
+          "external-group"
+        ]
+      },
+      "namespace": {
+        "type": "string"
+      },
+      "accepted": {
+        "type": "boolean"
+      },
+      "current_event": {
+        "oneOf": [
+          {
+            "type": "null"
+          },
+          {
+            "type": "object",
+            "required": [
+              "v",
+              "t",
+              "d",
+              "i",
+              "s"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "formats": [
+    "human",
+    "json",
+    "ndjson"
+  ],
+  "features": [
+    "--limit",
+    "--cursor",
+    "--fields"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}

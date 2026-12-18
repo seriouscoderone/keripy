@@ -1,21 +1,25 @@
 # -*- encoding: utf-8 -*-
 """
 KERI
-keri.kli.commands module
+keri.kli.commands.event module
 
+``kli event`` (W-23 / P2-T1-reads): the current accepted event of a local
+identifier, read through the typed readonly service
+``keri.cli.services.identifiers.event_operation``. A missing alias is a
+typed not-found failure (B6) and every failure is reported, never a silent
+exit 0 (B8). Human mode prints the selected parts in the legacy order;
+machine mode returns all of them. ``--raw`` is the event body only, not a
+signed-message export.
 """
 import argparse
 import json
+import os
 
 from hio.base import doing
-from hio.help import ogler
 
-from ..common import Parsery, existingHby, aliasInput
+from ..common import Parsery
 
-from ...kering import ConfigurationError
-
-
-logger = ogler.getLogger()
+PATH = ("event",)
 
 parser = argparse.ArgumentParser(description='Print an event from an AID, or specific values from an event (defaults to latest event).', 
                                  parents=[Parsery.keystore()])
@@ -31,6 +35,172 @@ parser.add_argument('--raw', '-r', help='Print the raw, signed value of the even
 parser.add_argument('--json', '-j', help='Pretty print the JSON of the event.', action="store_true")
 parser.add_argument('--seal', help='Print an anchorable seal of the event in question.', action="store_true")
 
+SELECTORS = ("said", "sn", "snh", "raw", "json", "seal")
+
+
+def run_cli(parsed, *, flags, budget, renderer):
+    """Resolve input, run the typed read once, render once."""
+    from ..common import catalog, errors
+    from ..services import identifiers
+    spec = catalog.describe(PATH)
+    values, selector, credential, warnings = _inputs(spec, parsed, flags, budget, renderer)
+    if not values.get("alias"):
+        raise errors.usage_error("MISSING_ARGUMENT", argument="--alias")
+    request = identifiers.EventRequest(keystore=selector, alias=values["alias"])
+    data, more, error = _run(identifiers.event_operation, request, credential, flags=flags, budget=budget)
+    warnings += more
+    if error is not None:
+        return renderer.error(error)
+    if renderer.mode.machine:
+        return renderer.result(data, warnings=warnings)
+    _human(data, {s: bool(values.get(s, False)) for s in SELECTORS}, renderer.stdout)
+    return 0
+
+
+def _human(data, selected, out):
+    """The legacy selection order: said, sn, snh, raw, json, seal."""
+    if selected["said"]:
+        out.write(f"{data['said']}\n")
+    if selected["sn"]:
+        out.write(f"{data['sn']}\n")
+    if selected["snh"]:
+        out.write(f"{data['snh']}\n")
+    if selected["raw"]:
+        out.write(f"{data['raw']}\n")
+    if selected["json"]:
+        out.write(json.dumps(data["event"], indent=1) + "\n")
+    if selected["seal"]:
+        out.write(json.dumps(dict(i=data["seal"]["i"], s=data["seal"]["s"], d=data["seal"]["d"])) + "\n")
+    out.flush()
+
+
+# Fixed public wording for the failure codes this command can expose
+# (architect W-25/A2): code -> (message, suggested action). No runtime
+# value is ever interpolated.
+_TEMPLATES = {
+    'KEYSTORE_NOT_FOUND': ('the keystore does not exist',
+                              'run kli init first or check --name/--base'),
+    'KEYSTORE_UNREADABLE': ('the keystore could not be read without writing; nothing was repaired',
+                               'inspect the keystore with the previous kli'),
+    'PASSPHRASE_NOT_APPLICABLE': ('a passcode was supplied but the keystore is not encrypted',
+                                     'unset KLI_KEYSTORE_PASSCODE or drop --passcode/--passcode-file/--passcode-fd'),
+    'INPUT_REQUIRED': ('the keystore is encrypted; a passcode is required',
+                          'pass --passcode-file PATH or --passcode-fd N, or set KLI_KEYSTORE_PASSCODE'),
+    'KEYSTORE_AUTH_FAILED': ('the keystore could not be opened with the supplied passcode',
+                                'check the passcode source'),
+    'STATE_INVALID': ('the stored identifier state is inconsistent; nothing was repaired',
+                         'inspect the keystore with the previous kli'),
+    'ALIAS_NOT_FOUND': ('no local identifier has that alias',
+                           'run kli list to see the local aliases'),
+    'UNSUPPORTED_RECORD': ("this identifier's record kind is not supported by this command",
+                              'run kli list to see the record kind'),
+}
+
+def _inputs(spec, parsed, flags, budget, renderer):
+    """Explicit values merged once by key presence with each parameter's
+    environment fallback (applied at execution only), schema validation of
+    the public values, then the passcode slot through the accepted source
+    resolver and the readonly H-12 applicability check. When no source is
+    selected, output is human and --non-interactive is absent, an encrypted
+    keystore's passcode is collected with the public bounded prompt on the
+    original budget (W-25/A5; it refuses with input-required without a
+    terminal); otherwise a missing required passcode is input-required."""
+    from ..common import catalog, errors, secrets
+    values = dict(parsed)
+    for p in spec["parameters"]:
+        if p["name"] not in values and not p["secret"]:
+            for env_name in p["env"]:
+                if env_name in os.environ:
+                    values[p["name"]] = os.environ[env_name]
+                    break
+    passcode_arg = values.pop("passcode", None)
+    if "name" not in values:
+        raise errors.usage_error("MISSING_ARGUMENT", argument="--name")
+    catalog.validate_input(spec, values)
+    for flag in flags.secret_flags:
+        if secrets.RUNTIME_SLOT_FLAGS[flag][0] != "passcode":
+            raise errors.usage_error("UNSUPPORTED_CAPABILITY", argument="--" + flag,
+                                     message="this secret source is not delivered to this command in this release")
+    selector = _selector(values)
+    renderer.keystore = selector.name
+    slot = {"bran": passcode_arg}
+    slot.update(secrets.runtime_slot_values(flags.secret_flags))
+    passcode, warnings = secrets.resolve_slot("passcode", slot, env=os.environ, budget=budget)
+    warnings = tuple(dict(w) for w in warnings)
+    if not renderer.mode.machine:
+        for w in warnings:
+            renderer.diagnostic(f"kli: warning [{w['code']}]: {w['message']}")
+        warnings = ()
+    permitted = passcode is None and not renderer.mode.machine and not flags.non_interactive
+    aeid = secrets.guard_passcode_applicability(selector.name, selector.base,
+                                                passcode_selected=passcode is not None, interactive=permitted)
+    from ..services.identifiers import Credential
+    if passcode is None and aeid:
+        from ..common.existing import prompt_passcode
+        return values, selector, _Prompted(Credential(prompt_passcode(budget=budget))), warnings
+    return values, selector, (Credential(passcode) if passcode is not None else None), warnings
+
+
+class _Prompted:
+    """A credential collected at the terminal: only these are re-prompted
+    after an authentication failure (W-25/A5); a selected source never is."""
+    __slots__ = ("credential",)
+
+    def __init__(self, credential):
+        self.credential = credential
+
+
+_PROMPT_ATTEMPTS = 3      # legacy setupHby: three attempts in total, all on one budget
+
+
+def _selector(values):
+    from ..common import errors
+    from ..services.identifiers import KeystoreSelector
+    try:
+        return KeystoreSelector(name=values["name"], base=values.get("base", ""))
+    except ValueError:
+        raise errors.usage_error("INVALID_ARGUMENT", argument="--name") from None
+
+
+def _run(builder, request, credential, *, flags=None, budget=None):
+    """Execute the typed operation under the original budget, finalize once
+    after cleanup, then give a recognized domain failure this command's
+    fixed wording (architect W-25/A2); code, category, observation and
+    warnings are kept, and unknown codes keep the central fallback."""
+    from ..common import catalog, errors
+    from ..common.runtime import installation_lock_root
+    from ..services import runtime
+    from ..services.types import RunPolicy
+    from ...app.keeping import Keeper
+    policy = RunPolicy() if flags is None else RunPolicy(timeout_s=flags.timeout, lock_timeout_s=flags.lock_timeout,
+                                                         once=flags.once)
+    prompted = isinstance(credential, _Prompted)
+    if prompted:
+        credential = credential.credential
+    attempts = 1
+    while True:
+        # each attempt is a fresh operation; execute() has closed every store
+        # and released the lease before it returns, so nothing is held while
+        # the next passcode is read (W-25/A5)
+        operation = builder(request, credential=credential, lock_root=installation_lock_root(Keeper))
+        outcome = runtime.execute(operation, policy=policy, budget=budget)
+        data, warnings, error = errors.finalize_outcome(outcome, public_flags=catalog.public_flags(PATH))
+        if not (prompted and attempts < _PROMPT_ATTEMPTS and error is not None
+                and error.code == "KEYSTORE_AUTH_FAILED"):
+            break
+        from ..common.existing import prompt_passcode
+        from ..services.identifiers import Credential
+        credential = Credential(prompt_passcode(budget=budget))
+        attempts += 1
+    if error is not None and error.code in _TEMPLATES:
+        message, suggestion = _TEMPLATES[error.code]
+        error = error.with_observation(error.observation, message=message, suggested_action=suggestion)
+    return data, tuple(warnings), error
+
+
+# ---------------------------------------------------------------------------
+# Legacy direct-caller entry
+# ---------------------------------------------------------------------------
 
 def handler(args):
     kwa = dict(args=args)
@@ -38,44 +208,16 @@ def handler(args):
 
 
 def event(tymth, tock=0.0, **opts):
-    """ Command line status handler
-
-    """
+    """Legacy doer: the same typed read and selection; a failure raises its
+    typed error (B6/B8)."""
+    import sys
     _ = (yield tock)
     args = opts["args"]
-    name = args.name
-    alias = args.alias
-    base = args.base
-    bran = args.bran
-
-    try:
-        with existingHby(name=name, base=base, bran=bran) as hby:
-            if alias is None:
-                alias = aliasInput(hby)
-
-            hab = hby.habByName(alias)
-            if hab is None:
-                print(f"{alias} is not a valid identifier")
-
-            if args.said:
-                print(hab.kever.serder.said)
-
-            if args.sn:
-                print(hab.kever.sn)
-
-            if args.snh:
-                print(hab.kever.serder.snh)
-
-            if args.raw:
-                print(hab.kever.serder.raw.decode("utf-8"))
-
-            if args.json:
-                print(hab.kever.serder.pretty())
-
-            if args.seal:
-                seal = dict(i=hab.pre, s=hab.kever.serder.snh, d=hab.kever.serder.said)
-                print(json.dumps(seal))
-
-    except ConfigurationError as e:
-        print(f"identifier prefix for {name} does not exist, incept must be run first", )
-        return -1
+    from ..services import identifiers
+    credential = identifiers.Credential(args.bran) if args.bran else None
+    request = identifiers.EventRequest(keystore=_selector({"name": args.name, "base": args.base or ""}),
+                                       alias=args.alias)
+    data, _, error = _run(identifiers.event_operation, request, credential)
+    if error is not None:
+        raise error
+    _human(data, {s: bool(getattr(args, s, False)) for s in SELECTORS}, sys.stdout)

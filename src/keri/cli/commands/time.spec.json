@@ -1,0 +1,49 @@
+{
+  "contract_version": "1",
+  "command": "kli time",
+  "path": [
+    "time"
+  ],
+  "status": "upgraded",
+  "summary": "Print the current UTC time (ISO 8601). Opens no keystore.",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "parameters": [],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "time"
+    ],
+    "properties": {
+      "time": {
+        "type": "string"
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    7,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [],
+    "emits": []
+  }
+}
