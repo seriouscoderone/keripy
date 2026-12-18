@@ -685,3 +685,118 @@ def secret_file(tmp_path, value, name="pc"):
     path.write_text(value + "\n")
     os.chmod(path, 0o600)
     return str(path)
+
+
+# ---------------------------------------------------------------------------
+# W-24/D2: the public readonly seam (architect #1608/#1611/#1612/#1625).
+# Behaviour-preserving extraction: the W-23 tests above are unchanged.
+# ---------------------------------------------------------------------------
+
+def _seam(selector, credential, body):
+    """Run ``body(scope)`` once inside a real operation scope under W-23 read claims."""
+    from keri.cli.services.types import Operation
+
+    def factory(scope):
+        from hio.base import doing
+
+        class Body(doing.Doer):
+            def recur(self, tyme):
+                try:
+                    value = body(scope)
+                    outcome = ids._success(value)
+                except ids.IdentifierRefusal as refusal:
+                    outcome = ids.failure(refusal.code, cleanup=refusal.cleanup, **refusal.details)
+                scope.record(outcome)
+                return True
+        return [Body()]
+
+    from keri.app.keeping import Keeper
+    from keri.cli.common.runtime import installation_lock_root
+    op = Operation(request=ids.TimeRequest(), access=ids.read_access(selector, installation_lock_root(Keeper)),
+                   factory=factory, finish=lambda scope: None)
+    return execute(op)
+
+
+def test_seam_open_returns_borrowed_readonly_handles(scratch):
+    pres = build("e", bran=PASSCODE, aliases=("a1", "a2"))
+    before = scratch.snapshot("e")
+
+    def body(scope):
+        view = ids.open_readonly_keystore(scope, sel("e"), ids.Credential(PASSCODE))
+        assert view.ks.readonly and view.db.readonly
+        assert "<borrowed>" in repr(view) and PASSCODE not in repr(view)
+        with pytest.raises(TypeError):
+            import pickle
+            pickle.dumps(view)
+        habord = ids.select_habitat(view.db, "a2")
+        kever = ids.current_kever(view.db, habord.hid)
+        assert ids.current_kever(view.db, "E" + "A" * 43) is None
+        return {"pre": habord.hid, "sn": kever.sn}
+
+    assert ok(_seam(sel("e"), None, body)) == {"pre": pres["a2"], "sn": 0}
+    assert scratch.snapshot("e") == before
+
+
+@pytest.mark.parametrize("name,bran,credential,code", [
+    ("absent", None, None, "KEYSTORE_NOT_FOUND"),
+    ("e", PASSCODE, None, "INPUT_REQUIRED"),
+    ("e", PASSCODE, "X" + PASSCODE[1:], "KEYSTORE_AUTH_FAILED"),
+    ("u", None, PASSCODE, "PASSPHRASE_NOT_APPLICABLE"),
+])
+def test_seam_refusals_equal_the_w23_opener(scratch, name, bran, credential, code):
+    if name != "absent":
+        build(name, bran=bran)
+    cred = ids.Credential(credential) if credential else None
+    seen = {}
+
+    def body(scope):
+        try:
+            ids.open_readonly_keystore(scope, sel(name), cred)
+        except ids.IdentifierRefusal as refusal:
+            seen["seam"] = (refusal.code, refusal.kind)
+            raise
+    _seam(sel(name), cred, body)
+
+    def legacy(scope):
+        try:
+            ids._open_keystore(scope, sel(name), cred)
+        except ids._Refused as refusal:
+            seen["w23"] = (refusal.code, refusal.kind)
+            raise
+    _seam(sel(name), cred, legacy)
+    assert seen["seam"] == seen["w23"] == (code, ids.FAILURE_KINDS[code])
+
+
+def test_seam_selection_and_damaged_state_refuse(scratch):
+    build("m", aliases=("a1", "a2"))
+    for alias, code in ((None, "ALIAS_REQUIRED"), ("zz", "ALIAS_NOT_FOUND")):
+        out = _seam(sel("m"), None,
+                    lambda scope, alias=alias: ids.select_habitat(ids.open_readonly_keystore(scope, sel("m"), None).db,
+                                                                   alias))
+        failed(out, code, ids.FAILURE_KINDS[code])
+
+
+def test_seam_decrypter_matches_the_keystore_secret(scratch):
+    pres = build("e", bran=PASSCODE)
+    build("u")
+
+    def encrypted(scope):
+        view = ids.open_readonly_keystore(scope, sel("e"), ids.Credential(PASSCODE))
+        decrypter = ids.keystore_decrypter(view.ks, ids.Credential(PASSCODE))
+        kever = ids.current_kever(view.db, pres["a1"])
+        signer = view.ks.pris.get(kever.verfers[0].qb64, decrypter=decrypter)
+        return {"match": signer.verfer.qb64 == kever.verfers[0].qb64}
+
+    def unencrypted(scope):
+        view = ids.open_readonly_keystore(scope, sel("u"), None)
+        return {"none": ids.keystore_decrypter(view.ks, None) is None}
+
+    assert ok(_seam(sel("e"), None, encrypted)) == {"match": True}
+    assert ok(_seam(sel("u"), None, unencrypted)) == {"none": True}
+
+
+def test_seam_names_are_public_and_w23_aliases_are_kept():
+    assert ids._Refused is ids.IdentifierRefusal
+    for name in ("open_readonly_keystore", "current_kever", "select_habitat", "keystore_decrypter",
+                 "IdentifierRefusal", "ReadonlyKeystore", "verify_passcode", "read_access"):
+        assert not name.startswith("_") and hasattr(ids, name)

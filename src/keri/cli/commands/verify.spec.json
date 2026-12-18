@@ -1,0 +1,195 @@
+{
+  "contract_version": "1",
+  "command": "kli verify",
+  "path": [
+    "verify"
+  ],
+  "status": "upgraded",
+  "summary": "Verify indexed signatures on text or a file (@path) against the signer's current keys, each on its own (no threshold or history check); readonly.",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "prefix": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "text": {
+        "type": "string",
+        "minLength": 1
+      },
+      "signature": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "required": [
+      "prefix",
+      "text",
+      "signature"
+    ]
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "prefix",
+      "flags": [
+        "--prefix"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "text",
+      "flags": [
+        "--text",
+        "-t"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "signature",
+      "flags": [
+        "--signature",
+        "-s"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "prefix",
+      "sn",
+      "said",
+      "scope",
+      "signatures"
+    ],
+    "properties": {
+      "prefix": {
+        "type": "string"
+      },
+      "sn": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "said": {
+        "type": "string"
+      },
+      "scope": {
+        "const": "current-keys"
+      },
+      "signatures": {
+        "type": "array",
+        "minItems": 1,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "index",
+            "valid"
+          ],
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "valid": {
+              "const": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}

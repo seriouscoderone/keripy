@@ -199,14 +199,25 @@ class EventRequest(_KeystoreRequest):
 # Outcomes
 # ---------------------------------------------------------------------------
 
-class _Refused(Exception):
-    """Internal carrier of a typed failure out of a read body."""
+class IdentifierRefusal(Exception):
+    """A recognized refusal of the readonly identifier seam (W-24/D2,
+    architect #1608/#1612): a fixed public ``code`` from FAILURE_KINDS, the
+    observed ``cleanup`` evidence and fixed public ``details`` only. Callers
+    catch it explicitly and map ``kind`` into their own recorded outcome,
+    preserving any effects they made earlier; anything else stays internal."""
 
     def __init__(self, code, cleanup="unknown", **details):
         super().__init__(code)
         self.code = code
         self.cleanup = cleanup
         self.details = details
+
+    @property
+    def kind(self):
+        return FAILURE_KINDS[self.code]
+
+
+_Refused = IdentifierRefusal          # W-23 internal name, unchanged behaviour
 
 
 def _observation(cleanup="unknown", aid=None, sn=None, said=None):
@@ -278,30 +289,76 @@ def verify_passcode(aeid, credential):
     verifySeed. User material the library cannot derive from (short, or a
     ConversionError such as a non-Base64 character) does not verify; a
     stored marker that does not decode is an invalid state."""
-    from ...core.coring import MtrDex
-    from ...core.signing import Encrypter, Salter
-    from ...kering import ConversionError
+    from ...core.signing import Encrypter
     try:
         encrypter = Encrypter(verkey=aeid)
     except (ValueError, KeriError):
         raise _Refused("STATE_INVALID", resource_type="keystore") from None
-    bran = credential.reveal().replace("-", "")
-    if len(bran) < 21:
+    signer = _passcode_signer(credential)
+    if signer is None:
         return False
-    try:
-        signer = Salter(qb64=MtrDex.Salt_128 + "A" + bran[:21]).signer(transferable=False, tier=None, temp=False)
-    except (ValueError, ConversionError):
-        return False                       # fixed redaction: no text of the material escapes
     return bool(encrypter.verifySeed(signer.qb64))
 
 
+def _passcode_signer(credential):
+    """The Habery seed signer of a passcode (habbing.py:262-269): hyphens
+    removed, the first 21 characters, tier None, temp False. None when the
+    library cannot derive from the material (short or not Base64)."""
+    from ...core.coring import MtrDex
+    from ...core.signing import Salter
+    from ...kering import ConversionError
+    bran = credential.reveal().replace("-", "")
+    if len(bran) < 21:
+        return None
+    try:
+        return Salter(qb64=MtrDex.Salt_128 + "A" + bran[:21]).signer(transferable=False, tier=None, temp=False)
+    except (ValueError, ConversionError):
+        return None                        # fixed redaction: no text of the material escapes
+
+
+@dataclass(frozen=True)
+class ReadonlyKeystore:
+    """Borrowed readonly handles of one admitted keystore. They are owned by
+    the operation scope that opened them and are valid only inside it;
+    never return them, or anything that holds them, in a public result."""
+    ks: object
+    db: object
+
+    def __repr__(self):
+        return "ReadonlyKeystore(<borrowed>)"
+
+    def __reduce__(self):
+        raise TypeError("borrowed keystore handles cannot be serialized")
+
+
+def open_readonly_keystore(scope, selector, credential, *, session=None):
+    """Public seam (W-24/D2): the W-23 admitted readonly open, unchanged.
+    Lazily opens, under the operation's already-admitted claims, a
+    ReadSession owned by ``scope`` before the first open; refusals raise
+    IdentifierRefusal in the legacy order (aeid, Baser, passcode).
+
+    ``session`` (W-24/D-B2-1, architect #1680): a ReadSession the caller
+    already registered with this same ``scope``. It is borrowed: the seam
+    neither registers nor closes it, so the caller may close the readonly
+    phase early; no handle or view survives that close."""
+    return _open_admitted(scope, selector, credential, session=session)
+
+
 def _open_keystore(scope, selector, credential):
+    """W-23 internal entry: the readonly Baser of the admitted open."""
+    return _open_admitted(scope, selector, credential).db
+
+
+def _open_admitted(scope, selector, credential, *, session=None):
     """Open the keystore readonly in the legacy order: aeid present, then
     the Baser (migration/orphan refusal), then passcode verification.
-    Returns the readonly Baser; refusals raise _Refused."""
+    Returns both readonly handles; refusals raise _Refused."""
     from ...app.keeping import Keeper
     from ...db.basing import Baser
-    session = scope.own(ReadSession())
+    if session is None:
+        session = scope.own(ReadSession())
+    elif not isinstance(session, ReadSession):
+        raise TypeError("session must be a ReadSession owned by this operation")
     try:
         ks = session.open(Keeper, name=selector.name, base=selector.base)
     except StoreMissing:
@@ -331,7 +388,35 @@ def _open_keystore(scope, selector, credential):
         raise _Refused("STATE_INVALID", resource_type="state") from None
     if aeid and not verify_passcode(aeid, credential):
         raise _Refused("KEYSTORE_AUTH_FAILED", resource_type="keystore")
-    return db
+    return ReadonlyKeystore(ks=ks, db=db)
+
+
+def current_kever(db, pre):
+    """Public seam (W-24/D2): accepted key state of ``pre`` from a readonly
+    Baser, or None only when no state record exists; damaged references
+    raise IdentifierRefusal(STATE_INVALID)."""
+    return _kever(db, pre)
+
+
+def select_habitat(db, alias):
+    """Public seam (W-24/D2): the W-25/A1 selection (explicit alias, else
+    the only local identifier) returning the habitat record."""
+    return _select(db, alias)
+
+
+def keystore_decrypter(ks, credential):
+    """Public seam (W-24/D2, advisor W-24/Q1 B-Q1): the Decrypter of an
+    admitted encrypted keystore, from the same legacy seed derivation as
+    verify_passcode; None for an unencrypted keystore. Call only after
+    open_readonly_keystore admitted ``credential``; never expose the result."""
+    from ...core.signing import Decrypter
+    aeid = ks.gbls.get("aeid")
+    if not aeid:
+        return None
+    signer = _passcode_signer(credential)
+    if signer is None:
+        raise _Refused("KEYSTORE_AUTH_FAILED", resource_type="keystore")
+    return Decrypter(seed=signer.qb64)
 
 
 # ---------------------------------------------------------------------------

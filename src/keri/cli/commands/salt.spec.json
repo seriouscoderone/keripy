@@ -1,0 +1,87 @@
+{
+  "contract_version": "1",
+  "command": "kli salt",
+  "path": [
+    "salt"
+  ],
+  "status": "upgraded",
+  "summary": "Generate a new random salt and publish it to a new private file (--write-file); shown raw only on a real terminal.",
+  "mutability": "local-write",
+  "effects": [
+    "read",
+    "local-write"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "write_file": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "pattern": "^[^\u0000-\u001f]*[^/\u0000-\u001f]$"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "write_file",
+      "flags": [
+        "--write-file"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "kind",
+      "path",
+      "mode",
+      "written"
+    ],
+    "properties": {
+      "kind": {
+        "const": "salt"
+      },
+      "path": {
+        "type": "string",
+        "minLength": 1
+      },
+      "mode": {
+        "const": "0600"
+      },
+      "written": {
+        "const": true
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [
+    "--write-file"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [],
+    "emits": []
+  }
+}
