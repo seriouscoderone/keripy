@@ -20,6 +20,7 @@ import time
 from types import MethodType
 
 from .common import errors
+from .common import catalog as _catalog
 from .common.catalog import build_parser, lex, public_flags, public_paths
 from .common.locking import acquire_lease
 from .common.outputting import OutputMode, Renderer, command_string, resolve_output
@@ -837,6 +838,82 @@ def _admit_and_run(renderer, lexed, flags, budget, gate):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Discovery routes (ADR-002 §4; W-7): capabilities, schema and leaf --describe
+# are answered from the inert catalog in every output mode, before any legacy
+# import, secret/config read, admission, lease or HIO work.
+# ---------------------------------------------------------------------------
+
+def _first_stripped_option(argv, kept):
+    """Name (never value) of the first argv token that parse_runtime_flags
+    removed; None when nothing was stripped."""
+    kept = list(kept)
+    j = 0
+    for tok in argv:
+        if j < len(kept) and tok == kept[j]:
+            j += 1
+            continue
+        return tok.split("=", 1)[0] if tok.startswith("-") else None
+    return None
+
+
+def _remaining_after_path(lexed):
+    tokens = list(lexed.argv)
+    for part in lexed.path:
+        if part in tokens:
+            tokens.remove(part)
+    return tokens
+
+
+def _dispatch_discovery(renderer, argv, flags, lexed, mode):
+    """Return an exit code for a discovery request. Only the path, the
+    output selector, --describe and explicit help are accepted (ADR-002 §4);
+    an execution, runtime or secret-source option is usage error 2 and no
+    source is ever loaded or echoed."""
+    if len(flags.argv) != len(argv):
+        return renderer.error(errors.usage_error("INVALID_ARGUMENT", argument=_first_stripped_option(argv, flags.argv),
+                                                 message="runtime and secret-source options are not accepted by discovery"))
+    remaining = _remaining_after_path(lexed)
+    if lexed.describe:
+        if lexed.leaf is None:
+            return renderer.error(errors.usage_error("COMMAND_REQUIRED", resource_type="command"))
+        if remaining:
+            first = remaining[0]
+            return renderer.error(errors.usage_error("INVALID_ARGUMENT", argument=first if first.startswith("-") else None,
+                                                     message="--describe accepts only the command path and the output selector"))
+        spec = _catalog.describe(("schema",))
+        if mode.machine and mode.value not in spec["formats"]:
+            return renderer.error(errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command"))
+        data = _catalog.describe(lexed.path)
+    else:
+        spec = _catalog.describe(lexed.path)
+        if mode.machine and mode.value not in spec["formats"]:
+            return renderer.error(errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command"))
+        parser = _catalog.build_parser(spec)
+        try:
+            namespace, extras = parser.parse_known_args(remaining)
+        except SystemExit:
+            return renderer.error(errors.usage_error("INVALID_ARGUMENT"))
+        if extras:
+            flags_known = sorted(public_flags(lexed.path))
+            hints = []
+            for tok in extras:
+                if tok.startswith("-"):
+                    hints.extend(difflib.get_close_matches(tok.split("=", 1)[0], flags_known, n=2, cutoff=0.6))
+            code = "UNRECOGNIZED_ARGUMENT" if any(t.startswith("-") for t in extras) else "INVALID_ARGUMENT"
+            return renderer.error(errors.usage_error(code, did_you_mean=tuple(dict.fromkeys(hints))))
+        values = _catalog.validate_input(spec, _catalog.normalize_input(spec, namespace))
+        if lexed.path == ("capabilities",):
+            data = _catalog.capabilities()
+        else:
+            data = _catalog.schema_data(tuple(values.get("path", ())))
+    if mode.machine:
+        return renderer.result(data)
+    renderer.stdout.write(_catalog.render_human(data))
+    renderer.stdout.flush()
+    return errors.EXIT_SUCCESS
+
+
 def main(argv=None):
     started = time.monotonic()
     argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -863,6 +940,9 @@ def main(argv=None):
 
         if lexed.leaf is not None and lexed.help:
             return _dispatch_legacy(renderer, lexed, flags)
+
+        if lexed.describe or tuple(lexed.path) in _catalog.DISCOVERY_PATHS:
+            return _dispatch_discovery(renderer, argv, flags, lexed, mode)
 
         if lexed.leaf is None:
             if mode.machine:

@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:keri:kli:command:1",
+  "title": "Proposed command descriptor v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "command",
+    "path",
+    "status",
+    "summary",
+    "mutability",
+    "effects",
+    "input_schema",
+    "parameters",
+    "result_schema",
+    "item_schema",
+    "formats",
+    "features",
+    "exit_codes",
+    "protocol_versions"
+  ],
+  "properties": {
+    "contract_version": {"const": "1"},
+    "command": {"type": "string", "pattern": "^kli(?: [a-z][a-z0-9_-]*)*$"},
+    "path": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*$"}},
+    "status": {"enum": ["legacy", "upgraded"]},
+    "summary": {"type": "string"},
+    "mutability": {"enum": ["read", "local-write", "kel-irreversible", "network-coord"]},
+    "effects": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]}
+    },
+    "input_schema": {"type": ["object", "null"]},
+    "parameters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "flags", "arity", "secret", "env"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "flags": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^-{1,2}[^= ]+$"}
+          },
+          "arity": {"enum": ["0", "1", "*", "+"]},
+          "secret": {"type": "boolean"},
+          "env": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {"type": "string", "pattern": "^KLI_[A-Z0-9_]+$"}
+          }
+        }
+      }
+    },
+    "result_schema": {"type": ["object", "null"]},
+    "item_schema": {"type": ["object", "null"]},
+    "formats": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"enum": ["human", "json", "ndjson"]}
+    },
+    "features": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^--[a-z][a-z0-9-]*$"}
+    },
+    "exit_codes": {
+      "type": "array",
+      "minItems": 0,
+      "uniqueItems": true,
+      "items": {"enum": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 130]}
+    },
+    "protocol_versions": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["reads", "emits"],
+      "properties": {
+        "reads": {"type": "array", "uniqueItems": true, "items": {"enum": ["1.0", "2.0"]}},
+        "emits": {"type": "array", "uniqueItems": true, "items": {"enum": ["1.0", "2.0"]}}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "legacy"}}},
+      "then": {
+        "properties": {
+          "input_schema": {"type": "null"},
+          "result_schema": {"type": "null"},
+          "item_schema": {"type": "null"},
+          "formats": {"const": ["human"]},
+          "features": {"const": []},
+          "protocol_versions": {"type": "null"},
+          "exit_codes": {"const": []}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"status": {"const": "upgraded"}}},
+      "then": {
+        "properties": {
+          "input_schema": {"type": "object"},
+          "result_schema": {"type": "object"},
+          "formats": {"allOf": [{"contains": {"const": "human"}}, {"contains": {"const": "json"}}]},
+          "exit_codes": {"minItems": 1}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"formats": {"contains": {"const": "ndjson"}}}},
+      "then": {"properties": {"item_schema": {"type": "object"}}},
+      "else": {"properties": {"item_schema": {"type": "null"}}}
+    }
+  ]
+}

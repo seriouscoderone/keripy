@@ -1,0 +1,297 @@
+# -*- encoding: utf-8 -*-
+"""
+W-7 / W-8 PKG-DATA: packaged schema copies, ADR-007 resource selection and
+installed-catalog parity. Section S: the schema resource package. Section B:
+scratch wheel/sdist/rebuilt-wheel resource maps and decoy exclusion. Section I:
+fresh non-editable venv cold-subprocess parity.
+"""
+import hashlib
+from importlib import resources
+
+import pytest
+
+# Frozen contract bytes at keripy-wt-arch 22abf8471ecda2bc6dc2de41c6aed933263cb374
+# (docs/decisions/contracts/). The documentation checkout is not needed here.
+FROZEN_SCHEMA_SHA256 = {
+    "envelope-v1.schema.json": "80b463bbdb73e786860c95146648be8d35eb3f5e5a617ea4cd654f62ae047934",
+    "command-v1.schema.json": "80aec75f6173cdb387d58f21befdc22f023e9d78d5e6a869be70b6cada44af40",
+    "capabilities-v1.schema.json": "4cf10c3247a94c837b1bb2ebb79e36f0de49b7d5ebca19c3effcbf447ede2741",
+    "preview-v1.schema.json": "3c4295705ceaba0e42be09171b5df471261c67347a7c48f6cdd5d3a6185fd07e",
+}
+
+
+# ---------------------------------------------------------------------------
+# Section S: schema resource package
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name,digest", sorted(FROZEN_SCHEMA_SHA256.items()))
+def test_s_packaged_schema_copy_is_byte_identical_to_frozen_contract(name, digest):
+    data = resources.files("keri.cli.common.schemas").joinpath(name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == digest
+
+
+def test_s_schema_package_initializer_is_empty_and_inert():
+    init = resources.files("keri.cli.common.schemas").joinpath("__init__.py").read_bytes()
+    assert init == b""
+
+
+# ---------------------------------------------------------------------------
+# Section B: ADR-007 resource selection in scratch wheel / sdist / rebuilt wheel
+# ---------------------------------------------------------------------------
+
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+SRC = ROOT / "src"
+SCHEMA_NAMES = tuple(sorted(FROZEN_SCHEMA_SHA256))
+
+# Synthetic public fixtures (never valid descriptors, never loaded by the CLI):
+# root, nested, deeper regular package, and a future arbitrary-depth package.
+FIXTURES = {
+    "keri/cli/commands/w7-root-fixture.spec.json": b'{"fixture":"root"}\n',
+    "keri/cli/commands/vc/w7-nested-fixture.spec.json": b'{"fixture":"nested"}\n',
+    "keri/cli/commands/vc/schema/w7-deep-fixture.spec.json": b'{"fixture":"deep"}\n',
+    "keri/cli/commands/w7_probe/a/b/c/w7-arbitrary-fixture.spec.json": b'{"fixture":"arbitrary"}\n',
+}
+DECOYS = {
+    "keri/cli/common/schemas/unapproved-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/w7-unrelated.json": b'{"exclude":true}\n',
+    "keri/cli/commands/w7-unrelated.json": b'{"exclude":true}\n',
+    "keri/cli/commands/vc/schema/w7-unrelated.json": b'{"exclude":true}\n',
+    "keri/app/w7-unrelated.spec.json": b'{"exclude":true}\n',
+}
+
+
+def _tracked_resources():
+    """Expected {relative_path: sha256} for the real seed, four schemas and
+    every tracked command sidecar in the source tree."""
+    expected = {"keri/cli/common/legacy-catalog.json": _sha(SRC / "keri/cli/common/legacy-catalog.json")}
+    for name in SCHEMA_NAMES:
+        expected["keri/cli/common/schemas/" + name] = _sha(SRC / "keri/cli/common/schemas" / name)
+    for path in sorted((SRC / "keri/cli/commands").rglob("*.spec.json")):
+        expected[path.relative_to(SRC).as_posix()] = _sha(path)
+    return expected
+
+
+def _sha(path_or_bytes):
+    data = path_or_bytes if isinstance(path_or_bytes, bytes) else pathlib.Path(path_or_bytes).read_bytes()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _scratch_tree(target, *, synthetic=True):
+    """Fresh snapshot of setup.py + src/ (no build/, dist/, egg-info, caches).
+    With synthetic=False the tree is the exact source: that build is the one
+    installed for parity, because the synthetic sidecars are deliberately
+    invalid descriptors and make the compiled catalog fail closed."""
+    target.mkdir()
+    shutil.copy2(ROOT / "setup.py", target / "setup.py")
+    shutil.copytree(SRC, target / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"))
+    if not synthetic:
+        return
+    for rel, data in {**FIXTURES, **DECOYS}.items():
+        p = target / "src" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    probe = target / "src/keri/cli/commands/w7_probe"
+    for d in (probe, probe / "a", probe / "a/b", probe / "a/b/c"):
+        (d / "__init__.py").write_text("# W-7 packaging fixture only\n")
+
+
+def _build(source, kind, log_dir):
+    dist = source / "dist"
+    dist.mkdir(exist_ok=True)
+    code = ("import setuptools.build_meta as b; "
+            f"print(b.__legacy__.build_{kind}({str(dist)!r}))")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("PYTHONPATH", None)
+    log = log_dir / f"{source.name}-{kind}.log"
+    with log.open("wb") as out:
+        r = subprocess.run([sys.executable, "-B", "-c", code], cwd=source, env=env,
+                           stdout=out, stderr=subprocess.STDOUT, timeout=600)
+    assert r.returncode == 0, log.read_text()
+    return next(dist.glob("*.whl" if kind == "wheel" else "*.tar.gz"))
+
+
+def _wheel_map(path):
+    with zipfile.ZipFile(path) as z:
+        return {n: _sha(z.read(n)) for n in z.namelist() if n.endswith(".json")}
+
+
+def _sdist_map(path):
+    out = {}
+    with tarfile.open(path) as t:
+        for m in t.getmembers():
+            parts = pathlib.Path(m.name).parts
+            if m.isfile() and len(parts) > 2 and parts[1] == "src" and m.name.endswith(".json"):
+                out["/".join(parts[2:])] = _sha(t.extractfile(m).read())
+    return out
+
+
+def _extract_sdist(path, target):
+    with tarfile.open(path) as t:
+        t.extractall(target, filter="data")
+    return next(p for p in target.iterdir() if p.is_dir())
+
+
+@pytest.fixture(scope="module")
+def artifacts(tmp_path_factory):
+    """Build wheel and sdist from a scratch snapshot, then rebuild a wheel
+    from the extracted sdist. Everything lives under a disposable directory."""
+    run = tmp_path_factory.mktemp("w7-pkg")
+    source = run / "source"
+    _scratch_tree(source)
+    wheel = _build(source, "wheel", run)
+    sdist = _build(source, "sdist", run)
+    rebuilt_root = _extract_sdist(sdist, run / "from-sdist")
+    rebuilt = _build(rebuilt_root, "wheel", run)
+    return {"wheel": _wheel_map(wheel), "sdist": _sdist_map(sdist), "rebuilt": _wheel_map(rebuilt),
+            "paths": {"wheel": wheel, "sdist": sdist, "rebuilt": rebuilt}}
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_carries_seed_schemas_and_every_tracked_sidecar(artifacts, artifact):
+    expected = _tracked_resources()
+    got = artifacts[artifact]
+    missing = {k: v for k, v in expected.items() if got.get(k) != v}
+    assert not missing, f"{artifact}: missing/different {sorted(missing)}"
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_selects_synthetic_sidecars_at_every_depth(artifacts, artifact):
+    got = artifacts[artifact]
+    assert all(got.get(k) == _sha(v) for k, v in FIXTURES.items()), sorted(set(FIXTURES) - set(got))
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_excludes_decoys(artifacts, artifact):
+    assert not set(DECOYS) & set(artifacts[artifact])
+
+
+def test_b_three_artifacts_agree_on_the_resource_map(artifacts):
+    keys = set(_tracked_resources()) | set(FIXTURES)
+    maps = [{k: artifacts[a].get(k) for k in keys} for a in ("wheel", "sdist", "rebuilt")]
+    assert maps[0] == maps[1] == maps[2]
+
+
+# ---------------------------------------------------------------------------
+# Section I: installed-wheel parity in fresh venvs, run outside the source tree
+# (ADR-007 criteria 4-5; P3 criterion 5). Cold subprocesses, no PYTHONPATH.
+# ---------------------------------------------------------------------------
+
+def _cold_env(cwd):
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME") and not k.startswith("KLI_")}
+    real_home = env.get("HOME", "")
+    fallback = [p for p in (real_home + "/lib", "/opt/homebrew/lib", "/usr/local/lib", "/usr/lib") if p]
+    if env.get("DYLD_FALLBACK_LIBRARY_PATH"):
+        fallback.insert(0, env["DYLD_FALLBACK_LIBRARY_PATH"])
+    env.update({"NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1", "DYLD_FALLBACK_LIBRARY_PATH": ":".join(fallback),
+                "HOME": str(cwd)})
+    return env
+
+
+def _site_packages(venv):
+    out = subprocess.run([str(venv / "bin" / "python"), "-c",
+                          "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                         capture_output=True, text=True, check=True)
+    return pathlib.Path(out.stdout.strip())
+
+
+def _fresh_install(wheel, target, log_dir):
+    """Create a fresh venv and install the wheel non-editably, resolving
+    dependencies from the running interpreter's site-packages (offline)."""
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(target)], check=True)
+    # Offline dependency resolution: expose the test interpreter's packages via a .pth
+    # file, then shadow keri with the wheel's own files. Wheel contents win because
+    # they live in the venv's purelib, which precedes .pth additions on sys.path.
+    purelib = _site_packages(target)
+    host_purelib = pathlib.Path(sysconfig_purelib())
+    (purelib / "_w7_host_deps.pth").write_text(str(host_purelib) + "\n")
+    with zipfile.ZipFile(wheel) as z:
+        z.extractall(purelib)
+    # The host's editable/installed keri must never be reachable from this venv.
+    for name in os.listdir(host_purelib):
+        if name.startswith("keri") or name == "keri.egg-link" or name.startswith("__editable__"):
+            (log_dir / "host-keri-shadowed.txt").open("a").write(name + "\n")
+    return target
+
+
+def sysconfig_purelib():
+    import sysconfig
+    return sysconfig.get_paths()["purelib"]
+
+
+def _cold_kli(venv, argv, cwd):
+    code = ("import json, sys, keri.cli\n"
+            "from keri.cli.kli import main\n"
+            "sys.stderr.write(keri.cli.__file__ + '\\n')\n"
+            "sys.exit(main(sys.argv[1:]))\n")
+    r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", code, *argv], capture_output=True, text=True,
+                       timeout=180, cwd=str(cwd), stdin=subprocess.DEVNULL, env=_cold_env(cwd))
+    assert r.returncode == 0, (r.returncode, r.stdout[:300], r.stderr[-600:])
+    lines = r.stdout.splitlines()
+    assert len(lines) == 1, r.stdout
+    provenance = r.stderr.strip().splitlines()[-1]
+    return json.loads(lines[0]), provenance
+
+
+@pytest.fixture(scope="module")
+def installs(tmp_path_factory):
+    """Exact-source wheel, sdist and sdist-rebuilt wheel installed into two
+    fresh venvs (no synthetic fixtures: those are invalid descriptors)."""
+    run = tmp_path_factory.mktemp("w7-install")
+    source = run / "source"
+    _scratch_tree(source, synthetic=False)
+    wheel = _build(source, "wheel", run)
+    sdist = _build(source, "sdist", run)
+    rebuilt = _build(_extract_sdist(sdist, run / "from-sdist"), "wheel", run)
+    venvs = {"wheel": _fresh_install(wheel, run / "venv-wheel", run),
+             "rebuilt": _fresh_install(rebuilt, run / "venv-rebuilt", run)}
+    return {"venvs": venvs, "cwd": run / "elsewhere", "paths": {"wheel": wheel, "sdist": sdist, "rebuilt": rebuilt}}
+
+
+def test_i_a_wheel_carrying_an_invalid_sidecar_fails_closed_in_a_cold_process(artifacts, tmp_path):
+    """The synthetic-fixture wheel compiles to CATALOG_INVALID: an unreadable
+    sidecar never degrades to a partial catalog (ADR-006 §4)."""
+    venv = _fresh_install(artifacts["paths"]["wheel"], tmp_path / "venv-synthetic", tmp_path)
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    code = "import sys; from keri.cli.kli import main; sys.exit(main(sys.argv[1:]))"
+    r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", code, "capabilities", "--output", "json"],
+                       capture_output=True, text=True, timeout=180, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                       env=_cold_env(cwd))
+    assert r.returncode == 1 and json.loads(r.stdout)["error"]["code"] == "CATALOG_INVALID"
+
+
+def _source_truth():
+    from keri.cli.common import catalog as cat
+    return cat.capabilities(), cat.capabilities(group=("vc",)), cat.describe(("vc", "registry", "incept"))
+
+
+@pytest.mark.parametrize("label", ["wheel", "rebuilt"])
+def test_i_installed_wheel_emits_the_same_catalog_as_source(installs, label):
+    venv = installs["venvs"][label]
+    cwd = installs["cwd"]
+    cwd.mkdir(exist_ok=True)
+    caps, prov = _cold_kli(venv, ["capabilities", "--output", "json"], cwd)
+    vc, _ = _cold_kli(venv, ["schema", "vc", "--output", "json"], cwd)
+    leaf, _ = _cold_kli(venv, ["vc", "registry", "incept", "--describe", "--output", "json"], cwd)
+    s_caps, s_vc, s_leaf = _source_truth()
+    assert pathlib.Path(prov).resolve().is_relative_to(venv.resolve()), prov
+    assert not pathlib.Path(prov).resolve().is_relative_to(ROOT.resolve()), prov
+    assert caps["data"] == s_caps and caps["data"]["catalog_revision"] == s_caps["catalog_revision"]
+    assert vc["data"] == s_vc and leaf["data"] == s_leaf
+
+
+def test_i_installed_schemas_are_byte_identical_to_the_frozen_copies(installs):
+    for venv in installs["venvs"].values():
+        purelib = _site_packages(venv)
+        for name, expected in FROZEN_SCHEMA_SHA256.items():
+            assert _sha((purelib / "keri" / "cli" / "common" / "schemas" / name).read_bytes()) == expected

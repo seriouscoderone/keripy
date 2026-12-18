@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:keri:kli:capabilities:1",
+  "title": "Proposed capabilities/catalog payload v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "catalog_revision", "platform", "commands", "exit_codes"],
+  "properties": {
+    "contract_version": {"const": "1"},
+    "catalog_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python_requires", "hio", "lmdb", "output_schema_version"],
+      "properties": {
+        "python_requires": {"const": "~=3.14.0"},
+        "hio": {"const": "0.7.21"},
+        "lmdb": {"const": "2.3.0"},
+        "output_schema_version": {"const": "1"}
+      }
+    },
+    "commands": {"type": "array", "items": {"$ref": "urn:keri:kli:command:1"}},
+    "exit_codes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "130"],
+      "properties": {
+        "0": {"const": "success"},
+        "1": {"const": "internal"},
+        "2": {"const": "usage"},
+        "3": {"const": "not-found"},
+        "4": {"const": "auth"},
+        "5": {"const": "conflict"},
+        "6": {"const": "lock"},
+        "7": {"const": "timeout"},
+        "8": {"const": "input-required"},
+        "9": {"const": "verification"},
+        "10": {"const": "dry-run-success"},
+        "130": {"const": "interrupted"}
+      }
+    }
+  }
+}

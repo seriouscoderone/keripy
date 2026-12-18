@@ -2,12 +2,18 @@
 """
 keri.cli.common.catalog module
 
-ADR-002 pure catalog boundary over the packaged inert legacy seed
-(``legacy-catalog.json``): ``catalog()``, ``describe(path)``,
-``build_parser(spec)``, ``capabilities()`` and the token-aware bootstrap
-lexer ``lex(argv)`` used by the entrypoint. Loading metadata imports no
-command module, constructs no handler, store or HIO scheduler, and resolves
-no environment, configuration, secret or stdin value.
+ADR-002 pure catalog boundary: the packaged inert legacy seed
+(``legacy-catalog.json``) compiled together with adjacent upgraded
+``<stem>.spec.json`` descriptors discovered under the ``commands`` tree
+without initialising any command package (ADR-002 §2, §7; ADR-006 §4).
+
+Public surface: ``catalog()``, ``describe(path)``, ``build_parser(spec)``,
+``normalize_input(spec, namespace)``, ``validate_input(spec, values)``,
+``capabilities(group=())``, ``catalog_revision()``, ``sidecars()``,
+``validate_against(urn, document)`` and the token-aware bootstrap lexer
+``lex(argv)`` used by the entrypoint. Loading metadata imports no command
+module, constructs no handler, store or HIO scheduler, and resolves no
+environment, configuration, secret or stdin value.
 """
 import argparse
 import copy
@@ -17,6 +23,10 @@ import json
 import re
 from dataclasses import dataclass
 from importlib import resources
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from referencing import Registry, Resource
 
 from . import errors
 from .outputting import Selector
@@ -29,6 +39,15 @@ PLATFORM = {
     "output_schema_version": "1",
 }
 _SEED_RESOURCE = "legacy-catalog.json"
+_SCHEMA_PACKAGE = __package__ + ".schemas"
+SCHEMA_URNS = {
+    "urn:keri:kli:envelope:1": "envelope-v1.schema.json",
+    "urn:keri:kli:command:1": "command-v1.schema.json",
+    "urn:keri:kli:capabilities:1": "capabilities-v1.schema.json",
+    "urn:keri:kli:preview:1": "preview-v1.schema.json",
+}
+_COMMANDS_DIR = "commands"
+_SIDECAR_SUFFIX = ".spec.json"
 _PATH_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _FLAG_RE = re.compile(r"^-{1,2}[^= ]+$")
@@ -37,49 +56,130 @@ _NEGATIVE_NUMBER_RE = re.compile(r"^-\d+$|^-\d*\.\d+$")
 _ARITIES = ("0", "1", "*", "+")
 _MUTABILITY = ("read", "local-write", "kel-irreversible", "network-coord")
 _EFFECTS = ("read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord")
+_IRREVERSIBLE = {"kel-irreversible", "tel-irreversible"}
 _REQUIRED = ("contract_version", "command", "path", "status", "summary", "mutability", "effects",
              "input_schema", "parameters", "result_schema", "item_schema", "formats", "features",
              "exit_codes", "protocol_versions")
 _SELECTOR_FLAG = "--output"
 _VALID_SELECTORS = ("human", "json", "ndjson")
+_SCHEMA_KEYWORDS_WITH_SCHEMAS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SCHEMA_KEYWORDS_WITH_LISTS = ("allOf", "anyOf", "oneOf", "prefixItems")
+_SCHEMA_KEYWORDS_SINGLE = ("items", "additionalProperties", "not", "if", "then", "else", "contains",
+                           "propertyNames", "unevaluatedProperties", "unevaluatedItems")
 
-_seed = None  # (commands tuple, groups dict, by_path dict, flags dict)
+_tables = None
+_registry = None
+
+
+@dataclass(frozen=True)
+class Tables:
+    """Compiled catalog: sorted descriptors, group summaries, leaf index and
+    public flag sets. Values are the compiler's own copies; callers get
+    deep copies through the public functions."""
+    commands: tuple
+    groups: dict
+    by_path: dict
+    flags: dict
 
 
 def _invalid(reason):
     return errors.internal_error("CATALOG_INVALID")
 
 
-def _check_legacy_descriptor(d):
-    if set(d) != set(_REQUIRED):
-        raise _invalid("fields")
-    path = d["path"]
-    if (not isinstance(path, list) or not path or
-            any(not isinstance(t, str) or not _PATH_TOKEN_RE.match(t) for t in path)):
-        raise _invalid("path")
-    if d["contract_version"] != CONTRACT_VERSION or d["status"] != "legacy":
-        raise _invalid("status")
-    if d["command"] != "kli " + " ".join(path):
-        raise _invalid("command")
-    if d["mutability"] not in _MUTABILITY:
-        raise _invalid("mutability")
+# ---------------------------------------------------------------------------
+# Packaged resources
+# ---------------------------------------------------------------------------
+
+def _seed_text():
+    return resources.files(__package__).joinpath(_SEED_RESOURCE).read_text(encoding="utf-8")
+
+
+def _schema_documents():
+    docs = {}
+    root = resources.files(_SCHEMA_PACKAGE)
+    for urn, name in SCHEMA_URNS.items():
+        try:
+            doc = json.loads(root.joinpath(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise _invalid("schema resource") from None
+        if not isinstance(doc, dict) or doc.get("$id") != urn:
+            raise _invalid("schema id")
+        docs[urn] = doc
+    return docs
+
+
+def registry():
+    """Local-only reference registry over the four packaged contract schemas."""
+    global _registry
+    if _registry is None:
+        reg = Registry()
+        for urn, doc in _schema_documents().items():
+            reg = reg.with_resource(urn, Resource.from_contents(doc))
+        _registry = reg
+    return _registry
+
+
+def validate_against(urn, document):
+    """Validate ``document`` against a packaged contract schema; a failure
+    is a catalog error (never a reason to fetch or import anything)."""
+    if urn not in SCHEMA_URNS:
+        raise _invalid("unregistered schema")
+    try:
+        Draft202012Validator({"$ref": urn}, registry=registry()).validate(document)
+    except ValidationError:
+        raise _invalid("schema violation") from None
+
+
+def sidecars():
+    """Adjacent ``<stem>.spec.json`` descriptors under the commands tree as
+    ``(name, text)`` pairs, found by traversing the CLI package's resources.
+    No command package is initialised."""
+    found = []
+    root = resources.files(__package__.rsplit(".", 1)[0]).joinpath(_COMMANDS_DIR)
+
+    def walk(node, prefix):
+        try:
+            entries = list(node.iterdir())
+        except (OSError, NotADirectoryError):
+            return
+        for child in sorted(entries, key=lambda c: c.name):
+            if child.name == "__pycache__":
+                continue
+            if child.is_dir():
+                walk(child, prefix + child.name + "/")
+            elif child.name.endswith(_SIDECAR_SUFFIX):
+                found.append((prefix + child.name if prefix else child.name,
+                              child.read_text(encoding="utf-8")))
+
+    if root.is_dir():
+        walk(root, "")
+    return tuple(found)
+
+
+# ---------------------------------------------------------------------------
+# Descriptor checks
+# ---------------------------------------------------------------------------
+
+def _check_effects(d):
     effects = d["effects"]
     if (not isinstance(effects, list) or not effects or len(set(effects)) != len(effects)
             or any(e not in _EFFECTS for e in effects) or "read" not in effects):
         raise _invalid("effects")
     eff = set(effects)
-    if d["mutability"] == "read" and eff != {"read"}:
+    m = d["mutability"]
+    if m not in _MUTABILITY:
+        raise _invalid("mutability")
+    if m == "read" and eff != {"read"}:
         raise _invalid("read underclassified")
-    if d["mutability"] == "local-write" and ("local-write" not in eff or eff & {"kel-irreversible", "tel-irreversible", "network-coord"}):
+    if m == "local-write" and ("local-write" not in eff or eff & (_IRREVERSIBLE | {"network-coord"})):
         raise _invalid("local-write underclassified")
-    if d["mutability"] == "kel-irreversible" and (not eff & {"kel-irreversible", "tel-irreversible"} or "network-coord" in eff):
+    if m == "kel-irreversible" and (not eff & _IRREVERSIBLE or "network-coord" in eff):
         raise _invalid("kel-irreversible underclassified")
-    if d["mutability"] == "network-coord" and "network-coord" not in eff:
+    if m == "network-coord" and "network-coord" not in eff:
         raise _invalid("network-coord underclassified")
-    if (d["input_schema"] is not None or d["result_schema"] is not None or d["item_schema"] is not None
-            or d["formats"] != ["human"] or d["features"] != [] or d["exit_codes"] != []
-            or d["protocol_versions"] is not None or not isinstance(d["summary"], str)):
-        raise _invalid("legacy fields")
+
+
+def _check_parameters(d):
     names, flags = set(), set()
     for p in d["parameters"]:
         if set(p) != {"name", "flags", "arity", "secret", "env"}:
@@ -95,21 +195,116 @@ def _check_legacy_descriptor(d):
             raise _invalid("arity/secret")
         if any(not _ENV_RE.match(e) for e in p["env"]) or len(set(p["env"])) != len(p["env"]):
             raise _invalid("env")
-    return tuple(path), frozenset(flags)
+    return names, frozenset(flags)
 
 
-def _load():
-    global _seed
-    if _seed is not None:
-        return _seed
-    text = resources.files(__package__).joinpath(_SEED_RESOURCE).read_text(encoding="utf-8")
+def _check_legacy_descriptor(d):
+    if set(d) != set(_REQUIRED):
+        raise _invalid("fields")
+    path = d["path"]
+    if (not isinstance(path, list) or not path or
+            any(not isinstance(t, str) or not _PATH_TOKEN_RE.match(t) for t in path)):
+        raise _invalid("path")
+    if d["contract_version"] != CONTRACT_VERSION or d["status"] != "legacy":
+        raise _invalid("status")
+    if d["command"] != "kli " + " ".join(path):
+        raise _invalid("command")
+    _check_effects(d)
+    if (d["input_schema"] is not None or d["result_schema"] is not None or d["item_schema"] is not None
+            or d["formats"] != ["human"] or d["features"] != [] or d["exit_codes"] != []
+            or d["protocol_versions"] is not None or not isinstance(d["summary"], str)):
+        raise _invalid("legacy fields")
+    _, flags = _check_parameters(d)
+    return tuple(path), flags
+
+
+def _static(value):
+    """A static documented default: JSON data without directive-like keys."""
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and not k.startswith("$") and _static(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_static(v) for v in value)
+    return value is None or isinstance(value, (bool, int, float, str))
+
+
+def _subschemas(schema):
+    """Yield every subschema object of a schema, including itself."""
+    if isinstance(schema, bool):
+        return
+    if not isinstance(schema, dict):
+        raise _invalid("schema shape")
+    yield schema
+    for key in _SCHEMA_KEYWORDS_WITH_SCHEMAS:
+        group = schema.get(key)
+        if isinstance(group, dict):
+            for sub in group.values():
+                yield from _subschemas(sub)
+    for key in _SCHEMA_KEYWORDS_WITH_LISTS:
+        group = schema.get(key)
+        if isinstance(group, list):
+            for sub in group:
+                yield from _subschemas(sub)
+    for key in _SCHEMA_KEYWORDS_SINGLE:
+        if key in schema:
+            yield from _subschemas(schema[key])
+
+
+def _check_embedded_schema(schema, *, root_closed):
+    if schema is None:
+        return
     try:
-        doc = json.loads(text)
-    except ValueError:
-        raise _invalid("json") from None
-    if not isinstance(doc, dict) or doc.get("contract_version") != CONTRACT_VERSION:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError:
+        raise _invalid("embedded schema") from None
+    if root_closed and (not isinstance(schema, dict) or schema.get("additionalProperties", True) is not False
+                        or schema.get("type") != "object"):
+        raise _invalid("input root must be a closed object")
+    for sub in _subschemas(schema):
+        ref = sub.get("$ref")
+        if ref is not None and not (isinstance(ref, str) and (ref.startswith("#") or ref in SCHEMA_URNS)):
+            raise _invalid("non-local reference")
+        if "default" in sub and not _static(sub["default"]):
+            raise _invalid("non-static default")
+        if sub.get("writeOnly") is True and ("default" in sub or "examples" in sub):
+            raise _invalid("secret with default/example")
+
+
+def _check_upgraded_descriptor(d):
+    validate_against("urn:keri:kli:command:1", d)
+    path = tuple(d["path"])
+    if d["status"] != "upgraded" or d["contract_version"] != CONTRACT_VERSION:
+        raise _invalid("status")
+    if d["command"] != "kli " + " ".join(path):
+        raise _invalid("command")
+    _check_effects(d)
+    names, flags = _check_parameters(d)
+    _check_embedded_schema(d["input_schema"], root_closed=True)
+    _check_embedded_schema(d["result_schema"], root_closed=False)
+    _check_embedded_schema(d["item_schema"], root_closed=False)
+    properties = d["input_schema"].get("properties", {})
+    if not isinstance(properties, dict) or not names <= set(properties):
+        raise _invalid("parameter without input property")
+    for p in d["parameters"]:
+        if p["secret"]:
+            prop = properties[p["name"]]
+            if not isinstance(prop, dict) or prop.get("writeOnly") is not True:
+                raise _invalid("secret not writeOnly")
+    if not set(d["features"]) <= flags:
+        raise _invalid("feature without flag")
+    return path, flags
+
+
+# ---------------------------------------------------------------------------
+# Compiler
+# ---------------------------------------------------------------------------
+
+def _compile(seed, sidecar_items):
+    """Compile the seed document plus ``(name, text)`` sidecars into Tables.
+    Sidecars override matching seed entries by canonical path; a duplicate
+    upgraded path, or any invalid descriptor, fails the whole catalog."""
+    if not isinstance(seed, dict) or seed.get("contract_version") != CONTRACT_VERSION:
         raise _invalid("seed")
-    commands = doc.get("commands")
+    commands = seed.get("commands")
     if not isinstance(commands, list):
         raise _invalid("commands")
     by_path, flags = {}, {}
@@ -119,14 +314,28 @@ def _load():
             raise _invalid("duplicate path")
         by_path[path] = d
         flags[path] = pflags
-    ordered = sorted(by_path)
-    if [tuple(d["path"]) for d in commands] != ordered:
+    if [tuple(d["path"]) for d in commands] != sorted(by_path):
         raise _invalid("unsorted")
+    upgraded = set()
+    for name, text in sidecar_items:
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            raise _invalid("sidecar json") from None
+        if not isinstance(doc, dict):
+            raise _invalid("sidecar shape")
+        path, pflags = _check_upgraded_descriptor(doc)
+        if path in upgraded:
+            raise _invalid("duplicate upgraded path")
+        upgraded.add(path)
+        by_path[path] = doc
+        flags[path] = pflags
+    ordered = sorted(by_path)
     groups = {(): ""}
     for path in ordered:
         for i in range(1, len(path)):
             groups.setdefault(path[:i], "")
-    for g in doc.get("groups", []):
+    for g in seed.get("groups", []):
         gpath = tuple(g.get("path", ()))
         if gpath not in groups or gpath in by_path:
             raise _invalid("group")
@@ -134,45 +343,64 @@ def _load():
     for gpath in groups:
         if gpath in by_path:
             raise _invalid("group is leaf")
-    _seed = (tuple(by_path[p] for p in ordered), groups, by_path, flags)
-    return _seed
+    return Tables(commands=tuple(by_path[p] for p in ordered), groups=groups, by_path=by_path, flags=flags)
 
+
+def _load():
+    global _tables
+    if _tables is None:
+        try:
+            seed = json.loads(_seed_text())
+        except ValueError:
+            raise _invalid("json") from None
+        _tables = _compile(seed, sidecars())
+    return _tables
+
+
+# ---------------------------------------------------------------------------
+# Public catalog API
+# ---------------------------------------------------------------------------
 
 def catalog():
-    """Fresh, sorted, JSON-compatible legacy descriptors."""
-    return tuple(copy.deepcopy(d) for d in _load()[0])
+    """Fresh, sorted, JSON-compatible descriptors (legacy seed plus upgraded sidecars)."""
+    return tuple(copy.deepcopy(d) for d in _load().commands)
 
 
 def groups():
-    return frozenset(_load()[1])
+    return frozenset(_load().groups)
 
 
 def group_summary(path):
-    return _load()[1].get(tuple(path), "")
+    return _load().groups.get(tuple(path), "")
 
 
 def children(path):
     path = tuple(path)
     seen = set()
-    for leaf in _load()[2]:
+    for leaf in _load().by_path:
         if len(leaf) > len(path) and leaf[:len(path)] == path:
             seen.add(leaf[len(path)])
     return tuple(sorted(seen))
 
 
 def public_paths():
-    return tuple(" ".join(p) for p in _load()[2])
+    return tuple(" ".join(p) for p in _load().by_path)
 
 
 def public_flags(path):
-    return _load()[3].get(tuple(path), frozenset())
+    return _load().flags.get(tuple(path), frozenset())
+
+
+def is_upgraded(path):
+    d = _load().by_path.get(tuple(path))
+    return d is not None and d["status"] == "upgraded"
 
 
 def describe(path):
     """Exact leaf descriptor; an unknown path is a usage error with hints
     drawn only from the installed public command table."""
     path = tuple(path)
-    by_path = _load()[2]
+    by_path = _load().by_path
     if path not in by_path:
         hints = difflib.get_close_matches(" ".join(path), public_paths(), n=3, cutoff=0.7)
         raise errors.usage_error("UNKNOWN_COMMAND", did_you_mean=hints, resource_type="command")
@@ -201,6 +429,41 @@ def build_parser(spec):
     return parser
 
 
+def normalize_input(spec, namespace):
+    """Public normalized input values from a fresh parser's namespace: only
+    declared parameters, repeated flags as arrays, omitted values dropped."""
+    values = {}
+    for p in spec["parameters"]:
+        value = getattr(namespace, p["name"], None)
+        if value is None:
+            continue
+        if p["arity"] in ("*", "+"):
+            value = list(value)
+            if not value and p["arity"] == "*" and not p["flags"]:
+                continue
+        values[p["name"]] = value
+    return values
+
+
+def validate_input(spec, values):
+    """Validate normalized public input against the descriptor's input
+    schema (ADR-002 §6); violations are usage errors naming the flag."""
+    schema = spec["input_schema"]
+    if schema is None:
+        raise errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command")
+    flags_by_name = {p["name"]: (p["flags"][0] if p["flags"] else p["name"]) for p in spec["parameters"]}
+    try:
+        Draft202012Validator(schema, registry=registry()).validate(values)
+    except ValidationError as ve:
+        argument = None
+        if ve.path:
+            argument = flags_by_name.get(str(ve.path[0]))
+        elif ve.validator == "additionalProperties":
+            argument = None
+        raise errors.usage_error("INVALID_ARGUMENT", argument=argument) from None
+    return values
+
+
 def _canonical(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -212,11 +475,24 @@ def catalog_revision(commands=None):
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
-def capabilities():
+def capabilities(group=()):
+    """Capabilities object for the full installed catalog, or for a group's
+    descendant leaves; a subset keeps the full-catalog revision (ADR-002 §4)."""
+    group = tuple(group)
     commands = list(catalog())
+    revision = catalog_revision(commands)
+    if group:
+        tables = _load()
+        if group in tables.by_path:
+            raise errors.usage_error("INVALID_ARGUMENT", message="a command path is not a group",
+                                     resource_type="command")
+        if group not in tables.groups:
+            hints = difflib.get_close_matches(" ".join(group), public_paths(), n=3, cutoff=0.7)
+            raise errors.usage_error("UNKNOWN_COMMAND", did_you_mean=hints, resource_type="command")
+        commands = [d for d in commands if tuple(d["path"][:len(group)]) == group]
     return {
         "contract_version": CONTRACT_VERSION,
-        "catalog_revision": catalog_revision(commands),
+        "catalog_revision": revision,
         "platform": dict(PLATFORM),
         "commands": commands,
         "exit_codes": dict(errors.EXIT_TABLE),
@@ -255,7 +531,7 @@ def _arity_of(token, flags_arity):
 
 def lex(argv):
     argv = list(argv)
-    by_path = _load()[2]
+    by_path = _load().by_path
     path = ()
     leaf = None
     unknown = None
@@ -321,3 +597,36 @@ def lex(argv):
         i += 1
     return Lexed(path=path, leaf=copy.deepcopy(leaf) if leaf else None, selectors=tuple(selectors),
                  help=help_, describe=describe_, argv=tuple(kept), unknown=unknown)
+
+
+# ---------------------------------------------------------------------------
+# Discovery data and deliberate human rendering (ADR-002 §4; W-7)
+# ---------------------------------------------------------------------------
+
+DISCOVERY_PATHS = (("capabilities",), ("schema",))
+
+
+def schema_data(path):
+    """`kli schema` data: no path is the capabilities object, a leaf path is
+    its descriptor, a group path is the exact subset; unknown paths are usage
+    errors with installed-table hints only."""
+    path = tuple(path)
+    if not path:
+        return capabilities()
+    tables = _load()
+    if path in tables.by_path:
+        return describe(path)
+    return capabilities(group=path)
+
+
+def render_human(data):
+    """Plain, deterministic human text for discovery data: one line per
+    command for a capabilities object, indented JSON for a descriptor."""
+    if "commands" in data and "catalog_revision" in data:
+        lines = [f"catalog_revision {data['catalog_revision']}",
+                 f"platform python{data['platform']['python_requires']} hio {data['platform']['hio']} "
+                 f"lmdb {data['platform']['lmdb']} output-schema {data['platform']['output_schema_version']}"]
+        for d in data["commands"]:
+            lines.append(f"{d['command']:<36} {d['status']:<9} {d['mutability']:<16} {d['summary']}")
+        return "\n".join(lines) + "\n"
+    return json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + "\n"

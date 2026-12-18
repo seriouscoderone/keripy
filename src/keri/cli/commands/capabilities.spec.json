@@ -1,0 +1,22 @@
+{
+  "contract_version": "1",
+  "command": "kli capabilities",
+  "path": ["capabilities"],
+  "status": "upgraded",
+  "summary": "Describe the installed command catalog, platform pins and the semantic exit-code table. Reads packaged metadata only; opens no keystore.",
+  "mutability": "read",
+  "effects": ["read"],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "parameters": [],
+  "result_schema": {"$ref": "urn:keri:kli:capabilities:1"},
+  "item_schema": null,
+  "formats": ["human", "json"],
+  "features": [],
+  "exit_codes": [0, 1, 2],
+  "protocol_versions": {"reads": [], "emits": []}
+}

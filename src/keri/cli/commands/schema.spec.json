@@ -1,0 +1,35 @@
+{
+  "contract_version": "1",
+  "command": "kli schema",
+  "path": ["schema"],
+  "status": "upgraded",
+  "summary": "Describe commands: with no path the full capabilities object, with a group path that group's descendant descriptors, with a leaf path that command's descriptor (identical to --describe). Reads packaged metadata only; opens no keystore.",
+  "mutability": "read",
+  "effects": ["read"],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "path": {
+        "type": "array",
+        "default": [],
+        "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*$"}
+      }
+    }
+  },
+  "parameters": [
+    {"name": "path", "flags": [], "arity": "*", "secret": false, "env": []}
+  ],
+  "result_schema": {
+    "oneOf": [
+      {"$ref": "urn:keri:kli:capabilities:1"},
+      {"$ref": "urn:keri:kli:command:1"}
+    ]
+  },
+  "item_schema": null,
+  "formats": ["human", "json"],
+  "features": [],
+  "exit_codes": [0, 1, 2],
+  "protocol_versions": {"reads": [], "emits": []}
+}

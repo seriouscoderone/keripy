@@ -99,6 +99,8 @@ _MESSAGES = {
     "MISSING_ARGUMENT": "a required argument is missing",
     "UNRECOGNIZED_ARGUMENT": "an argument was not recognized",
     "CATALOG_INVALID": "the installed command catalog is invalid",
+    "PREVIEW_UNSUPPORTED": "this command cannot produce a zero-mutation preview yet",
+    "STALE_CONFIRMATION": "the confirmation does not match the current public plan; no changes were made",
 }
 
 _SUGGESTIONS = {
@@ -110,6 +112,8 @@ _SUGGESTIONS = {
     "INTERNAL_ERROR": "set DEBUG_KLI=1 to print a redacted diagnostic trace to stderr",
     "NO_TERMINAL_RESULT": "inspect the keystore state before retrying; absence of output is not rollback",
     "CLEANUP_FAILED": "inspect the keystore state; the recorded effect may have been applied",
+    "PREVIEW_UNSUPPORTED": "run the command without --dry-run, or check kli schema for a preview-capable command",
+    "STALE_CONFIRMATION": "re-run with --dry-run to obtain a fresh preview and confirmation token",
 }
 
 

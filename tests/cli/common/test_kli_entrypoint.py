@@ -61,12 +61,17 @@ BASELINE_PATHS = [
 ]
 
 
+UPGRADED_PATHS = ['capabilities', 'schema']   # W-7 / ADR-002 §5: the two discovery commands
+
+
 def test_catalog_has_all_97_baseline_leaves_sorted_and_unique():
     descriptors = cat.catalog()
     paths = [" ".join(d["path"]) for d in descriptors]
-    assert len(paths) == 97
-    assert paths == BASELINE_PATHS
-    assert len(set(paths)) == 97
+    assert len(paths) == 99 and len(set(paths)) == 99
+    assert paths == sorted(paths)
+    assert [p for p in paths if p not in UPGRADED_PATHS] == BASELINE_PATHS
+    assert [" ".join(d["path"]) for d in descriptors if d["status"] == "upgraded"] == UPGRADED_PATHS
+    assert all(d["status"] == "legacy" for d in descriptors if " ".join(d["path"]) in BASELINE_PATHS)
     assert ("escrow",) in cat.groups() and ("escrow",) not in {tuple(d["path"]) for d in descriptors}
     assert ("vc", "registry") in cat.groups() and () in cat.groups()
 
@@ -75,14 +80,16 @@ def test_every_legacy_descriptor_validates_against_command_schema():
     v = _validator("urn:keri:kli:command:1")
     for d in cat.catalog():
         v.validate(d)
-        assert d["status"] == "legacy"
         assert d["command"] == "kli " + " ".join(d["path"])
-        assert d["formats"] == ["human"] and d["features"] == [] and d["exit_codes"] == []
-        assert d["input_schema"] is None and d["result_schema"] is None and d["protocol_versions"] is None
         names = [p["name"] for p in d["parameters"]]
         flags = [f for p in d["parameters"] for f in p["flags"]]
         assert len(names) == len(set(names)) and len(flags) == len(set(flags))
         assert "read" in d["effects"]
+        if " ".join(d["path"]) in UPGRADED_PATHS:
+            continue
+        assert d["status"] == "legacy"
+        assert d["formats"] == ["human"] and d["features"] == [] and d["exit_codes"] == []
+        assert d["input_schema"] is None and d["result_schema"] is None and d["protocol_versions"] is None
 
 
 def test_effects_are_a_conservative_union_consistent_with_mutability():
@@ -465,12 +472,25 @@ def test_m17_handler_systemexit_is_internal(heads, capsys, monkeypatch):
 
 
 
-def test_m20_describe_on_legacy_leaf_is_unsupported(clean_env, capsys):
-    assert kli.main(["status", "--describe"]) == 2
-    _, errtxt = capsys.readouterr()
-    assert "UNSUPPORTED_CAPABILITY" in errtxt
-    assert kli.main(["--output", "json", "status", "--describe"]) == 2
-    assert _json_line(capsys)[0]["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+def test_m20_describe_on_legacy_leaf_is_inert_metadata(clean_env, capsys, monkeypatch):
+    # W-7 / ADR-002 §4 (#1274, #1342): --describe answers the legacy descriptor
+    # from the inert catalog in both modes, exit 0, importing no handler.
+    import importlib
+    real_import = importlib.import_module
+
+    def guard(name, *a, **k):
+        assert not name.startswith("keri.cli.commands"), name
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(importlib, "import_module", guard)
+    monkeypatch.delitem(sys.modules, "keri.cli.commands", raising=False)
+    monkeypatch.delitem(sys.modules, "keri.cli.commands.status", raising=False)
+    assert kli.main(["status", "--describe"]) == 0
+    out, errtxt = capsys.readouterr()
+    assert errtxt == "" and json.loads(out) == cat.describe(("status",))
+    assert kli.main(["--output", "json", "status", "--describe"]) == 0
+    rec = _json_line(capsys)[0]
+    assert rec["ok"] is True and rec["data"] == cat.describe(("status",)) and rec["data"]["status"] == "legacy"
+    assert "keri.cli.commands.status" not in sys.modules
 
 
 

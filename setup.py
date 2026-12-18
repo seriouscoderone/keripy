@@ -29,6 +29,8 @@ from os.path import basename
 from os.path import splitext
 
 from setuptools import find_packages, setup
+
+packages = find_packages('src')
 setup(
     name='keri',
     version='2.1.0-dev4',  # also change in src/keri/__init__.py
@@ -38,10 +40,27 @@ setup(
     author='Samuel M. Smith',
     author_email='smith.samuel.m@gmail.com',
     url='https://github.com/WebOfTrust/keripy',
-    packages=find_packages('src'),
+    packages=packages,
     package_dir={'': 'src'},
     py_modules=[splitext(basename(path))[0] for path in glob('src/*.py')],
     include_package_data=True,
+    # ADR-007: package the inert CLI catalog seed, the four frozen contract
+    # schemas and adjacent command descriptors; same package list as discovery.
+    package_data={
+        'keri.cli.common': ['legacy-catalog.json'],
+        'keri.cli.common.schemas': [
+            'envelope-v1.schema.json',
+            'command-v1.schema.json',
+            'capabilities-v1.schema.json',
+            'preview-v1.schema.json',
+        ],
+        **{
+            name: ['*.spec.json']
+            for name in packages
+            if name == 'keri.cli.commands'
+            or name.startswith('keri.cli.commands.')
+        },
+    },
     zip_safe=False,
     classifiers=[
         # complete classifier list: http://pypi.python.org/pypi?%3Aaction=list_classifiers
