@@ -16,6 +16,7 @@ module, constructs no handler, store or HIO scheduler, and resolves no
 environment, configuration, secret or stdin value.
 """
 import argparse
+import contextvars
 import copy
 import difflib
 import hashlib
@@ -407,17 +408,102 @@ def describe(path):
     return copy.deepcopy(by_path[path])
 
 
+# W-32 (W-24/D5; ADR-002 §4, architect #1657/#1663/#1664/#1721/#1723): on an
+# upgraded descriptor a repeated optional flag either accumulates or is refused.
+# Occurrences are tracked per parse call in a context variable that the strict
+# parser resets on every exit, never inferred from namespace values or kept on
+# an Action, so a reused parser is clean after success and after a failure.
+_DUPLICATE_TEXT = "this option may be given only once"
+_SEEN = contextvars.ContextVar("kli_catalog_seen_flags", default=None)
+
+
+def _duplicate(action):
+    seen = _SEEN.get()
+    if seen is None:
+        return False
+    if action.dest in seen:
+        return True
+    seen.add(action.dest)
+    return False
+
+
+def _refuse(action):
+    raise errors.usage_error("INVALID_ARGUMENT", argument=action.option_strings[0], message=_DUPLICATE_TEXT)
+
+
+class _OnceStore(argparse.Action):
+    """Scalar arity-1 flag: one occurrence per parse, across all its aliases."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if _duplicate(self):
+            _refuse(self)
+        setattr(namespace, self.dest, values)
+
+
+class _OnceTrue(argparse.Action):
+    """Arity-0 flag: one occurrence per parse, across all its aliases."""
+
+    def __init__(self, option_strings, dest, default=False, required=False, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, const=True, default=default,
+                         required=required, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if _duplicate(self):
+            _refuse(self)
+        setattr(namespace, self.dest, True)
+
+
+class _StrictParser(argparse.ArgumentParser):
+    """Parser for upgraded descriptors: a fresh occurrence record per call."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        token = _SEEN.set(set())
+        try:
+            return super().parse_known_args(args, namespace)
+        finally:
+            _SEEN.reset(token)
+
+    def parse_known_intermixed_args(self, args=None, namespace=None):
+        token = _SEEN.set(set())
+        try:
+            return super().parse_known_intermixed_args(args, namespace)
+        finally:
+            _SEEN.reset(token)
+
+
+def _array_valued(spec, name):
+    """True only when the normalized input property is exactly an array."""
+    schema = spec.get("input_schema") or {}
+    prop = (schema.get("properties") or {}).get(name)
+    return isinstance(prop, dict) and prop.get("type") == "array"
+
+
 def build_parser(spec):
     """Fresh strict parser for a descriptor: no environment/config
-    resolution, no library-type conversion, no defaults for secrets."""
-    parser = argparse.ArgumentParser(prog=spec["command"], description=spec.get("summary") or None,
-                                     allow_abbrev=False, color=False)
+    resolution, no library-type conversion, no defaults for secrets.
+
+    Upgraded descriptors (W-32): an optional arity-1 flag whose input
+    property is an array appends one token per occurrence; optional
+    '*'/'+' flags flatten their occurrences in order; any other optional
+    arity-0/1 flag given twice, through any alias and even with an equal
+    value, is INVALID_ARGUMENT/2 naming its canonical flag, never its value.
+    Legacy descriptors keep argparse's last-wins so the inert pre-parse
+    stays aligned with the unchanged legacy parser (staged compatibility,
+    architect #1721)."""
+    upgraded = spec.get("status") == "upgraded"
+    klass = _StrictParser if upgraded else argparse.ArgumentParser
+    parser = klass(prog=spec["command"], description=spec.get("summary") or None,
+                   allow_abbrev=False, color=False)
     for p in spec["parameters"]:
         kwargs = {"dest": p["name"]}
         if p["arity"] == "0":
-            kwargs["action"] = "store_true"
+            kwargs["action"] = _OnceTrue if (upgraded and p["flags"]) else "store_true"
         elif p["arity"] in ("*", "+"):
             kwargs["nargs"] = p["arity"]
+            if upgraded and p["flags"]:
+                kwargs["action"] = "extend"
+        elif upgraded and p["flags"]:
+            kwargs["action"] = "append" if _array_valued(spec, p["name"]) else _OnceStore
         if p["secret"]:
             kwargs["help"] = "(secret; prefer file/fd sources)"
         if p["flags"]:

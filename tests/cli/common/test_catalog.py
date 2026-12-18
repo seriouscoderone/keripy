@@ -295,3 +295,144 @@ def test_f_upgraded_parser_and_schema_agree_and_reject_unknowns():
     with pytest.raises(err.KliError) as info:
         cat.validate_input(d, {**normalized, "unknown": 1})
     assert info.value.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# Section R: repeated flags on upgraded descriptors (W-32, W-24/D5; architect
+# #1657/#1663/#1664/#1721/#1723). Legacy descriptors keep argparse last-wins.
+# ---------------------------------------------------------------------------
+
+DUP_TEXT = "this option may be given only once"
+DUP_MARKER = "ZZ-dup-value-W32"
+
+
+def _repeat_spec(**over):
+    props = {
+        "name": {"type": "string"},
+        "verbose": {"type": "boolean"},
+        "sig": {"type": "array", "items": {"type": "string"}},
+        "many": {"type": "array", "items": {"type": "string"}},
+        "items": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "either": {"type": ["string", "array"]},
+        "new": {"type": "string"},
+    }
+    params = [
+        {"name": "name", "flags": ["--name", "-n"], "arity": "1", "secret": False, "env": []},
+        {"name": "verbose", "flags": ["--verbose", "-V"], "arity": "0", "secret": False, "env": []},
+        {"name": "sig", "flags": ["--signature", "-s"], "arity": "1", "secret": False, "env": []},
+        {"name": "many", "flags": ["--many"], "arity": "*", "secret": False, "env": []},
+        {"name": "items", "flags": ["--items"], "arity": "+", "secret": False, "env": []},
+        {"name": "either", "flags": ["--either"], "arity": "1", "secret": False, "env": []},
+        {"name": "new", "flags": [], "arity": "1", "secret": False, "env": []},
+    ]
+    return _upgraded(("probe", "repeat"), parameters=params,
+                     input_schema={"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                                   "additionalProperties": False, "properties": props}, **over)
+
+
+def _dup(info, flag):
+    e = info.value
+    assert isinstance(e, err.KliError) and e.code == "INVALID_ARGUMENT" and e.exit_code == 2
+    assert e.argument == flag and e.message == DUP_TEXT
+    assert DUP_MARKER not in str(e) + repr(vars(e))
+    return e
+
+
+def test_r_repeat_spec_is_a_valid_upgraded_descriptor():
+    cat.validate_against("urn:keri:kli:command:1", _repeat_spec())
+
+
+def test_r_array_arity_one_appends_one_token_per_occurrence_in_order():
+    p = cat.build_parser(_repeat_spec())
+    ns, extras = p.parse_known_args(["-s", "A", "--signature", "B", "-s", "A", "--signature=C", "-sD"])
+    assert ns.sig == ["A", "B", "A", "C", "D"] and extras == []
+    ns, extras = p.parse_known_args(["-s", "A", "B"])
+    assert ns.sig == ["A"] and ns.new == "B" and extras == []          # positional takes the bare token
+    ns, extras = p.parse_known_args(["-s", "A", "B", "C"])
+    assert ns.sig == ["A"] and extras == ["C"]                         # a bare second signature is never appended
+    ns, _ = p.parse_known_args(["-s", "x y"])
+    assert ns.sig == ["x y"]                                            # one token, never split
+
+
+def test_r_star_and_plus_flatten_ordered_repeats():
+    p = cat.build_parser(_repeat_spec())
+    ns, _ = p.parse_known_args(["--many", "x", "y", "--many", "z", "--many", "x"])
+    assert ns.many == ["x", "y", "z", "x"]
+    ns, _ = p.parse_known_args(["--items", "a", "--items", "b", "c"])
+    assert ns.items == ["a", "b", "c"]
+    ns, _ = p.parse_known_args(["--many"])
+    assert ns.many == []                                                # explicit empty '*'
+    ns, _ = p.parse_known_args([])
+    assert ns.many is None and ns.items is None and ns.sig is None      # omitted stays absent
+    assert "many" not in cat.normalize_input(_repeat_spec(), ns)
+
+
+@pytest.mark.parametrize("argv,flag", [
+    (["--name", DUP_MARKER, "--name", "b"], "--name"),
+    (["--name", DUP_MARKER, "-n", DUP_MARKER], "--name"),               # equal values, alias
+    (["--name=" + DUP_MARKER, "-n" + DUP_MARKER], "--name"),            # --flag=value and short-attached
+    (["-n", DUP_MARKER, "--name=" + DUP_MARKER], "--name"),
+    (["--verbose", "--verbose"], "--verbose"),
+    (["-V", "--verbose"], "--verbose"),
+    (["--either", DUP_MARKER, "--either", "b"], "--either"),           # scalar/array union stays strict
+])
+def test_r_repeated_singletons_raise_a_fixed_usage_error_naming_the_canonical_flag(argv, flag):
+    p = cat.build_parser(_repeat_spec())
+    with pytest.raises(err.KliError) as info:
+        p.parse_known_args(argv)
+    _dup(info, flag)
+    with pytest.raises(err.KliError):
+        p.parse_args(argv)
+
+
+def test_r_plain_syntax_errors_still_exit_through_argparse():
+    p = cat.build_parser(_repeat_spec())
+    with pytest.raises(SystemExit):
+        p.parse_args(["--name"])                                        # missing value is not a duplicate
+
+
+def test_r_the_same_parser_is_fresh_after_success_and_after_a_duplicate_failure():
+    p = cat.build_parser(_repeat_spec())
+    ns, _ = p.parse_known_args(["--name", "a", "-s", "A", "--verbose"])
+    assert ns.name == "a" and ns.sig == ["A"] and ns.verbose is True
+    ns, _ = p.parse_known_args(["--name", "b", "-s", "B", "--verbose"])     # no memory of the first parse
+    assert ns.name == "b" and ns.sig == ["B"]
+    with pytest.raises(err.KliError):
+        p.parse_known_args(["--name", "c", "--name", "d"])
+    ns, _ = p.parse_known_args(["--name", "e", "--verbose"])                # clean after the failure
+    assert ns.name == "e" and ns.verbose is True
+
+
+def test_r_a_preset_namespace_value_is_not_mistaken_for_a_repeat():
+    import argparse
+    p = cat.build_parser(_repeat_spec())
+    ns, _ = p.parse_known_args(["--name", "a", "--verbose"], namespace=argparse.Namespace(name="preset", verbose=True))
+    assert ns.name == "a" and ns.verbose is True
+
+
+def test_r_double_dash_and_payload_lookalikes_are_not_repeats():
+    p = cat.build_parser(_repeat_spec())
+    ns, extras = p.parse_known_args(["--name", "a", "--", "--name", "b"])
+    assert ns.name == "a" and "--name" not in (ns.sig or [])
+    ns, _ = p.parse_known_args(["--name=--name"])
+    assert ns.name == "--name"
+    ns, _ = p.parse_known_args(["--signature=--name", "-s-n", "--name=-s"])
+    assert ns.sig == ["--name", "-n"] and ns.name == "-s"              # attached flag-shaped values are payloads
+    with pytest.raises(SystemExit):
+        p.parse_args(["-s", "-n"])                                      # a detached flag-shaped token is a flag (argparse, unchanged)
+
+
+def test_r_legacy_descriptors_keep_argparse_last_wins():
+    legacy = cat.describe(("rename",))
+    assert legacy["status"] == "legacy"
+    p = cat.build_parser(legacy)
+    ns = p.parse_args(["--name", "a", "--name", "b", "--alias", "x", "-a", "y", "new"])
+    assert ns.name == "b" and ns.alias == "y"                          # aligned with the real legacy parser
+
+
+def test_r_upgraded_and_legacy_disagree_only_on_upgraded_paths():
+    legacy = cat.build_parser(cat.describe(("rename",)))
+    upgraded = cat.build_parser(_repeat_spec())
+    assert legacy.parse_args(["--name", "a", "--name", "b", "--alias", "x", "new"]).name == "b"
+    with pytest.raises(err.KliError):
+        upgraded.parse_known_args(["--name", "a", "--name", "b"])

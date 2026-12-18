@@ -126,12 +126,14 @@ def _sidecar(path, formats, item_schema):
             "scenario": {"type": "string", "default": "success"},
             "count": {"type": "string", "pattern": "^[0-9]+$"},
             "flag": {"type": "boolean"},
-            "token_file": {"type": "string", "writeOnly": True}}},
+            "token_file": {"type": "string", "writeOnly": True},
+            "sig": {"type": "array", "items": {"type": "string"}}}},
         "parameters": [
             {"name": "scenario", "flags": ["--scenario"], "arity": "1", "secret": False, "env": []},
             {"name": "count", "flags": ["--count", "-c"], "arity": "1", "secret": False, "env": ["KLI_PROBE_COUNT"]},
             {"name": "flag", "flags": ["--flag"], "arity": "0", "secret": False, "env": []},
-            {"name": "token_file", "flags": ["--token-file"], "arity": "1", "secret": True, "env": []}],
+            {"name": "token_file", "flags": ["--token-file"], "arity": "1", "secret": True, "env": []},
+            {"name": "sig", "flags": ["--sig", "-s"], "arity": "1", "secret": False, "env": []}],
         "result_schema": {"type": "object"}, "item_schema": item_schema, "formats": formats, "features": ["--flag"],
         "exit_codes": [0, 1, 2, 5, 7, 130], "protocol_versions": {"reads": [], "emits": []}}, indent=1)
 
@@ -307,6 +309,10 @@ def test_p_only_explicitly_supplied_values_reach_the_adapter(scratch, tmp_path):
     (["vc", "w20nested", "--output", "ndjson"], "UNSUPPORTED_CAPABILITY"),         # format not declared
     (["w20probe", "--output", "json", "--output", "ndjson"], "DUPLICATE_OUTPUT"),
     (["w20probe", "--output", "yaml"], "INVALID_OUTPUT"),
+    # W-32: repeated singletons on an upgraded leaf are refused before any import
+    (["w20probe", "--count", "1", "-c", "1", "--output", "json"], "INVALID_ARGUMENT"),
+    (["w20probe", "--scenario=a", "--scenario", "b", "--output", "json"], "INVALID_ARGUMENT"),
+    (["w20probe", "--flag", "--flag", "--output", "json"], "INVALID_ARGUMENT"),
 ])
 def test_p_metadata_rejections_import_nothing_and_exit_2(scratch, tmp_path, argv, code):
     log = tmp_path / "log"
@@ -317,6 +323,25 @@ def test_p_metadata_rejections_import_nothing_and_exit_2(scratch, tmp_path, argv
     assert not any(m.startswith("keri.cli.commands.") for m in mods), sorted(mods)
     assert not any(m.startswith(("hio.base.doing", "lmdb", "keri.app")) for m in mods), sorted(mods)
     assert not log.exists()
+
+
+def test_p_duplicate_secret_flag_names_the_flag_and_never_echoes_a_value(scratch, tmp_path):
+    marker = "ZZ-w32-secret-path-marker"
+    log = tmp_path / "log"
+    r = _run(scratch, ["w20probe", "--token-file", str(tmp_path / marker), "--token-file", str(tmp_path / (marker + "2")),
+                       "--output", "json"], log=log, poison=True, W20_STRICT="1")
+    assert r.returncode == 2
+    rec = _one_json(r)
+    assert rec["error"]["code"] == "INVALID_ARGUMENT" and rec["error"]["details"]["argument"] == "--token-file"
+    assert marker not in r.stdout and marker not in r.stderr
+    assert not any(m.startswith("keri.cli.commands.") for m in _modules(r)) and not log.exists()
+
+
+def test_p_repeated_array_flag_reaches_the_adapter_in_order(scratch, tmp_path):
+    log = tmp_path / "log"
+    r = _run(scratch, ["w20probe", "-s", "A", "--sig", "B", "-s", "A", "--output", "json"], log=log)
+    assert r.returncode == 0, r.stderr[:300]
+    assert _log_records(log)[0]["parsed"]["sig"] == ["A", "B", "A"]
 
 
 def test_p_payload_boundary_and_negative_numbers(scratch, tmp_path):
