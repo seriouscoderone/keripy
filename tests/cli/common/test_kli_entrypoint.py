@@ -713,7 +713,13 @@ def _poison_import(monkeypatch, module):
 def test_r1_keystore_free_commands_create_no_lease_root_and_no_keystore(heads, capsys):
     primary, alt = heads
     assert kli.main(["time"]) == 0
-    assert kli.main(["salt"]) == 0
+    # W-28 (#1593/#1597): once `salt` ships upgraded, H-3 (#211) refuses a generated secret
+    # on a non-TTY with no --write-file -> INPUT_REQUIRED/8; the legacy leaf still prints it.
+    # Either way the keystore-free leaf must create no store and no lease root.
+    assert kli.main(["salt"]) == (8 if cat.is_upgraded(("salt",)) else 0)
+    if cat.is_upgraded(("salt",)):
+        _, errtxt = capsys.readouterr()
+        assert "INPUT_REQUIRED" in errtxt
     assert kli.main(["version"]) == 0
     assert not os.path.exists(primary) and not os.path.exists(alt)
 
