@@ -890,3 +890,180 @@ def test_telquery_uses_pre_not_wits():
         assert msg["src"] == hab.pre
         assert msg["target"] == acdc_said
         assert msg["q"]["ri"] == ri
+
+
+# ---------------------------------------------------------------------------
+# W-38 / ADR-010: Receiptor optional diagnostic sink (B1, L1) and its owned
+# Clienter. Fake clients only; stores under scratch heads.
+# ---------------------------------------------------------------------------
+
+import builtins
+
+from keri.kering import MissingEntryError
+
+W38_SENTINEL = "ZZ-w38-sentinel"
+W38_TYPE_ERROR = "diagnostic must be callable or None"
+
+
+@pytest.fixture
+def w38_scratch(tmp_path, monkeypatch):
+    from keri.app import configing, keeping, notifying, storing
+    from keri.db import basing
+    from keri.vdr import eventing as veventing
+    for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                 storing.Mailboxer):
+        monkeypatch.setattr(klas, "TempHeadDir", str(tmp_path / "temp"), raising=False)
+        monkeypatch.setattr(klas, "HeadDirPath", str(tmp_path / "primary"))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(tmp_path / "alt"))
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return tmp_path
+
+
+class W38Sink:
+    def __init__(self, raises=None):
+        self.calls, self.raises = [], raises
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+        if self.raises is not None:
+            raise self.raises
+
+    @property
+    def codes(self):
+        return [a[0] for a, _ in self.calls]
+
+
+class W38PoisonText:
+    """A value or exception text that a selected branch must never format."""
+
+    def __eq__(self, other):
+        return False
+
+    __hash__ = object.__hash__
+
+    def __str__(self):
+        raise AssertionError("selected branch formatted a private value")
+
+    __repr__ = __format__ = __str__
+
+
+class W38PoisonMissing(MissingEntryError):
+    def __str__(self):
+        raise AssertionError("selected branch formatted the exception")
+
+    __repr__ = __str__
+
+
+def _w38_run(dog):
+    try:
+        while True:
+            next(dog)
+    except StopIteration as ex:
+        return ex.value
+
+
+def _w38_receipt(monkeypatch, *, diagnostic="default", poison=False):
+    """Two witnesses: the first cannot get a client (L1), the second answers a
+    non-200 status (B1). Returns (result, wigs, logged, propagated)."""
+    logged, propagated = [], []
+
+    class FakeClient:
+        def __init__(self):
+            self.responses = [SimpleNamespace(status=W38PoisonText() if poison else 503, body=b"")]
+
+        def respond(self):
+            return self.responses.pop(0)
+
+    with openHby(name="w38-wan", salt=Salter(raw=b'w38w-the-witness').qb64) as wanHby, \
+            openHby(name="w38-wil", salt=Salter(raw=b'w38l-the-witness').qb64) as wilHby, \
+            openHby(name="w38-pal", salt=Salter(raw=b'w38p0123456789ab').qb64) as palHby:
+        wits = [wanHby.makeHab(name="w38-wan", transferable=False),
+                wilHby.makeHab(name="w38-wil", transferable=False)]
+        palHab = palHby.makeHab(name="w38-pal", wits=[w.pre for w in wits], transferable=True)
+
+        def fakeHttpClient(hab, wit):
+            if wit == wits[0].pre:
+                raise W38PoisonMissing() if poison else MissingEntryError(W38_SENTINEL)
+            return FakeClient(), doing.Doer()
+
+        monkeypatch.setattr(agenting, "httpClient", fakeHttpClient)
+        monkeypatch.setattr(agenting, "streamCESRRequests",
+                            lambda client, ims, dest, path=None, headers=None: propagated.append((dest, path)) or 0)
+        monkeypatch.setattr(agenting.logger, "error", lambda *a, **k: logged.append((a, k)))
+        receiptor = Receiptor(hby=palHby) if diagnostic == "default" else Receiptor(hby=palHby, diagnostic=diagnostic)
+        if poison:
+            def poisoned(*a, **k):
+                raise AssertionError("selected branch printed")
+            monkeypatch.setattr(builtins, "print", poisoned)
+            monkeypatch.setattr(agenting.logger, "error", poisoned)
+        result = _w38_run(receiptor.receipt(palHab.pre))
+        monkeypatch.setattr(builtins, "print", print)
+        wigs = palHab.db.wigs.get(keys=(palHab.kever.serder.preb, palHab.kever.serder.saidb))
+        return list(result), len(wigs), logged, propagated, [w.pre for w in wits]
+
+
+def test_w38_receiptor_default_keeps_the_exact_print_and_logger_calls(w38_scratch, monkeypatch, capsys):
+    result, wigs, logged, propagated, wits = _w38_receipt(monkeypatch)
+    out, err = capsys.readouterr()
+    assert out == f"invalid response 503 from witnesses {wits[1]}\n" and err == ""
+    assert logged == [((f"unable to create http client for witness {wits[0]}: {W38_SENTINEL}",), {})]
+    assert result == [] and wigs == 0 and propagated == [(wits[1], "/receipts")]
+
+
+@pytest.mark.parametrize("mode", ["recording", "noop", "raising-runtime", "raising-value"])
+def test_w38_receiptor_selected_emits_only_codes_with_the_same_state(w38_scratch, monkeypatch, capsys, mode):
+    sink = {"recording": W38Sink(), "noop": (lambda code: None), "raising-runtime": W38Sink(RuntimeError("x")),
+            "raising-value": W38Sink(ValueError("x"))}[mode]
+    result, wigs, logged, propagated, wits = _w38_receipt(monkeypatch, diagnostic=sink, poison=True)
+    assert capsys.readouterr() == ("", "") and logged == []
+    assert result == [] and wigs == 0 and propagated == [(wits[1], "/receipts")]     # same as default
+    if mode != "noop":
+        assert sink.calls == [(("receiptor.client.create_failed",), {}), (("receiptor.receipt.bad_status",), {})]
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_w38_receiptor_process_control_from_the_sink_stays_visible(w38_scratch, monkeypatch, exc):
+    with pytest.raises(exc):
+        _w38_receipt(monkeypatch, diagnostic=W38Sink(exc()))
+
+
+def test_w38_receiptor_owned_clienter_inherits_only_a_selected_sink(w38_scratch, monkeypatch):
+    calls = []
+
+    class SpyClienter(doing.DoDoer):
+        def __init__(self, *args, **kwa):
+            calls.append((args, kwa))
+            super().__init__(doers=[])
+    monkeypatch.setattr(agenting, "Clienter", SpyClienter)
+    sink = W38Sink()
+    with openHby(name="w38-own", salt=Salter(raw=b'w38o0123456789ab').qb64) as hby:
+        Receiptor(hby=hby)
+        Receiptor(hby, None, None, None)
+        Receiptor(hby=hby, diagnostic=None)
+        Receiptor(hby=hby, diagnostic=sink)
+    assert calls == [((), {}), ((), {}), ((), {}), ((), {"diagnostic": sink})]
+
+
+def test_w38_receiptor_real_owned_clienter_carries_the_sink(w38_scratch):
+    sink = W38Sink()
+    with openHby(name="w38-real", salt=Salter(raw=b'w38r0123456789ab').qb64) as hby:
+        assert Receiptor(hby=hby, diagnostic=sink).clienter.diagnostic is sink
+        assert Receiptor(hby=hby).clienter.diagnostic is None
+
+
+@pytest.mark.parametrize("bad", [0, "x", object()])
+def test_w38_receiptor_validates_the_sink_first(monkeypatch, bad):
+    calls = []
+
+    class Poison:
+        def __getattr__(self, name):
+            raise AssertionError("constructor touched an argument before validating the sink")
+    monkeypatch.setattr(agenting, "Clienter", lambda *a, **k: calls.append("clienter"))
+    monkeypatch.setattr(agenting.decking, "Deck", lambda *a, **k: calls.append("deck"))
+    monkeypatch.setattr(doing.DoDoer, "__init__", lambda self, *a, **k: calls.append("super"))
+    with pytest.raises(TypeError) as ex:
+        Receiptor(Poison(), Poison(), Poison(), Poison(), diagnostic=bad)
+    assert str(ex.value) == W38_TYPE_ERROR and calls == []
+    with pytest.raises(TypeError):
+        Receiptor(Poison(), None, None, None, print)      # keyword-only

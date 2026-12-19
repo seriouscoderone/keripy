@@ -224,8 +224,13 @@ class Clienter(doing.DoDoer):
 
     TimeoutClient = 300  # seconds to wait for response before removing client, default is 5 minutes
 
-    def __init__(self):
+    def __init__(self, *, diagnostic=None):
         """Initialize clienter with an empty list of client tuples.
+
+        Parameters:
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics. None keeps the original presentation;
+                a callable receives a fixed code string instead (ADR-010).
 
         Attributes:
             clients (list[tuple]): Active client tuples, each containing a
@@ -233,6 +238,9 @@ class Clienter(doing.DoDoer):
                 and a ``datetime`` timestamp.
             doers (list): Doers managed by this Clienter, initialized with clientDo.
         """
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.clients = []
         doers = [doing.doify(self.clientDo)]
         super(Clienter, self).__init__(doers=doers)
@@ -258,7 +266,13 @@ class Clienter(doing.DoDoer):
                                            port=purl.port,
                                            portOptional=True)
         except Exception as e:
-            print(f"error establishing client connection={e}")
+            if self.diagnostic is None:
+                print(f"error establishing client connection={e}")
+            else:
+                try:
+                    self.diagnostic("clienter.connect.failed")
+                except Exception:
+                    pass
             return None
 
         if hasattr(body, "encode"):

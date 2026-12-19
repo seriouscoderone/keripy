@@ -489,6 +489,276 @@ def test_query_end_reuses_injected_reger():
     assert qe.reger is mock_reger
 
 
+
+# ---------------------------------------------------------------------------
+# W-38 / ADR-010: MailboxDirector and Poller optional diagnostic sinks
+# (B2, L2, L3) and owned-Poller propagation at all three creation sites.
+# Fake hab/client; the Poller generator is driven by hand; no network.
+# ---------------------------------------------------------------------------
+
+import builtins
+import sys
+import traceback
+from collections import deque
+from types import SimpleNamespace
+
+from keri.app import indirecting
+from keri.app.indirecting import MailboxDirector, Poller
+from keri.kering import MissingEntryError
+
+W38_SENTINEL = "ZZ-w38-sentinel"
+W38_TYPE_ERROR = "diagnostic must be callable or None"
+
+
+@pytest.fixture
+def w38_scratch(tmp_path, monkeypatch):
+    from keri.app import configing, keeping, notifying, storing
+    from keri.vdr import eventing as veventing
+    for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                 storing.Mailboxer):
+        monkeypatch.setattr(klas, "TempHeadDir", str(tmp_path / "temp"), raising=False)
+        monkeypatch.setattr(klas, "HeadDirPath", str(tmp_path / "primary"))
+        monkeypatch.setattr(klas, "AltHeadDirPath", str(tmp_path / "alt"))
+    (tmp_path / "temp").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return tmp_path
+
+
+class W38Sink:
+    def __init__(self, raises=None):
+        self.calls, self.raises = [], raises
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+        if self.raises is not None:
+            raise self.raises
+
+    @property
+    def codes(self):
+        return [a[0] for a, _ in self.calls]
+
+
+class W38Poison:
+    def __eq__(self, other):
+        return False
+
+    __hash__ = object.__hash__
+
+    def __bool__(self):
+        return True
+
+    def __str__(self):
+        raise AssertionError("selected branch formatted a private value")
+
+    __repr__ = __format__ = __str__
+
+
+class W38PoisonMissing(MissingEntryError):
+    def __str__(self):
+        raise AssertionError("selected branch formatted the exception")
+
+    __repr__ = __str__
+
+
+class W38Tops:
+    def __init__(self):
+        self.pins = []
+
+    def get(self, keys):
+        return None
+
+    def pin(self, keys, val):
+        self.pins.append((keys, dict(val.topics)))
+
+
+def _w38_hab():
+    hab = SimpleNamespace(pre="EW38pre", db=SimpleNamespace(tops=W38Tops()))
+    hab.query = lambda **kwa: b"{}"
+    return hab
+
+
+def _w38_poller(hab, sink, mode="default"):
+    poller = (Poller(hab=hab, witness="BW38wit", topics=["/receipt"]) if mode == "default"
+              else Poller(hab=hab, witness="BW38wit", topics=["/receipt"], diagnostic=sink))
+    poller.extend = lambda doers: None          # no hio scheduling in a hand-driven generator
+    poller.remove = lambda doers: None
+    return poller
+
+
+def _w38_drive(dog, steps):
+    for _ in range(steps):
+        next(dog)
+
+
+def _w38_b2(monkeypatch, sink, mode, poison=False):
+    raised = []
+
+    def fake(hab, wit):
+        exc = W38PoisonMissing() if poison else MissingEntryError(W38_SENTINEL)
+        raised.append(exc)
+        raise exc
+    monkeypatch.setattr(indirecting, "httpClient", fake)
+    hab = _w38_hab()
+    poller = _w38_poller(hab, sink, mode)
+    dog = poller.eventDo(tymth=None, tock=0.0)
+    _w38_drive(dog, 3)                      # start + two failed client attempts
+    return poller, hab, raised
+
+
+def _w38_events(monkeypatch, sink, mode, poison=False):
+    """L2 (missing a field), L3 (empty id), then one good event."""
+    private = W38Poison() if poison else W38_SENTINEL
+    client = SimpleNamespace(requests=[], events=deque([dict(id="1", data=private),
+                                                         dict(id="", data=private, name="/receipt"),
+                                                         dict(id="7", data="ok", name="/receipt")]))
+    monkeypatch.setattr(indirecting, "httpClient", lambda hab, wit: (client, object()))
+    monkeypatch.setattr(indirecting, "createCESRRequest", lambda msg, client, dest=None: None)
+    hab = _w38_hab()
+    poller = _w38_poller(hab, sink, mode)
+    dog = poller.eventDo(tymth=None, tock=0.0)
+    _w38_drive(dog, 4)
+    return poller, hab
+
+
+def _w38_poison_presentation(monkeypatch):
+    def poisoned(*a, **k):
+        raise AssertionError("selected branch reached legacy presentation")
+    monkeypatch.setattr(builtins, "print", poisoned)
+    monkeypatch.setattr(indirecting, "traceback", SimpleNamespace(print_exception=poisoned,
+                                                                  format_exception=poisoned))
+    for name in ("error", "info", "warning", "debug", "exception"):
+        monkeypatch.setattr(indirecting.logger, name, poisoned)
+
+
+def test_w38_poller_b2_default_prints_the_traceback_to_stderr_exactly(monkeypatch, capsys):
+    poller, hab, raised = _w38_b2(monkeypatch, None, "default")
+    out, err = capsys.readouterr()
+    assert len(raised) == 2 and out == ""
+    assert err == "".join("".join(traceback.format_exception(e)) for e in raised)
+    assert list(poller.msgs) == [] and hab.db.tops.pins == []
+
+
+@pytest.mark.parametrize("mode", ["recording", "noop", "raising-runtime", "raising-value"])
+def test_w38_poller_b2_selected_emits_only_the_code_and_retries(monkeypatch, capsys, mode):
+    sink = {"recording": W38Sink(), "noop": (lambda code: None), "raising-runtime": W38Sink(RuntimeError("x")),
+            "raising-value": W38Sink(ValueError("x"))}[mode]
+    _w38_poison_presentation(monkeypatch)
+    poller, hab, raised = _w38_b2(monkeypatch, sink, mode, poison=True)
+    assert capsys.readouterr() == ("", "")
+    assert len(raised) == 2 and list(poller.msgs) == [] and hab.db.tops.pins == []    # same as default
+    if mode != "noop":
+        assert sink.calls == [(("poller.client.missing_entry",), {})] * 2
+
+
+def test_w38_poller_l2_l3_default_log_exactly_and_skip_malformed(monkeypatch, capsys):
+    logged = []
+    monkeypatch.setattr(indirecting.logger, "error", lambda *a, **k: logged.append((a, k)))
+    poller, hab = _w38_events(monkeypatch, None, "default")
+    assert logged == [((f"bad mailbox event: {dict(id='1', data=W38_SENTINEL)}",), {}),
+                      ((f"bad mailbox event: {dict(id='', data=W38_SENTINEL, name='/receipt')}",), {})]
+    assert list(poller.msgs) == [b"ok"] and capsys.readouterr() == ("", "")
+    assert hab.db.tops.pins == [(("EW38pre", "BW38wit"), {"/receipt": 7})]
+
+
+@pytest.mark.parametrize("mode", ["recording", "noop", "raising-runtime", "raising-value"])
+def test_w38_poller_l2_l3_selected_emit_codes_and_skip_identically(monkeypatch, capsys, mode):
+    sink = {"recording": W38Sink(), "noop": (lambda code: None), "raising-runtime": W38Sink(RuntimeError("x")),
+            "raising-value": W38Sink(ValueError("x"))}[mode]
+    _w38_poison_presentation(monkeypatch)
+    poller, hab = _w38_events(monkeypatch, sink, mode, poison=True)
+    assert capsys.readouterr() == ("", "")
+    assert list(poller.msgs) == [b"ok"]
+    assert hab.db.tops.pins == [(("EW38pre", "BW38wit"), {"/receipt": 7})]     # same as default
+    if mode != "noop":
+        assert sink.calls == [(("poller.event.malformed",), {}), (("poller.event.malformed",), {})]
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_w38_poller_process_control_from_the_sink_stays_visible(monkeypatch, exc):
+    with pytest.raises(exc):
+        _w38_b2(monkeypatch, W38Sink(exc()), "recording")
+    with pytest.raises(exc):
+        _w38_events(monkeypatch, W38Sink(exc()), "recording")
+
+
+class W38PoisonArg:
+    def __getattr__(self, name):
+        raise AssertionError("constructor touched an argument before validating the sink")
+
+
+@pytest.mark.parametrize("bad", [0, "x", object()])
+def test_w38_poller_and_director_validate_the_sink_first(monkeypatch, bad):
+    supers = []
+    monkeypatch.setattr(doing.DoDoer, "__init__", lambda self, *a, **k: supers.append(k))
+    monkeypatch.setattr(indirecting, "routing", W38PoisonArg())
+    for build in (lambda: Poller(W38PoisonArg(), "BW", ["/r"], diagnostic=bad),
+                  lambda: MailboxDirector(W38PoisonArg(), ["/r"], diagnostic=bad)):
+        with pytest.raises(TypeError) as ex:
+            build()
+        assert str(ex.value) == W38_TYPE_ERROR
+    assert supers == []
+
+
+def test_w38_the_keyword_is_consumed_before_kwa_reaches_hio(w38_scratch, monkeypatch):
+    seen = []
+    original = doing.DoDoer.__init__
+
+    def spy(self, *a, **k):
+        seen.append((type(self).__name__, sorted(k)))
+        return original(self, *a, **k)
+    monkeypatch.setattr(doing.DoDoer, "__init__", spy)
+    sink = W38Sink()
+    poller = Poller(hab=_w38_hab(), witness="BW", topics=["/r"], diagnostic=sink, tock=0.5)
+    assert poller.diagnostic is sink and poller.tock == 0.5
+    assert Poller(hab=_w38_hab(), witness="BW", topics=["/r"]).diagnostic is None
+    with openHby(name="w38-md", salt=Salter(raw=b'w38-mbox-0123456').qb64) as hby:
+        md = MailboxDirector(hby=hby, topics=["/r"], diagnostic=sink, tock=0.25)
+        assert md.diagnostic is sink and md.tock == 0.25
+        assert MailboxDirector(hby=hby, topics=["/r"]).diagnostic is None
+    assert all("diagnostic" not in keys for _, keys in seen)
+    assert ("Poller", ["doers", "tock"]) in seen and ("MailboxDirector", ["doers", "tock"]) in seen
+
+
+def test_w38_director_propagates_to_every_owned_poller_and_only_when_selected(w38_scratch, monkeypatch):
+    made = []
+
+    class SpyPoller(doing.DoDoer):
+        def __init__(self, **kwa):
+            made.append(kwa)
+            super().__init__(doers=[])
+    monkeypatch.setattr(indirecting, "Poller", SpyPoller)
+    ends = [(("EW38pre", Roles.mailbox, "EMbx"), SimpleNamespace(allowed=True))]
+    hab = SimpleNamespace(pre="EW38pre", kever=SimpleNamespace(wits=["BWit"]),
+                          db=SimpleNamespace(ends=SimpleNamespace(getTopItemIter=lambda keys: iter(ends))))
+    sink = W38Sink()
+    with openHby(name="w38-prop", salt=Salter(raw=b'w38-mbox-0123456').qb64) as hby:
+        for diagnostic in (sink, None):
+            made.clear()
+            md = (MailboxDirector(hby=hby, topics=["/r"], diagnostic=sink) if diagnostic is sink
+                  else MailboxDirector(hby=hby, topics=["/r"]))
+            md.addPollers(hab)                  # mailbox-end site and witness site
+            md.addPoller(hab, "BOther")         # addPoller site
+            assert [k["witness"] for k in made] == ["EMbx", "BWit", "BOther"]
+            if diagnostic is sink:
+                assert all(k.get("diagnostic") is sink for k in made)
+            else:
+                assert all("diagnostic" not in k for k in made)
+
+
+def test_w38_director_pollers_are_isolated(monkeypatch, capsys):
+    a, b = W38Sink(), W38Sink()
+
+    def fake(hab, wit):
+        raise MissingEntryError("x")
+    monkeypatch.setattr(indirecting, "httpClient", fake)
+    pa, pb, pd = (_w38_poller(_w38_hab(), a, "recording"), _w38_poller(_w38_hab(), b, "recording"),
+                  _w38_poller(_w38_hab(), None, "default"))
+    _w38_drive(pa.eventDo(tymth=None, tock=0.0), 2)
+    _w38_drive(pd.eventDo(tymth=None, tock=0.0), 2)
+    _w38_drive(pb.eventDo(tymth=None, tock=0.0), 3)
+    assert a.codes == ["poller.client.missing_entry"] and b.codes == ["poller.client.missing_entry"] * 2
+    assert capsys.readouterr().err.count("MissingEntryError: x") == 1
+
 if __name__ == "__main__":
     test_mailbox_iter()
     test_qrymailbox_iter()

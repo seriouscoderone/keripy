@@ -28,7 +28,7 @@ class Receiptor(doing.DoDoer):
     Receiptor is a parent task orchestrating both initial receipt retrieval of KEL events and
     subsequent retrieval of receipts for specific events based on queries."""
 
-    def __init__(self, hby, msgs=None, gets=None, cues=None):
+    def __init__(self, hby, msgs=None, gets=None, cues=None, *, diagnostic=None):
         """
         Initialize the Receiptor and create doers for processing and retrieving witness receipts.
 
@@ -38,11 +38,18 @@ class Receiptor(doing.DoDoer):
                 Messages should have {"pre": <str>, "sn": <int>, "auths": <dict>}
             gets (Deck): query messages of KEL events to retrieve receipts from witnesses for
                 Messages should have {"pre": <str>, "sn": <int>}
-            cues (Deck): outgoing cues of successful messages; currently the messages placed here are not used"""
+            cues (Deck): outgoing cues of successful messages; currently the messages placed here are not used
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics and its own Clienter's. None keeps the
+                original presentation; a callable receives a fixed code string
+                instead (ADR-010)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.msgs = msgs if msgs is not None else decking.Deck()
         self.gets = gets if gets is not None else decking.Deck()
         self.cues = cues if cues is not None else decking.Deck()
-        self.clienter = Clienter()
+        self.clienter = Clienter() if diagnostic is None else Clienter(diagnostic=diagnostic)
 
         doers = [self.clienter, doing.doify(self.witDo), doing.doify(self.gitDo)]
         self.hby = hby
@@ -94,7 +101,13 @@ class Receiptor(doing.DoDoer):
                 doers.append(clientDoer)
                 self.extend([clientDoer])
             except (MissingEntryError, gaierror) as e:
-                logger.error(f"unable to create http client for witness {wit}: {e}")
+                if self.diagnostic is None:
+                    logger.error(f"unable to create http client for witness {wit}: {e}")
+                else:
+                    try:
+                        self.diagnostic("receiptor.client.create_failed")
+                    except Exception:
+                        pass
 
         # send to each witness and gather receipts
         rcts = dict()
@@ -112,7 +125,13 @@ class Receiptor(doing.DoDoer):
                 hab.psr.parseOne(bytearray(rep.body))
                 rcts[wit] = None
             else:
-                print(f"invalid response {rep.status} from witnesses {wit}")
+                if self.diagnostic is None:
+                    print(f"invalid response {rep.status} from witnesses {wit}")
+                else:
+                    try:
+                        self.diagnostic("receiptor.receipt.bad_status")
+                    except Exception:
+                        pass
 
         wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
         wigerByWit = {wits[wiger.index]: wiger for wiger in wigers}

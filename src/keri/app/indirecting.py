@@ -510,7 +510,7 @@ class MailboxDirector(doing.DoDoer):
         ._tock is hidden attribute for .tock property"""
 
     def __init__(self, hby, topics, ims=None, verifier=None, kvy=None, exc=None, rep=None, cues=None, rvy=None,
-                 tvy=None, witnesses=True, version=None, gvrsn=None, kind=None, **kwa):
+                 tvy=None, witnesses=True, version=None, gvrsn=None, kind=None, *, diagnostic=None, **kwa):
         """
         Initialize instance.
 
@@ -523,7 +523,14 @@ class MailboxDirector(doing.DoDoer):
             hab: Habitat instance of local controller's context
             client: TCP Client instance
             direct: Boolean, True means direwct mode process cured receipts
-                False means indirect mode don't process cue'ed receipts"""
+                False means indirect mode don't process cue'ed receipts
+            diagnostic (Callable[[str], object] | None): optional sink passed to
+                every Poller this director creates. None keeps the original
+                presentation; a callable receives fixed code strings instead
+                (ADR-010)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hby = hby
         self.verifier = verifier
         self.exchanger = exc
@@ -634,7 +641,8 @@ class MailboxDirector(doing.DoDoer):
         for (_, erole, eid), end in hab.db.ends.getTopItemIter(keys=(hab.pre, Roles.mailbox)):
             if end.allowed:
                 poller = Poller(hab=hab, topics=self.topics, witness=eid,
-                                version=self.version, gvrsn=self.gvrsn, kind=self.kind)
+                                version=self.version, gvrsn=self.gvrsn, kind=self.kind,
+                                **self._pollerDiagnostic())
                 self.pollers.append(poller)
                 self.extend([poller])
 
@@ -642,7 +650,8 @@ class MailboxDirector(doing.DoDoer):
             wits = hab.kever.wits
             for wit in wits:
                 poller = Poller(hab=hab, topics=self.topics, witness=wit,
-                                version=self.version, gvrsn=self.gvrsn, kind=self.kind)
+                                version=self.version, gvrsn=self.gvrsn, kind=self.kind,
+                                **self._pollerDiagnostic())
                 self.pollers.append(poller)
                 self.extend([poller])
 
@@ -650,9 +659,15 @@ class MailboxDirector(doing.DoDoer):
 
     def addPoller(self, hab, witness):
         poller = Poller(hab=hab, topics=self.topics, witness=witness,
-                        version=self.version, gvrsn=self.gvrsn, kind=self.kind)
+                        version=self.version, gvrsn=self.gvrsn, kind=self.kind,
+                        **self._pollerDiagnostic())
         self.pollers.append(poller)
         self.extend([poller])
+
+    def _pollerDiagnostic(self):
+        """Keyword arguments giving an owned Poller this director's sink; empty
+        when none was selected, so default construction is unchanged."""
+        return {} if self.diagnostic is None else dict(diagnostic=self.diagnostic)
 
     def processPollIter(self):
         """
@@ -742,7 +757,8 @@ class Poller(doing.DoDoer):
     """
     Polls remote SSE endpoint for event that are KERI messages to be processed"""
 
-    def __init__(self, hab, witness, topics, msgs=None, retry=1000, version=None, gvrsn=None, kind=None, **kwa):
+    def __init__(self, hab, witness, topics, msgs=None, retry=1000, version=None, gvrsn=None, kind=None, *,
+                 diagnostic=None, **kwa):
         """
         Returns doist compatible doing.Doer that polls a witness for mailbox messages
         as SSE events
@@ -751,7 +767,13 @@ class Poller(doing.DoDoer):
             hab:
             witness:
             topics:
-            msgs:"""
+            msgs:
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics. None keeps the original presentation; a
+                callable receives a fixed code string instead (ADR-010)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hab = hab
         self.pre = hab.pre
         self.witness = witness
@@ -786,7 +808,13 @@ class Poller(doing.DoDoer):
             try:
                 client, clientDoer = httpClient(self.hab, self.witness)
             except MissingEntryError as e:
-                traceback.print_exception(e, file=sys.stderr)  # logging
+                if self.diagnostic is None:
+                    traceback.print_exception(e, file=sys.stderr)  # logging
+                else:
+                    try:
+                        self.diagnostic("poller.client.missing_entry")
+                    except Exception:
+                        pass
                 yield self.tock
                 continue
 
@@ -831,14 +859,26 @@ class Poller(doing.DoDoer):
                     if "retry" in evt:
                         self.retry = evt["retry"]
                     if "id" not in evt or "data" not in evt or "name" not in evt:
-                        logger.error(f"bad mailbox event: {evt}")
+                        if self.diagnostic is None:
+                            logger.error(f"bad mailbox event: {evt}")
+                        else:
+                            try:
+                                self.diagnostic("poller.event.malformed")
+                            except Exception:
+                                pass
                         continue
                     idx = evt["id"]
                     msg = evt["data"]
                     tpc = evt["name"]
 
                     if not idx or not msg or not tpc:
-                        logger.error(f"bad mailbox event: {evt}")
+                        if self.diagnostic is None:
+                            logger.error(f"bad mailbox event: {evt}")
+                        else:
+                            try:
+                                self.diagnostic("poller.event.malformed")
+                            except Exception:
+                                pass
                         continue
 
                     self.msgs.append(msg.encode("utf=8"))

@@ -446,5 +446,211 @@ def test_stream_cesr_request_v2(mockHelpingNowUTC):
         assert cache.d == 1000
 
 
+
+# ---------------------------------------------------------------------------
+# W-38 / ADR-010: optional instance diagnostic sink, Clienter (B8) and the
+# shared constructor ABI. No network: the hio client factory is faked.
+# ---------------------------------------------------------------------------
+
+import builtins
+import inspect
+import os
+import subprocess
+import sys
+import textwrap
+
+from hio.base import doing as hio_doing
+
+from keri.app import httping
+
+ADR010_TYPE_ERROR = "diagnostic must be callable or None"
+SENTINEL = "ZZ-w38-sentinel"
+
+
+class Sink:
+    """Recording sink: every call's exact positional/keyword arguments."""
+
+    def __init__(self, raises=None):
+        self.calls = []
+        self.raises = raises
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+        if self.raises is not None:
+            raise self.raises
+
+    @property
+    def codes(self):
+        return [args[0] for args, kwa in self.calls]
+
+
+class Falsey:
+    """A selected sink that is falsey: still selected (only None means legacy)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __bool__(self):
+        return False
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+
+
+class PoisonError(Exception):
+    """An exception whose text must never be built on a selected branch."""
+
+    def __str__(self):
+        raise AssertionError("selected branch formatted the exception")
+
+    __repr__ = __str__
+
+
+def _poison_print(monkeypatch):
+    def poisoned(*args, **kwa):
+        raise AssertionError("selected branch printed")
+    monkeypatch.setattr(builtins, "print", poisoned)
+
+
+def _failing_client_factory(monkeypatch, exc):
+    def factory(**kwa):
+        raise exc
+    monkeypatch.setattr(httping.http.clienting, "Client", factory)
+
+
+def test_w38_clienter_b8_default_prints_exactly_and_returns_none(monkeypatch, capsys):
+    _failing_client_factory(monkeypatch, RuntimeError(SENTINEL))
+    clienter = httping.Clienter()
+    assert clienter.request("GET", "http://127.0.0.1:5631/oobi") is None
+    out, err = capsys.readouterr()
+    assert out == f"error establishing client connection={SENTINEL}\n" and err == ""
+    assert clienter.diagnostic is None and httping.Clienter(diagnostic=None).diagnostic is None
+
+
+@pytest.mark.parametrize("mode", ["recording", "noop", "falsey"])
+def test_w38_clienter_b8_selected_emits_only_the_code(monkeypatch, capsys, mode):
+    sink = {"recording": Sink(), "noop": (lambda code: None), "falsey": Falsey()}[mode]
+    _failing_client_factory(monkeypatch, PoisonError())
+    clienter = httping.Clienter(diagnostic=sink)
+    _poison_print(monkeypatch)
+    assert clienter.request("GET", f"http://user:{SENTINEL}@127.0.0.1:5631/oobi?q={SENTINEL}") is None
+    assert capsys.readouterr() == ("", "")
+    if mode != "noop":
+        assert sink.calls == [(("clienter.connect.failed",), {})]
+
+
+@pytest.mark.parametrize("exc", [RuntimeError(SENTINEL), ValueError(SENTINEL)])
+def test_w38_clienter_b8_ordinary_sink_failure_is_discarded_without_fallback(monkeypatch, capsys, exc):
+    sink = Sink(raises=exc)
+    _failing_client_factory(monkeypatch, PoisonError())
+    clienter = httping.Clienter(diagnostic=sink)
+    _poison_print(monkeypatch)
+    assert clienter.request("GET", "http://127.0.0.1:5631/oobi") is None
+    assert sink.codes == ["clienter.connect.failed"] and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3), GeneratorExit()])
+def test_w38_clienter_b8_process_control_from_the_sink_stays_visible(monkeypatch, exc):
+    _failing_client_factory(monkeypatch, RuntimeError("x"))
+    clienter = httping.Clienter(diagnostic=Sink(raises=exc))
+    with pytest.raises(type(exc)):
+        clienter.request("GET", "http://127.0.0.1:5631/oobi")
+
+
+def test_w38_clienter_default_presentation_failure_still_propagates(monkeypatch):
+    _failing_client_factory(monkeypatch, RuntimeError("x"))
+
+    def broken(*args, **kwa):
+        raise BrokenPipeError()
+    monkeypatch.setattr(builtins, "print", broken)
+    with pytest.raises(BrokenPipeError):
+        httping.Clienter().request("GET", "http://127.0.0.1:5631/oobi")
+
+
+@pytest.mark.parametrize("bad", [3, "print", object(), b"x"])
+def test_w38_clienter_rejects_a_noncallable_before_any_hio_setup(monkeypatch, bad):
+    calls = []
+    monkeypatch.setattr(hio_doing.DoDoer, "__init__", lambda self, *a, **k: calls.append("super"))
+    monkeypatch.setattr(httping.doing, "doify", lambda *a, **k: calls.append("doify"))
+    with pytest.raises(TypeError) as ex:
+        httping.Clienter(diagnostic=bad)
+    assert str(ex.value) == ADR010_TYPE_ERROR and calls == []
+    with pytest.raises(TypeError):
+        httping.Clienter(print)                     # keyword-only
+
+
+def test_w38_clienter_instances_are_isolated(monkeypatch, capsys):
+    _failing_client_factory(monkeypatch, RuntimeError(SENTINEL))
+    a, b = Sink(), Sink()
+    ca, cb, cd = httping.Clienter(diagnostic=a), httping.Clienter(diagnostic=b), httping.Clienter()
+    ca.request("GET", "http://127.0.0.1:1/a")
+    ca.request("GET", "http://127.0.0.1:1/a")
+    cd.request("GET", "http://127.0.0.1:1/d")
+    cb.request("GET", "http://127.0.0.1:1/b")
+    assert a.codes == ["clienter.connect.failed"] * 2 and b.codes == ["clienter.connect.failed"]
+    assert capsys.readouterr().out == f"error establishing client connection={SENTINEL}\n"
+
+
+ADR010_SIGNATURES = {
+    ("agenting", "Receiptor"): "(hby, msgs=None, gets=None, cues=None, *, diagnostic=None)",
+    ("httping", "Clienter"): "(*, diagnostic=None)",
+    ("oobiing", "Oobiery"): "(hby, rvy=None, clienter=None, cues=None, version=None, *, diagnostic=None)",
+    ("oobiing", "Authenticator"): "(hby, clienter=None, *, diagnostic=None)",
+    ("indirecting", "MailboxDirector"): "(hby, topics, ims=None, verifier=None, kvy=None, exc=None, rep=None, "
+                                        "cues=None, rvy=None, tvy=None, witnesses=True, version=None, gvrsn=None, "
+                                        "kind=None, *, diagnostic=None, **kwa)",
+    ("indirecting", "Poller"): "(hab, witness, topics, msgs=None, retry=1000, version=None, gvrsn=None, "
+                               "kind=None, *, diagnostic=None, **kwa)",
+}
+
+
+def test_w38_public_constructor_signatures_are_exactly_the_adr010_abi():
+    import importlib
+    for (module, name), expected in ADR010_SIGNATURES.items():
+        klas = getattr(importlib.import_module(f"keri.app.{module}"), name)
+        assert str(inspect.signature(klas)) == expected, (module, name)
+
+
+def test_w38_library_surface_imports_cold_with_keri_cli_poisoned(tmp_path):
+    """T8: a clean process with every keri.cli import refused imports the four
+    modules, reports the same signatures and selects a sink without any CLI
+    module, environment or stream inspection."""
+    code = textwrap.dedent(f"""
+        import importlib.abc, inspect, json, sys
+        class Block(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "keri.cli" or name.startswith("keri.cli."):
+                    raise ImportError("keri.cli is poisoned in this process")
+                return None
+        sys.meta_path.insert(0, Block())
+        from keri.app import agenting, httping, indirecting, oobiing
+        mods = dict(agenting=agenting, httping=httping, indirecting=indirecting, oobiing=oobiing)
+        sigs = {{f"{{m}}.{{n}}": str(inspect.signature(getattr(mods[m], n)))
+                for m, n in {sorted(ADR010_SIGNATURES)!r}}}
+        codes = []
+        httping.http.clienting.Client = lambda **k: (_ for _ in ()).throw(RuntimeError("x"))
+        assert httping.Clienter(diagnostic=codes.append).request("GET", "http://127.0.0.1:1/") is None
+        assert not [m for m in sys.modules if m == "keri.cli" or m.startswith("keri.cli.")]
+        import keri
+        print(json.dumps(dict(sigs=sigs, codes=codes, keri=keri.__file__)))
+    """)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")}
+    real_home = os.path.expanduser("~")
+    fallback = [x for x in (env.get("DYLD_FALLBACK_LIBRARY_PATH", ""), real_home + "/lib", "/opt/homebrew/lib",
+                            "/usr/local/lib", "/usr/lib") if x]
+    import keri
+    under_test = os.path.dirname(os.path.dirname(os.path.abspath(keri.__file__)))     # same keri as this process
+    env.update(HOME=str(tmp_path), PYTHONDONTWRITEBYTECODE="1", DYLD_FALLBACK_LIBRARY_PATH=":".join(fallback),
+               PYTHONPATH=under_test)
+    r = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, cwd=str(tmp_path),
+                       env=env, timeout=120, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stderr[-800:]
+    import json
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    assert data["keri"] == os.path.join(under_test, "keri", "__init__.py")
+    assert data["codes"] == ["clienter.connect.failed"]
+    assert data["sigs"] == {f"{m}.{n}": sig for (m, n), sig in ADR010_SIGNATURES.items()}
+
+
 if __name__ == '__main__':
     test_parse_cesr_request()

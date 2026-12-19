@@ -299,20 +299,28 @@ class Oobiery:
 
     RetryDelay = 30
 
-    def __init__(self, hby, rvy=None, clienter=None, cues=None, version=None):
+    def __init__(self, hby, rvy=None, clienter=None, cues=None, version=None, *, diagnostic=None):
         """  DoDoer to handle the request and parsing of OOBIs
 
         Parameters:
             hby (Habery): database environment
             clienter (Clienter): DoDoer client provider responsible for managing HTTP client requests
-            cues (decking.Deck): outbound cues from processing oobis"""
+            cues (decking.Deck): outbound cues from processing oobis
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics and for a Clienter it builds itself (an
+                injected clienter is left as given). None keeps the original
+                presentation; a callable receives a fixed code string instead
+                (ADR-010)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
 
         self.hby = hby
         self.rvy = rvy
         if self.rvy is not None:
             self.registerReplyRoutes(self.rvy.rtr)
 
-        self.clienter = clienter or Clienter()
+        self.clienter = clienter or (Clienter() if diagnostic is None else Clienter(diagnostic=diagnostic))
         self.org = Organizer(hby=self.hby)
         self.version = version if version is not None else self.hby.version
 
@@ -442,7 +450,13 @@ class Oobiery:
                 # Don't process OOBIs we've already resolved or are in escrow being retried
                 if ((fnd := self.hby.db.roobi.get(keys=(url,))) is not None and fnd.state == Result.resolved) and \
                         self.hby.db.eoobi.get(keys=(url,)) is not None:
-                    logging.info(f"OOBI {url} already resolved, skipping")
+                    if self.diagnostic is None:
+                        logging.info(f"OOBI {url} already resolved, skipping")
+                    else:
+                        try:
+                            self.diagnostic("oobiery.url.already_resolved")
+                        except Exception:
+                            pass
                     self.hby.db.oobis.rem(keys=(url,))
                     continue
 
@@ -484,7 +498,13 @@ class Oobiery:
                     self.request(url, obr)
 
             except ValueError as ex:
-                print(f"error requesting invalid OOBI URL {ex}", url)
+                if self.diagnostic is None:
+                    print(f"error requesting invalid OOBI URL {ex}", url)
+                else:
+                    try:
+                        self.diagnostic("oobiery.url.invalid")
+                    except Exception:
+                        pass
 
     def processClients(self):
         """ Process Client responses by parsing the messages and removing the client/doer"""
@@ -500,13 +520,25 @@ class Oobiery:
                 self.clienter.remove(client)
 
                 if response["status"] == 404:
-                    print(f"{url} not found")
+                    if self.diagnostic is None:
+                        print(f"{url} not found")
+                    else:
+                        try:
+                            self.diagnostic("oobiery.response.not_found")
+                        except Exception:
+                            pass
                     self.hby.db.coobi.rem(keys=(url,))
                     self.hby.db.eoobi.pin(keys=(url,), val=obr)
                     continue
 
                 elif not response["status"] == 200:
-                    print("invalid status for oobi response: {}".format(response["status"]))
+                    if self.diagnostic is None:
+                        print("invalid status for oobi response: {}".format(response["status"]))
+                    else:
+                        try:
+                            self.diagnostic("oobiery.response.bad_status")
+                        except Exception:
+                            pass
                     self.hby.db.coobi.rem(keys=(url,))
                     obr.state = Result.failed
                     self.hby.db.roobi.put(keys=(url,), val=obr)
@@ -585,8 +617,14 @@ class Oobiery:
                     self.hby.db.coobi.rem(keys=(url,))
                     obr.state = Result.failed
                     self.hby.db.roobi.put(keys=(url,), val=obr)
-                    logger.error("invalid content type for oobi response: {}"
-                                 .format(response["headers"]["Content-Type"]))
+                    if self.diagnostic is None:
+                        logger.error("invalid content type for oobi response: {}"
+                                     .format(response["headers"]["Content-Type"]))
+                    else:
+                        try:
+                            self.diagnostic("oobiery.response.bad_content_type")
+                        except Exception:
+                            pass
 
                 self.cues.append(dict(kin=obr.state, oobi=url))
 
@@ -622,7 +660,13 @@ class Oobiery:
         client = self.clienter.request("GET", url=url)
         if client is None:
             self.hby.db.oobis.rem(keys=(url,))
-            print(f"error getting client for {url}, aborting OOBI")
+            if self.diagnostic is None:
+                print(f"error getting client for {url}, aborting OOBI")
+            else:
+                try:
+                    self.diagnostic("oobiery.client.unavailable")
+                except Exception:
+                    pass
             return
 
         self.clients[url] = client
@@ -651,14 +695,23 @@ class Oobiery:
 
 class Authenticator:
 
-    def __init__(self, hby, clienter=None):
+    def __init__(self, hby, clienter=None, *, diagnostic=None):
         """
 
         Parameters:
             hby (Habery): Identifier database environment
-            clienter (Clienter): DoDoer client provider responsible for managing HTTP client requests"""
+            clienter (Clienter): DoDoer client provider responsible for managing HTTP client requests
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics and for a Clienter it builds itself (an
+                injected clienter is left as given). None keeps the original
+                presentation; a callable receives a fixed code string instead
+                (ADR-010)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hby = hby
-        self.clienter = clienter if clienter is not None else Clienter()
+        self.clienter = (clienter if clienter is not None else
+                         (Clienter() if diagnostic is None else Clienter(diagnostic=diagnostic)))
         self.clients = dict()
         self.doers = [self.clienter, doing.doify(self.authzDo)]
 
@@ -712,7 +765,13 @@ class Authenticator:
                     obr.cid = match.group("cid")
                     self.request(wurl, obr)
             else:
-                logging.error(f"wurl {wurl} is not a valid well known OOBI for multi-factor auth")
+                if self.diagnostic is None:
+                    logging.error(f"wurl {wurl} is not a valid well known OOBI for multi-factor auth")
+                else:
+                    try:
+                        self.diagnostic("authenticator.woobi.invalid")
+                    except Exception:
+                        pass
                 self.hby.db.woobi.rem(keys=(wurl,))
 
     def processMultiFactorAuth(self):
@@ -727,7 +786,13 @@ class Authenticator:
                 response = client.responses.popleft()
 
                 if 200 >= response["status"] <= 399:
-                    print(wurl, "succeeded")
+                    if self.diagnostic is None:
+                        print(wurl, "succeeded")
+                    else:
+                        try:
+                            self.diagnostic("authenticator.mfa.succeeded")
+                        except Exception:
+                            pass
                     self.addAuthToAid(obr.cid, wurl)
                     state = Result.resolved
                 else:
