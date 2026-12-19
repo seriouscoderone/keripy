@@ -117,6 +117,77 @@ def run_cli(parsed, *, flags, budget, renderer):
 
 BAD_LEAF = "# W-20 scratch leaf without an adapter\nparser = None\n"
 
+# W-36 / BC-1A: a scratch leaf whose adapter returns a human-only LegacyDelegation. Its run_legacy
+# is poisoned unless W36_ALLOW is set: any lookup in machine mode or under a forbidden control
+# must fail before the hook (the hook would log and raise).
+DELEG_LEAF = '''# W-36 scratch delegating leaf (test fixture, never shipped)
+import json
+import os
+import sys
+
+from hio.base import doing
+
+from keri.cli.common import dispatching
+from keri.cli.services.secrets import SecretBundle
+
+SIBLINGS_AT_IMPORT = sorted(m for m in sys.modules if m.startswith("keri.cli.commands.") and m != __name__)
+
+
+def _log(record):
+    path = os.environ.get("W20_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\\n")
+
+
+def _profile(name):
+    from keri.app.keeping import Keeper
+    from keri.db.basing import Baser
+    from keri.cli.common.runtime import DispatchProfile, installation_lock_root
+    from keri.cli.services.locking import lock_identity
+    from keri.cli.services.storage import resolve_store_path
+    from keri.cli.services.types import AccessMode, ResourceClaim
+    claims = []
+    for kind, klas in (("ks", Keeper), ("db", Baser)):
+        path = resolve_store_path(klas, name=name, base="").path
+        claims.append(ResourceClaim(kind=kind, path=path, mode=AccessMode.WRITE, identity=lock_identity(path=path)))
+    return DispatchProfile(path=("w36deleg",), mode="write", lock_root=installation_lock_root(Keeper), name=name,
+                           base="", claims=tuple(sorted(claims, key=lambda c: c.identity.encode("ascii"))))
+
+
+def run_cli(parsed, *, flags, budget, renderer):
+    name = parsed.get("store", "w36cold")
+    _log({"event": "run_cli", "mode": renderer.mode.value, "siblings_at_import": SIBLINGS_AT_IMPORT})
+    return dispatching.LegacyDelegation(values={"name": name, "base": "", "alias": "alice"},
+                                        secrets=SecretBundle(), resolved_slots=frozenset({"passcode"}),
+                                        profile=_profile(name))
+
+
+class Line(doing.Doer):
+    def recur(self, tyme):
+        print("legacy line from the delegated doer")
+        return True
+
+
+def run_legacy(values, *, secrets, context):
+    _log({"event": "run_legacy", "name": values["name"],
+          "siblings": sorted(m for m in sys.modules if m.startswith("keri.cli.commands.") and m != __name__)})
+    if not os.environ.get("W36_ALLOW"):
+        raise AssertionError("poisoned legacy hook was reached")
+    return [Line()]
+'''
+
+
+def _deleg_sidecar():
+    return json.dumps({
+        "contract_version": "1", "command": "kli w36deleg", "path": ["w36deleg"], "status": "upgraded",
+        "summary": "W-36 scratch delegating probe", "mutability": "local-write", "effects": ["read", "local-write"],
+        "input_schema": {"type": "object", "additionalProperties": False, "properties": {
+            "store": {"type": "string", "default": "w36cold"}}},
+        "parameters": [{"name": "store", "flags": ["--store"], "arity": "1", "secret": False, "env": []}],
+        "result_schema": {"type": "object"}, "item_schema": None, "formats": ["human", "json"], "features": [],
+        "exit_codes": [0, 1, 2, 3, 5, 7, 8, 130], "protocol_versions": {"reads": [], "emits": []}}, indent=1)
+
 
 def _sidecar(path, formats, item_schema):
     return json.dumps({
@@ -152,6 +223,8 @@ def scratch(tmp_path_factory):
     (cmds / "vc/w20nested.spec.json").write_text(_sidecar(("vc", "w20nested"), ["human", "json"], None))
     (cmds / "w20noadapter.py").write_text(BAD_LEAF)
     (cmds / "w20noadapter.spec.json").write_text(_sidecar(("w20noadapter",), ["human", "json"], None))
+    (cmds / "w36deleg.py").write_text(DELEG_LEAF)
+    (cmds / "w36deleg.spec.json").write_text(_deleg_sidecar())
     return {"src": src, "home": base / "home"}
 
 
@@ -437,6 +510,55 @@ def test_s_non_interactive_flag_reaches_the_adapter_unchanged(scratch, tmp_path)
 
 
 # ---------------------------------------------------------------------------
+# Section D: W-36 human-only legacy delegation, cold (T1/T7)
+# ---------------------------------------------------------------------------
+
+MAKE_STORE = ("import sys\nfrom keri.app import habbing\n"
+              "habbing.Habery(name=sys.argv[1], temp=False, free=True).close()\n")
+
+
+def test_d_machine_delegation_is_unsupported_and_never_reaches_the_hook(scratch, tmp_path):
+    log = tmp_path / "log"
+    r = _run(scratch, ["w36deleg", "--output", "json"], log=log, poison=True)
+    assert r.returncode == 2, (r.stdout, r.stderr[-500:])
+    assert _one_json(r)["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+    assert [e["event"] for e in _log_records(log)] == ["run_cli"]
+    assert not any(m.startswith("keri.cli.commands.") and m != "keri.cli.commands.w36deleg" for m in _modules(r))
+
+
+def test_d_forbidden_control_refuses_before_the_hook(scratch, tmp_path):
+    log = tmp_path / "log"
+    r = _run(scratch, ["w36deleg", "--once"], log=log, poison=True)
+    assert r.returncode == 2 and "UNSUPPORTED_CAPABILITY" in r.stderr and r.stdout == ""
+    assert [e["event"] for e in _log_records(log)] == ["run_cli"]
+
+
+def test_d_upgraded_help_and_describe_never_resolve_either_hook(scratch, tmp_path):
+    log = tmp_path / "log"
+    for argv in (["w36deleg", "--help"], ["w36deleg", "--describe", "--output", "json"]):
+        r = _run(scratch, argv, log=log, poison=True, W20_STRICT="1")
+        assert r.returncode == 0 and "keri.cli.commands.w36deleg" not in _modules(r)
+    assert not log.exists()
+
+
+def test_d_human_delegation_runs_the_legacy_doers_cold_without_siblings(scratch, tmp_path):
+    env = _env(scratch)
+    made = subprocess.run([sys.executable, "-B", "-c", MAKE_STORE, "w36cold"], capture_output=True, text=True,
+                          timeout=180, env=env, stdin=subprocess.DEVNULL)
+    assert made.returncode == 0, made.stderr[-500:]
+    log = tmp_path / "log"
+    r = _run(scratch, ["w36deleg"], log=log, poison=True, W36_ALLOW="1")
+    assert r.returncode == 0, (r.stdout, r.stderr[-800:])
+    assert r.stdout == "legacy line from the delegated doer\n"
+    events = _log_records(log)
+    assert [e["event"] for e in events] == ["run_cli", "run_legacy"]
+    assert events[0]["siblings_at_import"] == [] and events[1]["siblings"] == []
+    r = _run(scratch, ["w36deleg", "--store", "w36absent"], log=tmp_path / "log2", poison=True, W36_ALLOW="1")
+    assert r.returncode == 3 and "KEYSTORE_NOT_FOUND" in r.stderr
+    assert [e["event"] for e in _log_records(tmp_path / "log2")] == ["run_cli"]
+
+
+# ---------------------------------------------------------------------------
 # Section I: installed parity through the accepted ADR-007 packaging (criterion 7)
 # ---------------------------------------------------------------------------
 
@@ -468,3 +590,14 @@ def test_i_installed_scratch_leaf_runs_cold_with_the_same_routing(scratch, tmp_p
     assert str(_pkg._site_packages(venv)) in prov, prov
     env, _ = _pkg._cold_kli(venv, ["w20probe", "--scenario", "explicit", "--count", "3", "--output", "json"], tmp_path)
     assert env["data"]["explicit"] == ["count", "scenario"]
+    # W-36: the delegation seam routes the same way from the installed tree.
+    py = str(venv / "bin" / "python")
+    cold = _pkg._cold_env(tmp_path)
+    cold["W36_ALLOW"] = "1"
+    run = dict(capture_output=True, text=True, timeout=180, cwd=str(tmp_path), stdin=subprocess.DEVNULL, env=cold)
+    assert subprocess.run([py, "-I", "-c", MAKE_STORE, "w36cold"], **run).returncode == 0
+    entry = "import sys\nfrom keri.cli.kli import main\nsys.exit(main(sys.argv[1:]))\n"
+    human = subprocess.run([py, "-I", "-c", entry, "w36deleg"], **run)
+    assert human.returncode == 0 and human.stdout == "legacy line from the delegated doer\n", human.stderr[-600:]
+    machine = subprocess.run([py, "-I", "-c", entry, "w36deleg", "--output", "json"], **run)
+    assert machine.returncode == 2 and json.loads(machine.stdout)["error"]["code"] == "UNSUPPORTED_CAPABILITY"

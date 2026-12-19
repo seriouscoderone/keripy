@@ -931,7 +931,176 @@ def _dispatch_upgraded(renderer, lexed, flags, mode):
     with sigint_observer(budget.cancel), _GatedSigintObserver(budget.cancel, gate):
         adapter = dispatching.resolve_adapter(prepared)
         with gate:
-            return dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
+            code = dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
+            if not isinstance(code, dispatching.LegacyDelegation):
+                return code
+            # W-36 / BC-1A: a validated human-mode control record is consumed here, inside the same
+            # budget, flag-only observer and input gate (no re-entry, no second scheduler/token).
+            decided = _continue_legacy(code, prepared, flags, budget, renderer)
+    # Thread-local budget, input binding and signal state are restored before anything is rendered.
+    return _render_decided(renderer, decided)
+
+
+def _render_decided(renderer, decided):
+    """Render a decided legacy-continuation result: None is success (0)."""
+    if decided is None:
+        return errors.EXIT_SUCCESS
+    return renderer.error(decided)
+
+
+class _LegacyContext:
+    """The only state the entrypoint hands a leaf's ``run_legacy`` hook
+    (P2-human-legacy-delegation): the invocation's one budget, and
+    ``own(resource, closer="close")``, a LIFO registry of pure-close owners
+    that the entrypoint drains after the doers finish and before the lease
+    is released. Each owner is closed in its own try; one failure does not
+    stop the others, and every failure is cleanup evidence."""
+
+    __slots__ = ("_budget", "_owned", "_drained")
+
+    def __init__(self, budget):
+        self._budget = budget
+        self._owned = []
+        self._drained = False
+
+    @property
+    def budget(self):
+        return self._budget
+
+    def own(self, resource, closer="close"):
+        if not isinstance(closer, str) or not closer.isidentifier() or closer.startswith("_"):
+            raise TypeError("closer must name a public method")
+        method = getattr(resource, closer, None)
+        if not callable(method):
+            raise TypeError("the resource has no such close method")
+        if self._drained:
+            raise RuntimeError("owned resources were already closed")
+        self._owned.append(method)
+        return resource
+
+    def _drain(self):
+        self._drained = True
+        failures = []
+        while self._owned:
+            close = self._owned.pop()
+            try:
+                close()
+            except Exception as ex:  # noqa: BLE001 - every owner is still attempted
+                failures.append(ex)
+        return failures
+
+
+def _delegation_guard(profile, passcode_selected):
+    """H-12 table for a delegated binding (P2 guard table), run before and
+    after the one lease: the physical paths it probes must be claimed; a
+    missing store is not-found, an empty or absent marker with a selected
+    passcode is not-applicable, a set marker without one needs input, an
+    absent marker without one is not-found. Never interactive: the
+    adapter's intake already ended."""
+    from .common.secrets import _error
+    from .services import storage
+    from .services.storage import CloseFailed, StoreUnsupported, cleanup_failed
+    from ..app.keeping import Keeper
+    from ..db.basing import Baser
+    claimed = {claim.path for claim in profile.claims}
+    probed = [Keeper] + ([Baser] if profile.rotation_guard else [])
+    for klas in probed:
+        if storage.resolve_store_path(klas, name=profile.name, base=profile.base).path not in claimed:
+            raise errors.internal_error()          # the binding does not cover what admission reads
+    if not storage.store_exists(Keeper, name=profile.name, base=profile.base):
+        raise _error("KEYSTORE_NOT_FOUND", errors.Category.NOT_FOUND, resource_type="keystore")
+    try:
+        marker = storage.read_aeid(profile.name, profile.base)
+    except CloseFailed:
+        raise _cleanup_failed(None) from None
+    except StoreUnsupported as unsupported:
+        error = _error("KEYSTORE_UNREADABLE", errors.Category.CONFLICT, resource_type="keystore")
+        raise (_cleanup_failed(error) if cleanup_failed(unsupported) else error) from None
+    if passcode_selected:
+        if not marker:
+            raise _error("PASSPHRASE_NOT_APPLICABLE", errors.Category.USAGE, argument="--passcode")
+        return
+    if marker:
+        raise _error("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED, argument="--passcode")
+    if marker is None:
+        raise _error("KEYSTORE_NOT_FOUND", errors.Category.NOT_FOUND, resource_type="keystore")
+
+
+def _continue_legacy(record, prepared, flags, budget, renderer):
+    """Consume a validated LegacyDelegation (P2 state machine steps 4-9).
+    Returns the decided KliError, or None for success. Owned resources are
+    drained after the doers and before the lease release; a release failure
+    is part of the decided result; secrets are cleared and the caller's
+    thread-local budget restored before returning (nothing is rendered
+    here)."""
+    from .common import existing
+    outer_budget = existing.get_invocation_budget()
+    held = {}
+    release_failed = ()
+    try:
+        decided = _delegated_run(record, prepared, flags, budget, renderer, existing, held)
+    finally:
+        try:
+            lease = held.pop("lease", None)
+            if lease is not None:
+                release_failed = lease.release()
+        finally:
+            record.secrets.clear()
+            existing.set_invocation_budget(outer_budget)
+    if release_failed:
+        decided = _cleanup_failed(decided)
+    return decided
+
+
+def _delegated_run(record, prepared, flags, budget, renderer, existing, held):
+    """Admission against the resolved inputs (no reparse, environment,
+    defaults or source lookup), then the hook and LegacyRun. The lease, once
+    acquired, is left in ``held`` for the caller to release after cleanup."""
+    secrets = record.secrets
+    try:
+        if budget.cancel.requested:
+            return errors.interrupted_error()
+        if budget.expired():
+            return errors.timeout_error()          # admission is always bounded
+        hook = dispatching.resolve_legacy_hook(prepared)
+        profile = record.profile
+        selected = secrets.get("passcode") is not None
+        _delegation_guard(profile, selected)
+        held["lease"] = lease = acquire_lease(profile, budget=budget, lock_timeout=flags.lock_timeout)
+        if lease is not None:
+            _delegation_guard(profile, selected)   # the pre-wait observation is stale once the lease is held
+        if profile.rotation_guard:
+            _rotation_precheck(renderer, profile, record.values["alias"])
+    except errors.KliError as error:
+        return error
+    existing.set_invocation_budget(budget)        # legacy prompts share the one budget
+    if budget.cancel.requested:
+        return errors.interrupted_error()
+    if flags.explicit_timeout and budget.expired():
+        return errors.timeout_error()
+    run = LegacyRun(budget, bounded=flags.explicit_timeout)
+    context = _LegacyContext(budget)
+    primary = late = None
+    try:
+        run.started = True            # legacy execution begins at hook invocation
+        doers = hook(record.values, secrets=secrets, context=context)
+        if type(doers) is not list:
+            primary = errors.internal_error()     # nothing is scheduled; owned resources still close
+        elif run.outcome is None and run.raised is None:
+            run.runner(doers, 0.0)
+    except (KeyboardInterrupt, errors.KliError, SystemExit, Exception) as exc:  # noqa: BLE001 - central boundary
+        if exc is run.raised:
+            pass                      # the runner's own record decides
+        elif isinstance(exc, KeyboardInterrupt):
+            primary = errors.interrupted_error()
+        elif isinstance(exc, errors.KliError):
+            primary = exc
+        else:
+            _debug_diagnostics(renderer, exc)
+            late = exc
+    finally:
+        run.cleanup_failures.extend(context._drain())
+    return _normalize_legacy(run, primary, late)
 
 
 def main(argv=None):
