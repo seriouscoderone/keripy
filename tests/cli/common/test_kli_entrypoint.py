@@ -997,18 +997,34 @@ def test_r15_legacy_deadline_is_the_remaining_budget_checked_between_recurrences
     assert kli.main(_legacy(name="x3")) == 0 if False else True   # default: legacy unbounded (H2)
 
 
-def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, monkeypatch):
+def _patch_rotate_legacy_probe(monkeypatch, fn):
+    """W-40: patch the legacy rotate route that human ``rotate --receipt-endpoint``
+    reaches, whichever one the installed catalog says rotate has.
+
+    Legacy rotate: its parser handler. Upgraded rotate (W-29): the human mode
+    delegates the gated ``--receipt-endpoint`` input to the module's canonical
+    ``run_legacy`` hook, which must already exist (plain ``setattr``: a missing
+    hook fails, never skips). Either way ``fn(args_or_values)`` returns doers.
+    Returns the probe's extra argv."""
     import importlib
+    mod = importlib.import_module("keri.cli.commands.rotate")
+    if cat.is_upgraded(("rotate",)):
+        monkeypatch.setattr(mod, "run_legacy", lambda values, *, secrets, context: fn(values))
+    else:
+        monkeypatch.setitem(mod.parser._defaults, "handler", fn)
+    return ["--receipt-endpoint"]
+
+
+def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, monkeypatch):
     from keri.app import habbing
     from keri.app.keeping import riKey
     hby = habbing.Habery(name="rot", base="", temp=False, free=True)
     hab = hby.makeHab(name="me", icount=2, ncount=2)
     pre = hab.pre
     hby.close()
-    mod = importlib.import_module("keri.cli.commands.rotate")
     seen = []
-    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: seen.append(args) or [])
-    assert kli.main(["rotate", "--name", "rot", "--alias", "me"]) == 0 and len(seen) == 1
+    probe = _patch_rotate_legacy_probe(monkeypatch, lambda args: seen.append(args) or [])
+    assert kli.main(["rotate", "--name", "rot", "--alias", "me", *probe]) == 0 and len(seen) == 1
     # swap the stored next keys: digests no longer match position by position
     from keri.app import keeping
     ks = keeping.Keeper(name="rot", base="", temp=False, reopen=True)
@@ -1018,11 +1034,11 @@ def test_r18_rotate_runs_the_q5_check_before_any_writable_access(heads, capsys, 
         ks.sits.pin(keys=pre, val=sit)
     finally:
         ks.close()
-    assert kli.main(["rotate", "--name", "rot", "--alias", "me"]) == 5 and len(seen) == 1
+    assert kli.main(["rotate", "--name", "rot", "--alias", "me", *probe]) == 5 and len(seen) == 1
     _, errtxt = capsys.readouterr()
     assert "INVALID_STATE" in errtxt
     # unknown alias: left to the handler (no refusal from the guard)
-    assert kli.main(["rotate", "--name", "rot", "--alias", "nobody"]) == 0 and len(seen) == 2
+    assert kli.main(["rotate", "--name", "rot", "--alias", "nobody", *probe]) == 0 and len(seen) == 2
 
 
 
@@ -1296,15 +1312,14 @@ def test_w8_q5_runs_after_the_lease_is_held(heads, capsys, monkeypatch):
     hby = habbing.Habery(name="rot2", base="", temp=False, free=True)
     hby.makeHab(name="me", icount=2, ncount=2)
     hby.close()
-    mod = importlib.import_module("keri.cli.commands.rotate")
-    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: [])
+    probe = _patch_rotate_legacy_probe(monkeypatch, lambda args: [])
     log = []
     real_acquire = kli.acquire_lease
     monkeypatch.setattr(kli, "acquire_lease", lambda profile, **kw: (log.append("lease"), real_acquire(profile, **kw))[1])
     from keri.cli.services import storage
     real_q5 = storage.rotation_integrity
     monkeypatch.setattr(storage, "rotation_integrity", lambda ks, db, pre: (log.append("q5"), real_q5(ks, db, pre))[1])
-    assert kli.main(["rotate", "--name", "rot2", "--alias", "me"]) == 0
+    assert kli.main(["rotate", "--name", "rot2", "--alias", "me", *probe]) == 0
     assert log == ["lease", "q5"]
 
 
