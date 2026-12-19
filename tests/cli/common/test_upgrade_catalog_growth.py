@@ -133,6 +133,9 @@ def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
     tables = baseline.compile([("rename.spec.json", _upgraded(LEGACY_LEAF))])
     monkeypatch.setattr(cat, "_load", lambda: tables)
     assert cat.is_upgraded(LEGACY_LEAF) and cat.is_upgraded(("schema",))
-    assert not cat.is_upgraded(("rotate",)) and not cat.is_upgraded(("vc", "create"))
+    # W-37: the negative control is derived, not pinned: every seed leaf without an installed
+    # sidecar (other than the synthetic one) stays legacy, whichever sidecars ship (W-27).
+    legacy = baseline.seed_paths - baseline.upgraded - {LEGACY_LEAF}
+    assert legacy and not any(cat.is_upgraded(p) for p in legacy)
     monkeypatch.setattr(cat, "_load", lambda: baseline.tables)
     assert not cat.is_upgraded(LEGACY_LEAF)
