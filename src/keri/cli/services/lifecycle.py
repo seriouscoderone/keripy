@@ -48,6 +48,24 @@ FAILURE_KINDS = MappingProxyType({
     "OOBI_NOT_PENDING": "invalid_state",
     "READONLY_CLOSE_FAILED": "internal",
     "STORE_PATH_CHANGED": "internal",
+    # W-29 local KEL lifecycle and its configuration (W-34)
+    "CONFIG_UNSUPPORTED": "invalid_state",
+    "CONFIG_INVALID": "invalid_state",
+    "CONFIG_SECRET_FORBIDDEN": "invalid_input",
+    "OPERATION_TIMEOUT": "deadline",
+    "INTERRUPTED": "interrupted",
+    "ALIAS_EXISTS": "invalid_state",
+    "STATE_INVALID": "invalid_state",
+    "KEYSTORE_INCOMPLETE": "invalid_state",
+    "SIGNATOR_INVALID": "invalid_state",
+    "NEXT_KEYS_MISMATCH": "invalid_state",
+    "ROTATION_UNSUPPORTED": "invalid_state",
+    "ESTABLISHMENT_ONLY": "invalid_state",
+    "THRESHOLD_INVALID": "invalid_input",
+    "MODE_NOT_LOCAL": "invalid_input",
+    "EVENT_REJECTED": "invalid_state",
+    "KEYSTORE_AUTH_FAILED": "authentication",
+    "EVENT_NOT_ACCEPTED": "internal",
 })
 
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -70,6 +88,14 @@ class _Refused(Exception):
         self.local = local
         self.cleanup = cleanup
         self.details = details
+
+
+def refusal(exc):
+    """(code, kind, local) of a lifecycle refusal raised outside an operation
+    body (the human legacy binding), or None for any other exception."""
+    if isinstance(exc, _Refused) and exc.code in FAILURE_KINDS:
+        return exc.code, FAILURE_KINDS[exc.code], exc.local
+    return None
 
 
 def _observation(stage, *, local="unchanged", cleanup="unknown", aid=None, sn=None, said=None):
@@ -659,3 +685,1054 @@ def oobi_clean_operation(request, *, credential=None, lock_root=None):
                               observation=_observation(stage, local="changed"))
 
     return _operation(request, _clean_access(paths, lock_root), body, stage=stage)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle configuration (W-29 / W-34 explicit pre-effect Configer selection)
+# ---------------------------------------------------------------------------
+
+CONFIG_BRANCHES = ("F1", "F2", "F3", "F4")
+CONFIG_INTERPRETATIONS = MappingProxyType({".json": "hjson", ".mgpk": "msgpack", ".cbor": "cbor"})
+MAX_CONFIG_BYTES = 16 * 1024 * 1024
+CONFIG_CHUNK_BYTES = 64 * 1024
+CONFIG_URL_FIELDS = ("iurls", "durls", "wurls")
+# ADR-003: a configuration that declares secret material is refused even when inert.
+CONFIG_SECRET_KEYS = frozenset({"bran", "passcode", "salt", "seed", "secret", "secrets"})
+
+class ConfigRefused(_Refused):
+    """A fixed, public refusal of the selected configuration file. Carries a
+    stable code only; never a path, content or decoder text."""
+
+    def __init__(self, code, **details):
+        if code not in FAILURE_KINDS:
+            raise ValueError("unregistered configuration refusal")
+        super().__init__(code, **details)
+        self.kind = FAILURE_KINDS[code]
+
+
+@dataclass(frozen=True)
+class ConfigSelection:
+    """The frozen pre-effect choice of one Configer file (W-34 F1–F4):
+    the logical spelling (used for the extension), its canonical physical
+    target (used for the claim), the branch and whether a file exists."""
+    logical_path: str
+    physical_path: str
+    branch: str
+    presence: str
+    name: str = ""
+    base: str = ""
+    head: str | None = None
+
+    def __post_init__(self):
+        if self.branch not in CONFIG_BRANCHES or self.presence not in ("present", "absent"):
+            raise ValueError("invalid configuration selection")
+        if (self.presence == "present") != (self.branch in ("F1", "F3")):
+            raise ValueError("branch and presence disagree")
+
+
+def config_filename(name):
+    """Filer's filed name rule: append .json only when there is no extension."""
+    root, ext = os.path.splitext(name)
+    return name if ext else f"{name}.json"
+
+
+def _accessible_file(path):
+    return os.path.isfile(path) and os.access(path, os.F_OK | os.R_OK | os.W_OK)
+
+
+def select_config(*, name, base="", head=None):
+    """Select the Configer file a reuse-open would bind, without opening or
+    creating anything (W-34 explicit pre-effect rule, supervisor #1943):
+
+    - F1: the primary exists and is a readable/writable file;
+    - F2: the primary is absent and creatable;
+    - F3: the primary is absent and not creatable, and the alternate is an
+      existing readable/writable file;
+    - F4: the primary is absent and not creatable, and the alternate is
+      absent and creatable.
+
+    An existing primary without access (HIO's F5/F6), an existing
+    inaccessible or non-file alternate, a dangling link or an uncreatable
+    F4 target is refused before effects. ``head`` None is the class
+    default; "" stays relative to the working directory."""
+    from ...app.configing import Configer
+    from .storage import canonical_path, creatable
+    if not isinstance(name, str) or not name or not isinstance(base, str):
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    if head is not None and not isinstance(head, str):
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    coords = (name, base, head)
+    fname = config_filename(name)
+    if os.path.isabs(fname):
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    head = Configer.HeadDirPath if head is None else head
+    primary = os.path.abspath(os.path.expanduser(os.path.join(head, Configer.TailDirPath, base, fname)))
+    alternate = os.path.abspath(os.path.expanduser(os.path.join(Configer.AltHeadDirPath, Configer.AltTailDirPath,
+                                                                base, fname)))
+    if os.path.exists(primary):
+        if not _accessible_file(primary):
+            raise ConfigRefused("CONFIG_UNSUPPORTED")
+        return ConfigSelection(primary, canonical_path(primary), "F1", "present", *coords)
+    if os.path.lexists(primary):
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    if creatable(primary):
+        return ConfigSelection(primary, canonical_path(primary), "F2", "absent", *coords)
+    if os.path.exists(alternate):
+        if not _accessible_file(alternate):
+            raise ConfigRefused("CONFIG_UNSUPPORTED")
+        return ConfigSelection(alternate, canonical_path(alternate), "F3", "present", *coords)
+    if os.path.lexists(alternate) or not creatable(alternate):
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    return ConfigSelection(alternate, canonical_path(alternate), "F4", "absent", *coords)
+
+
+def _check_budget(budget):
+    if budget is None:
+        return
+    if budget.cancel.requested:
+        raise ConfigRefused("INTERRUPTED")
+    if budget.expired():
+        raise ConfigRefused("OPERATION_TIMEOUT")
+
+
+def _read_selected(selection, budget):
+    """Bounded raw bytes of the selected existing file through an ordinary
+    noncreating readonly descriptor, with its (device, inode) identity. The
+    logical spelling must still resolve to the frozen physical file."""
+    import stat
+    _check_budget(budget)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(selection.logical_path, flags)
+    except FileNotFoundError:
+        raise ConfigRefused("STALE_CONFIRMATION") from None
+    except OSError:
+        raise ConfigRefused("CONFIG_UNSUPPORTED") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigRefused("CONFIG_UNSUPPORTED")
+        try:
+            physical = os.stat(selection.physical_path)
+        except OSError:
+            raise ConfigRefused("STALE_CONFIRMATION") from None
+        if (physical.st_dev, physical.st_ino) != (st.st_dev, st.st_ino):
+            raise ConfigRefused("STALE_CONFIRMATION")
+        chunks, total = [], 0
+        while True:
+            _check_budget(budget)
+            chunk = os.read(fd, CONFIG_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_CONFIG_BYTES:
+                raise ConfigRefused("CONFIG_UNSUPPORTED")
+            chunks.append(chunk)
+        _check_budget(budget)
+        return b"".join(chunks), (st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+def decode_config(raw, logical_path):
+    """Configer.get's interpretation of the selected bytes (configing.py
+    171-216, human=True): empty is {} before the extension switch; .json is
+    HJSON, .mgpk msgpack, .cbor CBOR; any other nonempty file is refused.
+    The decoded value must be a mapping. Returns (interpretation, data)."""
+    if not raw:
+        return "empty", {}
+    ext = os.path.splitext(logical_path)[1]
+    interpretation = CONFIG_INTERPRETATIONS.get(ext)
+    if interpretation is None:
+        raise ConfigRefused("CONFIG_UNSUPPORTED")
+    from ...app import configing          # the very decoders Configer.get calls (ADR-006 §1: no direct import)
+    try:
+        if interpretation == "hjson":
+            data = configing.hjson.loads(raw.decode("utf-8"))
+        elif interpretation == "msgpack":
+            data = configing.msgpack.loads(raw)
+        else:
+            data = configing.cbor.loads(raw)
+    except Exception:  # noqa: BLE001 - decoder text is never exposed
+        raise ConfigRefused("CONFIG_INVALID") from None
+    from collections.abc import Mapping
+    if not isinstance(data, Mapping):
+        raise ConfigRefused("CONFIG_INVALID")
+    return interpretation, data
+
+
+def _declares_secret(value, depth=0):
+    from collections.abc import Mapping
+    if depth > 64:
+        raise ConfigRefused("CONFIG_INVALID")
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str) and key.lower() in CONFIG_SECRET_KEYS:
+                return True
+            if _declares_secret(item, depth + 1):
+                return True
+    elif isinstance(value, (list, tuple)):
+        return any(_declares_secret(item, depth + 1) for item in value)
+    return False
+
+
+def _valid_dt(value):
+    from ...help.helping import fromIso8601
+    if not isinstance(value, str):
+        raise ConfigRefused("CONFIG_INVALID")
+    try:
+        fromIso8601(value)
+    except Exception:  # noqa: BLE001 - fixed refusal, no parser text
+        raise ConfigRefused("CONFIG_INVALID") from None
+
+
+def _url_list(value):
+    if not isinstance(value, (list, tuple)) or not all(isinstance(url, str) for url in value):
+        raise ConfigRefused("CONFIG_INVALID")
+    return tuple(value)
+
+
+def config_effects(data, *, alias=None):
+    """The reached public effects of a decoded configuration (habbing.py
+    851-865 global dated OOBI queues; 1198-1225 the new Hab's dated named
+    section, reached only at inception). Validates every reached shape: a
+    present global ``dt`` must be ISO-8601 even with no URL lists. Returns
+    (global_urls_effect, named_endpoint_effect)."""
+    from collections.abc import Mapping
+    if _declares_secret(data):
+        raise ConfigRefused("CONFIG_SECRET_FORBIDDEN")
+    global_urls = False
+    if "dt" in data:
+        _valid_dt(data["dt"])
+        for field in CONFIG_URL_FIELDS:
+            if field in data and _url_list(data[field]):
+                global_urls = True
+    named = False
+    if alias is not None and alias in data:
+        section = data[alias]
+        if not isinstance(section, Mapping):
+            raise ConfigRefused("CONFIG_INVALID")
+        if "dt" in section:
+            _valid_dt(section["dt"])
+            if "curls" in section:
+                _url_list(section["curls"])
+            named = True
+    return global_urls, named
+
+
+class ConfigSnapshot:
+    """The private frozen meaning of the selected file: selection, raw bytes,
+    identity and decoded map. Redacted repr; not copyable or serializable;
+    the bytes never reach public plan or result data."""
+    __slots__ = ("selection", "interpretation", "identity", "_raw", "_data")
+
+    def __init__(self, selection, interpretation, identity, raw, data):
+        object.__setattr__(self, "selection", selection)
+        object.__setattr__(self, "interpretation", interpretation)
+        object.__setattr__(self, "identity", identity)
+        object.__setattr__(self, "_raw", bytes(raw))
+        object.__setattr__(self, "_data", data)
+
+    def __setattr__(self, key, value):
+        raise AttributeError("ConfigSnapshot is immutable")
+
+    def __repr__(self):
+        return f"ConfigSnapshot(branch={self.selection.branch!r}, presence={self.selection.presence!r}, <redacted>)"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("ConfigSnapshot is not serializable")
+
+    def __copy__(self):
+        raise TypeError("ConfigSnapshot is not copyable")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("ConfigSnapshot is not copyable")
+
+    @property
+    def raw(self):
+        return self._raw
+
+    def decoded(self):
+        """A defensive deep copy of the decoded map."""
+        import copy
+        return copy.deepcopy(self._data)
+
+    def effects(self, *, alias=None):
+        return config_effects(self._data, alias=alias)
+
+    def same_meaning(self, other):
+        return (isinstance(other, ConfigSnapshot) and other.selection == self.selection
+                and other.interpretation == self.interpretation and other._raw == self._raw
+                and other.identity == self.identity)
+
+    def projection(self, *, alias=None):
+        """The closed public W-34 configuration object."""
+        global_urls, named = self.effects(alias=alias)
+        return {"logical_path": self.selection.logical_path, "physical_path": self.selection.physical_path,
+                "branch": self.selection.branch, "presence": self.selection.presence,
+                "interpretation": self.interpretation, "global_urls_effect": global_urls,
+                "named_endpoint_effect": named}
+
+    def carrier(self):
+        """The private configuration_snapshot carried through LegacyDelegation."""
+        return {"logical_path": self.selection.logical_path, "physical_path": self.selection.physical_path,
+                "branch": self.selection.branch, "presence": self.selection.presence,
+                "interpretation": self.interpretation, "human": True, "bytes": self._raw,
+                "name": self.selection.name, "base": self.selection.base, "head": self.selection.head}
+
+
+def snapshot_config(selection, *, budget=None):
+    """Observe the selected file once (no Configer, no create): an absent
+    selection must still be absent; a present one is read with the bounded
+    noncreating descriptor and decoded with Configer.get's rules."""
+    if not isinstance(selection, ConfigSelection):
+        raise TypeError("selection must be a ConfigSelection")
+    if selection.presence == "absent":
+        _check_budget(budget)
+        if os.path.lexists(selection.logical_path) or os.path.lexists(selection.physical_path):
+            raise ConfigRefused("STALE_CONFIRMATION")
+        return ConfigSnapshot(selection, "empty", None, b"", {})
+    raw, identity = _read_selected(selection, budget)
+    interpretation, data = decode_config(raw, selection.logical_path)
+    config_effects(data)                       # shape and secret checks before anything is bound
+    return ConfigSnapshot(selection, interpretation, identity, raw, data)
+
+
+def snapshot_from_carrier(carrier):
+    """Rebuild the frozen snapshot from its delegation carrier by pure
+    decoding of the same immutable bytes (no file read)."""
+    selection = ConfigSelection(carrier["logical_path"], carrier["physical_path"], carrier["branch"],
+                                carrier["presence"], carrier["name"], carrier["base"], carrier["head"])
+    raw = bytes(carrier["bytes"])
+    interpretation, data = decode_config(raw, selection.logical_path)
+    if interpretation != carrier["interpretation"]:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    return ConfigSnapshot(selection, interpretation, None, raw, data)
+
+
+def revalidate_config(snapshot, *, budget=None):
+    """Under the exclusive lease, before any writable or creating open: the
+    whole selection is recomputed from its coordinates and must be equal,
+    then the file is observed again and must carry the same bytes (and, for
+    an existing file, the same identity). Drift is stale, never a new
+    selection or a late claim."""
+    sel = snapshot.selection
+    try:
+        again = select_config(name=sel.name, base=sel.base, head=sel.head)
+    except ConfigRefused:
+        raise ConfigRefused("STALE_CONFIRMATION") from None
+    if again != sel:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    fresh = snapshot_config(snapshot.selection, budget=budget)
+    if fresh.interpretation != snapshot.interpretation or fresh.raw != snapshot.raw:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    if snapshot.identity is not None and fresh.identity != snapshot.identity:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    return fresh
+
+
+class FrozenConfigView:
+    """The CLI-owned duck-typed configuration handed to Habery(cf=...)
+    (W-34; advisor W-34/Q1 Addendum B4): get() returns a defensive copy of
+    the frozen decoded map; opened, truthy, temp False and a no-op close.
+    It never touches the real file, which its own owner closes."""
+    __slots__ = ("_snapshot",)
+    temp = False
+    opened = True
+
+    def __init__(self, snapshot):
+        if not isinstance(snapshot, ConfigSnapshot):
+            raise TypeError("snapshot must be a ConfigSnapshot")
+        object.__setattr__(self, "_snapshot", snapshot)
+
+    def __setattr__(self, key, value):
+        raise AttributeError("FrozenConfigView is immutable")
+
+    def __bool__(self):
+        return True
+
+    def __repr__(self):
+        return "FrozenConfigView(<redacted>)"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("FrozenConfigView is not serializable")
+
+    def get(self, human=None):
+        return self._snapshot.decoded()
+
+    def close(self, clear=False):
+        return True
+
+
+class _OwnedFd:
+    """An owned raw descriptor: closed once by its owner."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+def open_config_resource(scope, snapshot, *, name, base=""):
+    """After consent and under the exact claim: open the real selected file.
+    F1/F3 preset the path and reuse-open exactly that file (no remake, no
+    chmod, no fallback); F2/F4 create it with O_EXCL at the frozen target,
+    set Configer.Perm through the descriptor, close, then reuse-open. The
+    identity and bytes are verified before any store opens. Every resource
+    is owned by ``scope`` before it can open. EEXIST is stale."""
+    from ...app.configing import Configer
+    sel = snapshot.selection
+    cf = Configer(name=name, base=base, temp=False, reopen=False)
+    scope.own(cf)
+    if sel.presence == "absent":
+        parent = os.path.dirname(sel.physical_path)
+        os.makedirs(parent, exist_ok=True)
+        try:
+            fd = os.open(sel.physical_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
+        except FileExistsError:
+            raise ConfigRefused("STALE_CONFIRMATION") from None
+        owned = scope.own(_OwnedFd(fd))
+        os.fchmod(fd, Configer.Perm)
+        owned.close()
+    cf.path = sel.logical_path
+    cf.reopen(reuse=True)
+    if not cf.opened or cf.path != sel.logical_path:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    st = os.fstat(cf.file.fileno())
+    physical = os.stat(sel.physical_path)
+    if (st.st_dev, st.st_ino) != (physical.st_dev, physical.st_ino):
+        raise ConfigRefused("STALE_CONFIRMATION")
+    if snapshot.identity is not None and (st.st_dev, st.st_ino) != snapshot.identity:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    cf.file.seek(0)
+    if cf.file.read(MAX_CONFIG_BYTES + 1) != snapshot.raw:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    return cf
+
+
+# ---------------------------------------------------------------------------
+# Local KEL lifecycle: incept / rotate / interact (W-29; W-34 T1–T5)
+# ---------------------------------------------------------------------------
+
+LIFECYCLE_OPERATIONS = MappingProxyType({"incept": "kel.incept", "rotate": "kel.rotate", "interact": "kel.interact"})
+MANAGER_DEFAULTS_DOMAIN = b"kli-manager-defaults-v1"
+KEL_STATE_DOMAIN = b"kli-kel-state-v1"
+MANAGER_GLOBALS = ("aeid", "pidx", "algo", "salt", "tier")
+SIGNER_MARKER = "__signatory__"
+LIFECYCLE_EFFECTS = ("read", "local-write", "kel-irreversible")
+LOCAL_CHECKS = ("keystore-admitted", "manager-globals-present", "signator-valid", "configuration-frozen",
+                "oobi-queues-empty", "local-mode")
+RESIDUE_WARNING = {"code": "REPLAY_RESIDUE",
+                   "message": "the keystore holds a replay key set beyond the next rotation index; "
+                              "rotation will use it"}
+
+
+SUPPORTED_VERSIONS = ((1, 0), (2, 0))
+
+
+def _version_pair(value):
+    """None (the library default, unchanged by legacy) or a supported
+    (major, minor) protocol version (public Versionage validation)."""
+    if value is None:
+        return None
+    if (not isinstance(value, (tuple, list)) or len(value) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            or (value[0], value[1]) not in SUPPORTED_VERSIONS):
+        raise ValueError("version must be a supported (major, minor) pair")
+    return (value[0], value[1])
+
+
+def _versionage(pair):
+    from ...kering import Version, Versionage
+    return Version if pair is None else Versionage(major=pair[0], minor=pair[1])
+
+
+def default_version():
+    from ...kering import Version
+    return (Version.major, Version.minor)
+
+
+def _freeze_json(value, depth=0):
+    """Deep-frozen JSON data (anchor seals): dicts become read-only maps."""
+    if depth > 64:
+        raise ValueError("data is nested too deeply")
+    if isinstance(value, dict):
+        if not all(isinstance(k, str) for k in value):
+            raise ValueError("data keys must be strings")
+        return MappingProxyType({k: _freeze_json(v, depth + 1) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(v, depth + 1) for v in value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    raise ValueError("data must be JSON")
+
+
+def _thaw_json(value):
+    if isinstance(value, MappingProxyType):
+        return {k: _thaw_json(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(v) for v in value]
+    return value
+
+
+def _sith(value, label):
+    """A signing threshold as the library takes it: None, a nonnegative int,
+    a string (hex or fractional) or a (nested) list of weights."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, (list, tuple)):
+        return _freeze_json(list(value))
+    raise ValueError(f"{label} is not a threshold")
+
+
+def _count(value, label, *, minimum, optional=True):
+    if value is None and optional:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise ValueError(f"{label} must be an integer of at least {minimum}")
+    return value
+
+
+def _strings(value, label):
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{label} must be a list of identifiers")
+    return tuple(value)
+
+
+def _data(value):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("data must be a list")
+    return _freeze_json(list(value))
+
+
+def incept_intent(*, transferable, icount, isith, ncount, nsith, toad, wits, delpre, est_only, data, version):
+    """The merged, validated inception intent (W-34 incept row), frozen."""
+    if not isinstance(transferable, bool) or not isinstance(est_only, bool):
+        raise ValueError("transferable and est_only are booleans")
+    if delpre is not None and (not isinstance(delpre, str) or not delpre):
+        raise ValueError("delpre must be an identifier")
+    toad = None if toad is None else _count(toad, "toad", minimum=0)
+    return MappingProxyType({
+        "transferable": transferable, "icount": _count(icount, "icount", minimum=1, optional=False),
+        "isith": _sith(isith, "isith"), "ncount": _count(ncount, "ncount", minimum=0),
+        "nsith": _sith(nsith, "nsith"), "toad": toad, "wits": _strings(wits, "wits"), "delpre": delpre,
+        "est_only": est_only, "data": _data(data), "version": _version_pair(version)})
+
+
+def rotate_intent(*, isith, nsith, ncount, toad, wits, cuts, adds, data, version):
+    """The merged, validated rotation intent (B4 already applied), frozen."""
+    toad = None if toad is None else _count(toad, "toad", minimum=0)
+    return MappingProxyType({
+        "isith": _sith(isith, "isith"), "nsith": _sith(nsith, "nsith"), "ncount": _count(ncount, "ncount", minimum=0),
+        "toad": toad, "wits": _strings(wits, "wits"), "cuts": _strings(cuts, "cuts"), "adds": _strings(adds, "adds"),
+        "data": _data(data), "version": _version_pair(version)})
+
+
+def interact_intent(*, data, version):
+    return MappingProxyType({"data": _data(data), "version": _version_pair(version)})
+
+
+# W-34:31 / W-39: the typed path emits only the library default (v2); an
+# explicit v1 publication stays the human legacy mode (machine: unsupported 2).
+TYPED_VERSION = (2, 0)
+
+
+def intent_not_local(kind, intent):
+    """The intent-level reasons a request leaves the local subset (witnesses,
+    delegation, an explicit non-v2 protocol version); empty when local so
+    far. Stored state is checked separately under the lease."""
+    reasons = []
+    if intent["version"] is not None and tuple(intent["version"]) != TYPED_VERSION:
+        reasons.append("protocol-version")
+    if kind == "incept":
+        if intent["wits"] or (intent["toad"] or 0) != 0:
+            reasons.append("witnesses")
+        if intent["delpre"] is not None:
+            reasons.append("delegation")
+    elif kind == "rotate":
+        if intent["wits"] or intent["cuts"] or intent["adds"] or (intent["toad"] or 0) != 0:
+            reasons.append("witnesses")
+    return tuple(reasons)
+
+
+def _check_threshold(sith, count, *, label, minimum):
+    """Pre-effect mirror of eventing.incept/rotate threshold validation."""
+    from ...core.coring import Tholder
+    try:
+        tholder = Tholder(sith=_thaw_json(sith) if isinstance(sith, tuple) else sith)
+    except Exception:  # noqa: BLE001 - fixed refusal
+        raise _Refused("THRESHOLD_INVALID", argument=label) from None
+    if tholder.num is not None and tholder.num < minimum:
+        raise _Refused("THRESHOLD_INVALID", argument=label)
+    if tholder.size > count:
+        raise _Refused("THRESHOLD_INVALID", argument=label)
+
+
+def _check_incept_thresholds(intent):
+    from math import ceil
+    icount = intent["icount"]
+    if not intent["transferable"]:
+        if icount != 1:
+            raise _Refused("THRESHOLD_INVALID", argument="--icount")
+        ncount, nsith = 0, "0"
+    else:
+        ncount = intent["ncount"] if intent["ncount"] is not None else icount
+        nsith = intent["nsith"] if intent["nsith"] is not None else intent["isith"]
+    isith = intent["isith"] if intent["isith"] is not None else max(1, ceil(icount / 2))
+    _check_threshold(isith, icount, label="--isith", minimum=1)
+    if nsith is None:
+        nsith = max(0, ceil(ncount / 2))
+    _check_threshold(nsith, ncount, label="--nsith", minimum=0)
+
+
+def _check_rotate_thresholds(intent, new_count, prior_next_count):
+    ncount = intent["ncount"] if intent["ncount"] is not None else prior_next_count
+    if intent["isith"] is not None:
+        _check_threshold(intent["isith"], new_count, label="--isith", minimum=1)
+    if intent["nsith"] is not None:
+        _check_threshold(intent["nsith"], ncount, label="--nsith", minimum=0)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LifecycleRequest(OperationRequest):
+    """One local KEL mutation. ``kind`` is incept, rotate or interact;
+    ``intent`` the frozen validated intent; ``config`` the private frozen
+    configuration snapshot; ``approval`` plan, yes or token."""
+    operation: str = ""
+    kind: str
+    keystore: object
+    alias: str
+    intent: MappingProxyType
+    config: object
+    approval: str = "plan"
+    token: object = None
+
+    def __post_init__(self):
+        if self.kind not in LIFECYCLE_OPERATIONS:
+            raise ValueError("kind must be incept, rotate or interact")
+        object.__setattr__(self, "operation", LIFECYCLE_OPERATIONS[self.kind])
+        super().__post_init__()
+        from .identifiers import KeystoreSelector
+        if not isinstance(self.keystore, KeystoreSelector):
+            raise TypeError("keystore must be a KeystoreSelector")
+        if (not isinstance(self.alias, str) or not self.alias
+                or any(ord(c) < 0x20 or ord(c) == 0x7f for c in self.alias)):
+            raise ValueError("alias must be a nonempty string without control characters")
+        if not isinstance(self.intent, MappingProxyType):
+            raise TypeError("intent must be a frozen intent")
+        if not isinstance(self.config, ConfigSnapshot):
+            raise TypeError("config must be a ConfigSnapshot")
+        if self.approval not in ("plan", "yes", "token"):
+            raise ValueError("approval must be plan, yes or token")
+        if (self.approval == "token") != isinstance(self.token, str) or (self.token is not None and not self.token):
+            raise ValueError("a token approval needs exactly one nonempty token")
+
+    def __repr__(self):
+        return (f"LifecycleRequest(kind={self.kind!r}, keystore={self.keystore!r}, alias={self.alias!r}, "
+                f"approval={self.approval!r}, config=<redacted>)")
+
+
+def lifecycle_claims(paths, config_path):
+    """Exclusive claims on the Keeper, Baser and the selected Configer file
+    (physical target), canonical, deduplicated by identity and sorted by
+    identity (the W-36 delegation order). Shared by the local operation and
+    the human legacy delegation profile."""
+    from .storage import canonical_path
+    claims = {}
+    for kind, path in (("ks", paths["ks"]), ("db", paths["db"]), ("cf", config_path)):
+        path = canonical_path(path)
+        identity = lock_identity(path=path)
+        claims.setdefault(identity, ResourceClaim(kind=kind, path=path, mode=AccessMode.WRITE, identity=identity))
+    return tuple(claims[k] for k in sorted(claims, key=lambda i: i.encode("ascii")))
+
+
+def lifecycle_access(request, paths, lock_root):
+    return AccessProfile(claims=lifecycle_claims(paths, request.config.selection.physical_path), lock_root=lock_root)
+
+
+def thaw_json(value):
+    """Plain mutable copy of frozen JSON-like data (mappings, tuples)."""
+    return _thaw_json(value)
+
+
+def manager_defaults_anchor(ks):
+    """W-34 incept root-defaults anchor: {pidx, algo, tier} only, never the salt."""
+    from .planning import Anchor, canonical_bytes
+    import hashlib
+    pidx = ks.gbls.get("pidx")
+    projection = {"pidx": int(pidx, 16), "algo": ks.gbls.get("algo"), "tier": ks.gbls.get("tier")}
+    digest = hashlib.sha256(MANAGER_DEFAULTS_DOMAIN + b"\x00" + canonical_bytes(projection)).hexdigest()
+    return Anchor(store="keeper", aid=None, sn=None, said=None, public_state_digest=digest, exists=True)
+
+
+def _state_projection(state):
+    return {"i": state.i, "s": state.s, "d": state.d, "et": state.et, "kt": _jsonable(state.kt),
+            "k": list(state.k), "nt": _jsonable(state.nt), "n": list(state.n), "bt": state.bt,
+            "b": list(state.b), "c": list(state.c), "di": state.di}
+
+
+def _jsonable(value):
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def kel_anchor(db, pre):
+    from .planning import Anchor, _digest
+    state = db.states.get(keys=pre)
+    if state is None:
+        return Anchor("kel", pre, None, None, None, False)
+    return Anchor("kel", pre, int(state.s, 16), state.d, _digest(KEL_STATE_DOMAIN, _state_projection(state)), True)
+
+
+class _Observed:
+    """What the readonly (or re-read writable) phase saw; compared whole."""
+
+    def __init__(self, *, aeid, anchors, targets, pre, residue, parameters, reasons):
+        self.aeid = aeid
+        self.anchors = anchors
+        self.targets = targets
+        self.pre = pre
+        self.residue = residue
+        self.parameters = parameters
+        self.reasons = reasons
+
+
+def _check_globals(ks):
+    for key in MANAGER_GLOBALS:
+        try:
+            if ks.gbls.get(key) is None:
+                raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore")
+        except _Refused:
+            raise
+        except Exception:  # noqa: BLE001 - undecodable row
+            raise _Refused("STATE_INVALID", resource_type="keystore") from None
+
+
+def _check_signator(ks, db):
+    """T3 (advisor W-29/Q2 A4): an existing hidden signator marker with
+    accepted non-transferable state, a readable KEL head and its signing key
+    present. An absent marker would make setup create one: not local."""
+    from ...core.coring import Prefixer
+    try:
+        spre = db.hbys.get(keys=SIGNER_MARKER)
+        if spre is None:
+            raise _Refused("SIGNATOR_INVALID", resource_type="keystore")
+        state = db.states.get(keys=spre)
+        if state is None or Prefixer(qb64=spre).transferable:
+            raise _Refused("SIGNATOR_INVALID", resource_type="keystore")
+        sn = int(state.s, 16)
+        if db.kels.getLast(keys=spre, on=sn) is None or not state.k:
+            raise _Refused("SIGNATOR_INVALID", resource_type="keystore")
+        if ks.getVal(db=ks.pris.sdb, key=state.k[0].encode("utf-8")) is None:      # presence only
+            raise _Refused("SIGNATOR_INVALID", resource_type="keystore")
+    except _Refused:
+        raise
+    except Exception:  # noqa: BLE001 - damaged rows are invalid state
+        raise _Refused("SIGNATOR_INVALID", resource_type="keystore") from None
+
+
+def _keys_present(ks, pubs):
+    """W-29/Q2 B4 (#2100/#2103): every public key the event will be signed
+    with has its private key stored: presence only, never decrypted."""
+    pubs = list(pubs)
+    if not pubs:
+        return False
+    try:
+        return all(ks.getVal(db=ks.pris.sdb, key=pub.encode("utf-8")) is not None for pub in pubs)
+    except Exception:  # noqa: BLE001 - a damaged row is a missing key
+        return False
+
+
+def _queues_empty(db):
+    return next(iter(db.oobis.getTopItemIter()), None) is None and next(iter(db.woobi.getTopItemIter()), None) is None
+
+
+def _target(db, ks, request):
+    """rotate/interact: the local target's prefix and anchors, or reasons it
+    is not local (group, witnessed, delegated)."""
+    from .identifiers import select_habitat
+    habord = select_habitat(db, request.alias)
+    pre = habord.hid
+    reasons = []
+    if getattr(habord, "mid", None) or getattr(habord, "sid", None):
+        raise _Refused("MODE_NOT_LOCAL", reasons="group")     # a group event is coordinated, never local
+    state = db.states.get(keys=pre)
+    if state is None:
+        raise _Refused("STATE_INVALID", resource_type="state")
+    if state.b:
+        reasons.append("witnesses")
+    if state.di:
+        reasons.append("delegation")
+    return pre, state, reasons
+
+
+def _observe(ks, db, request, *, writable=False):
+    """T1, T3, T4 and the target/alias facts, from raw rows only."""
+    from .planning import keeper_anchor
+    _check_globals(ks)
+    _check_signator(ks, db)
+    reasons = list(intent_not_local(request.kind, request.intent))
+    alias = request.alias if request.kind == "incept" else None
+    global_urls, named = request.config.effects(alias=alias)
+    if global_urls:
+        reasons.append("configuration-oobis")
+    if named:
+        reasons.append("configuration-endpoint")
+    if not _queues_empty(db):
+        reasons.append("pending-oobis")
+    aeid = ks.gbls.get("aeid")
+    intent = request.intent
+    parameters = {"alias": request.alias, "configuration": request.config.projection(alias=alias),
+                  "version": "{}.{}".format(*(intent["version"] or default_version()))}
+    residue = False
+    if request.kind == "incept":
+        if db.names.get(keys=("", request.alias)) is not None:
+            raise _Refused("ALIAS_EXISTS", argument="--alias", resource_type="alias")
+        _check_incept_thresholds(intent)
+        parameters.update({"alias_absent": True, "transferable": intent["transferable"],
+                           "icount": intent["icount"], "isith": _thaw_json(intent["isith"]),
+                           "ncount": intent["ncount"], "nsith": _thaw_json(intent["nsith"]),
+                           "toad": intent["toad"], "est_only": intent["est_only"],
+                           "data": _thaw_json(intent["data"])})
+        anchors = (manager_defaults_anchor(ks),)
+        targets, pre = (), None
+    else:
+        pre, state, more = _target(db, ks, request)
+        reasons.extend(more)
+        if request.kind == "rotate" and not more:
+            from .storage import rotation_integrity
+            if not state.n or not state.k:
+                raise _Refused("ROTATION_UNSUPPORTED", resource_type="aid")
+            integrity = rotation_integrity(ks, db, pre)
+            if not integrity.checked:
+                raise _Refused("ROTATION_UNSUPPORTED", resource_type="aid")
+            if not integrity.digests_match:
+                raise _Refused("NEXT_KEYS_MISMATCH", resource_type="aid")
+            residue = integrity.residue
+            sit = ks.sits.get(keys=pre)
+            if not _keys_present(ks, sit.nxt.pubs):      # the next keys sign the rotation
+                raise _Refused("KEYSTORE_INCOMPLETE", resource_type="aid")
+            _check_rotate_thresholds(intent, len(state.n), len(state.n))
+            parameters.update({"isith": _thaw_json(intent["isith"]), "nsith": _thaw_json(intent["nsith"]),
+                               "ncount": intent["ncount"], "data": _thaw_json(intent["data"])})
+        elif request.kind == "interact" and not more:
+            from ...kering import TraitDex
+            if TraitDex.EstOnly in state.c:
+                raise _Refused("ESTABLISHMENT_ONLY", resource_type="aid")
+            if not _keys_present(ks, state.k):           # the current keys sign the interaction
+                raise _Refused("KEYSTORE_INCOMPLETE", resource_type="aid")
+            parameters.update({"data": _thaw_json(intent["data"])})
+        anchors = (keeper_anchor(ks, pre), kel_anchor(db, pre))
+        targets = (pre,)
+    return _Observed(aeid=aeid, anchors=anchors, targets=targets, pre=pre, residue=residue,
+                     parameters=parameters, reasons=tuple(dict.fromkeys(reasons)))
+
+
+def lifecycle_plan(request, paths, observed):
+    from .planning import Checks, PublicPlan, keystore_ref
+    state = "encrypted" if observed.aeid else "unencrypted"
+    ref = keystore_ref(state=state, aeid=observed.aeid or None, paths={"ks": paths["ks"], "db": paths["db"],
+                                                                         "reg": None})
+    performed = LOCAL_CHECKS + (("alias-absent", "thresholds-valid") if request.kind == "incept" else
+                                ("target-local", "signing-keys-present") + (
+                                    ("next-keys-match", "thresholds-valid") if request.kind == "rotate"
+                                    else ("not-establishment-only",)))
+    return PublicPlan(operation=request.operation, keystore_ref=ref, targets=observed.targets,
+                      anchors=observed.anchors, parameters=MappingProxyType(observed.parameters),
+                      planned_effects=LIFECYCLE_EFFECTS, checks=Checks(performed=performed, deferred=()))
+
+
+def _readback(hby, pre):
+    """Exact accepted evidence (W-34): state sn/said, the KEL row at sn, the
+    first-seen ordinal and the stored event bytes with the matching SAID."""
+    db = hby.db
+    state = db.states.get(keys=pre)
+    if state is None:
+        raise _Refused("EVENT_NOT_ACCEPTED", local="changed")
+    sn = int(state.s, 16)
+    said = db.kels.getLast(keys=pre, on=sn)
+    if said is None or said != state.d:
+        raise _Refused("EVENT_NOT_ACCEPTED", local="changed")
+    if db.fons.get(keys=(pre, said)) is None:
+        raise _Refused("EVENT_NOT_ACCEPTED", local="changed")
+    serder = db.evts.get(keys=(pre, said))
+    if serder is None or serder.said != said or serder.pre != pre or serder.sn != sn:
+        raise _Refused("EVENT_NOT_ACCEPTED", local="changed")
+    return {"aid": pre, "sn": sn, "said": said, "ilk": serder.ilk, "public_keys": list(state.k)}
+
+
+def open_owned_stores(scope, *, name, base, paths, config, version):
+    """The accepted custody order (W-34:114, architect #2097/#2149), shared by
+    the typed commit and the human legacy binding:
+
+    1. closed Keeper and Baser with preset admitted paths, each independently
+       owned; a missing environment is refused before any open (#2153);
+    2. the real selected configuration file (opened, or O_EXCL-created);
+    3. Habery constructed over the still-closed stores (its setup is
+       deferred) with the frozen configuration view, and owned;
+    4. the same Keeper/Baser objects reopen writable in place; paths checked.
+
+    The caller runs the public ``hby.setup`` exactly once. LIFO draining
+    closes the Habery, then the Baser and the Keeper independently, so a
+    store close failure inside ``Habery.close`` never skips the other store
+    (LMDBer.close is idempotent)."""
+    from ...app.habbing import Habery
+    from ...app.keeping import Keeper
+    from ...db.basing import Baser
+    ks = Keeper(name=name, base=base, temp=False, reopen=False)
+    ks.path = paths["ks"]
+    scope.own(ks)
+    db = Baser(name=name, base=base, temp=False, reopen=False)
+    db.path = paths["db"]
+    scope.own(db)                                  # owned before anything can open (ADR-005 §4)
+    open_config_resource(scope, config, name=config.selection.name, base=config.selection.base)
+    hby = Habery(name=name, base=base, temp=False, ks=ks, db=db, cf=FrozenConfigView(config), version=version)
+    scope.own(hby)
+    if hby.inited:
+        raise _Refused("STORE_PATH_CHANGED", local="unknown", resource_type="keystore")
+    _check_budget(scope.budget)
+    # architect #2153: only the admitted existing environments are reused; a
+    # missing one is refused here, never created, remade or fallen back from
+    for role in ("ks", "db"):
+        if not os.path.isfile(os.path.join(paths[role], "data.mdb")):
+            raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore")
+    ks.reopen(readonly=False, reuse=True)
+    db.reopen(readonly=False, reuse=True)
+    if ks.path != paths["ks"] or db.path != paths["db"] or ks.readonly or db.readonly:
+        raise _Refused("STORE_PATH_CHANGED", local="unknown", resource_type="keystore")
+    return hby
+
+
+def lifecycle_operation(request, *, credential=None, lock_root=None):
+    """Plan, or check-then-commit, one local incept/rotate/interact under ONE
+    exclusive lease on the Keeper, Baser and selected Configer file:
+
+    1. readonly admission (T2) through a borrowed ReadSession, then T1/T3/T4
+       and the target facts from raw rows; a request outside the local subset
+       is MODE_NOT_LOCAL before effects (the adapter delegates or refuses);
+    2. a fresh PublicPlan; "plan" returns it; a token is compared in constant
+       time against it (stale 5 before any writable open);
+    3. the readonly phase closes (a close failure aborts);
+    4. the selection and bytes of the configuration are recomputed (stale 5);
+    5. owned closed Keeper/Baser with preset paths and the real Configer
+       (opened, or created with O_EXCL for F2/F4) are registered before
+       opening; Keeper/Baser reopen writable in place and the observation is
+       rebuilt from raw rows and compared whole (stale, local unknown);
+    6. the Habery was constructed over the still-closed stores and owned
+       before they reopened (architect #2097); its public setup runs exactly
+       once; the event is made; the exact accepted event is read back.
+
+    Every failure from step 5 on reports local changed/unknown."""
+    if not isinstance(request, LifecycleRequest):
+        raise TypeError("request must be a LifecycleRequest")
+    paths = MappingProxyType(store_paths(request.keystore))
+    stage = request.kind
+
+    def body(scope):
+        from .identifiers import open_readonly_keystore
+        from .planning import confirmation_token, token_matches
+        from .storage import CloseFailed, ReadSession
+        from ...kering import AuthError, KeriError
+        session = scope.own(ReadSession())
+        view = open_readonly_keystore(scope, request.keystore, credential, session=session)
+        if view.ks.path != paths["ks"] or view.db.path != paths["db"]:
+            raise _Refused("STORE_PATH_CHANGED", resource_type="keystore")
+        from .identifiers import IdentifierRefusal
+        try:
+            observed = _observe(view.ks, view.db, request)
+        except (_Refused, IdentifierRefusal):
+            raise                                  # typed readonly refusals keep their code (#2098)
+        except Exception:  # noqa: BLE001 - an undecodable row is invalid state, never library text
+            raise _Refused("STATE_INVALID", resource_type="state") from None
+        view = None
+        if observed.reasons:
+            raise _Refused("MODE_NOT_LOCAL", reasons=",".join(observed.reasons))
+        plan = lifecycle_plan(request, paths, observed)
+        warnings = (RESIDUE_WARNING,) if observed.residue else ()
+        if request.approval == "token" and not token_matches(confirmation_token(plan), request.token):
+            raise _Refused("STALE_CONFIRMATION", argument="--confirm-token", resource_type="aid")
+        if request.approval == "plan":
+            return ServiceOutcome(value=plan.to_dict(), failure=None, observation=_observation(stage),
+                                  public_warnings=warnings)
+        try:
+            session.close()
+        except CloseFailed:
+            raise _Refused("READONLY_CLOSE_FAILED", cleanup="failed") from None
+        revalidate_config(request.config, budget=scope.budget)
+        try:
+            return _commit(scope, observed, plan, warnings)
+        except _Refused as refused:
+            if refused.local == "unchanged":
+                refused.local = "unknown"
+            raise
+        except AuthError:
+            # the passcode no longer opens the keystore (it changed after admission): auth 4
+            raise _Refused("KEYSTORE_AUTH_FAILED", local="unknown", resource_type="keystore") from None
+        except (KeriError, ValueError):
+            # the library refused the event itself (architect #2098: only these are
+            # relabelled; cancellation and any other escape stay interrupt/internal 1,
+            # and the runner reports local unknown for them)
+            raise _Refused("EVENT_REJECTED", local="unknown") from None
+
+    def _commit(scope, observed, plan, warnings):
+        from ...kering import Kinds
+        from .planning import confirmation_token
+        sel = request.keystore
+        intent = request.intent
+        version = intent["version"]
+        hby = open_owned_stores(scope, name=sel.name, base=sel.base, paths=paths, config=request.config,
+                                version=_versionage(version))
+        ks, db = hby.ks, hby.db
+        again = _observe(ks, db, request, writable=True)
+        if again.reasons or confirmation_token(lifecycle_plan(request, paths, again)) != confirmation_token(plan):
+            raise _Refused("STALE_CONFIRMATION", local="unknown", resource_type="aid")
+        _check_budget(scope.budget)
+        bran = credential.reveal().replace("-", "") if credential is not None else None
+        try:
+            hby.setup(bran=bran, free=True, temp=False)
+        finally:
+            bran = None
+        if not hby.inited:
+            raise _Refused("EVENT_REJECTED", local="unknown")
+        if request.kind == "incept":
+            if db.names.get(keys=("", request.alias)) is not None:      # advisor W-29/Q2 A6
+                raise _Refused("STALE_CONFIRMATION", local="changed", resource_type="alias")
+            hab = hby.makeHab(name=request.alias, transferable=intent["transferable"], icount=intent["icount"],
+                              isith=_thaw_json(intent["isith"]), ncount=intent["ncount"],
+                              nsith=_thaw_json(intent["nsith"]), toad=intent["toad"], wits=[],
+                              estOnly=intent["est_only"], data=_thaw_json(intent["data"]),
+                              version=_versionage(version), kind=Kinds.json)
+        else:
+            hab = hby.habByName(request.alias)
+            if hab is None or hab.pre != observed.pre:
+                raise _Refused("STALE_CONFIRMATION", local="changed", resource_type="aid")
+            kwa = {} if version is None else dict(version=_versionage(version), gvrsn=_versionage(version))
+            if request.kind == "rotate":
+                hab.rotate(isith=_thaw_json(intent["isith"]), nsith=_thaw_json(intent["nsith"]),
+                           ncount=intent["ncount"], toad=intent["toad"], cuts=[], adds=[],
+                           data=_thaw_json(intent["data"]), framed=True, **kwa)
+            else:
+                hab.interact(data=_thaw_json(intent["data"]), framed=True, **kwa)
+        value = _readback(hby, hab.pre)
+        value["alias"] = request.alias
+        expected = 0 if request.kind == "incept" else int(observed.anchors[1].sn) + 1
+        if value["sn"] != expected:
+            raise _Refused("EVENT_NOT_ACCEPTED", local="changed")
+        outcome = ServiceOutcome(value=value, failure=None,
+                                 observation=_observation(stage, local="changed", aid=value["aid"],
+                                                          sn=value["sn"], said=value["said"]),
+                                 public_warnings=warnings)
+        scope.record(outcome)          # the accepted event is recorded before any unwind
+        return outcome
+
+    return _operation(request, lifecycle_access(request, paths, lock_root), body, stage=stage)

@@ -691,3 +691,668 @@ def test_oobi_clean_request_validation():
                {"approval": "token"}, {"approval": "yes", "token": "v1.x"}, {"approval": "token", "token": ""}):
         with pytest.raises(ValueError):
             lifecycle.OobiCleanRequest(**{"keystore": sel, "oobi": Q1, **kw})
+
+
+# ---------------------------------------------------------------------------
+# W-29: explicit pre-effect Configer selection, frozen read and view (W-34)
+# ---------------------------------------------------------------------------
+
+import copy
+import json
+import pickle
+
+
+class Owner:
+    """A minimal scope stand-in: owns resources, closes them in reverse."""
+
+    def __init__(self):
+        self.owned = []
+
+    def own(self, resource, closer="close"):
+        self.owned.append((resource, closer))
+        return resource
+
+    def close(self):
+        while self.owned:
+            resource, closer = self.owned.pop()
+            getattr(resource, closer)()
+
+
+@pytest.fixture
+def cfheads(scratch, monkeypatch):
+    """Configer primary/alternate heads beneath scratch (the scratch fixture
+    already patches Configer); returns (primary_root, alt_root)."""
+    from keri.app.configing import Configer
+    return Configer.HeadDirPath, Configer.AltHeadDirPath
+
+
+def cfpath(root, tail, base, fname):
+    return os.path.join(root, *tail.split("/"), *((base,) if base else ()), fname)
+
+
+def readonly_dir(path, monkeypatch=None):
+    os.makedirs(path, exist_ok=True)
+    os.chmod(path, 0o500)
+
+
+def test_config_selection_f2_default_and_f1_existing(cfheads):
+    primary_root, alt_root = cfheads
+    sel = lifecycle.select_config(name="ks", base="b")
+    assert sel.branch == "F2" and sel.presence == "absent"
+    assert sel.logical_path == cfpath(primary_root, "keri/cf", "b", "ks.json")
+    assert not os.path.exists(sel.logical_path)                       # nothing created
+    os.makedirs(os.path.dirname(sel.logical_path))
+    with open(sel.logical_path, "w") as f:
+        f.write("{}")
+    sel = lifecycle.select_config(name="ks", base="b")
+    assert (sel.branch, sel.presence) == ("F1", "present")
+    # an existing alternate never overrides a creatable primary (F2)
+    alt = cfpath(alt_root, ".keri/cf", "", "other.json")
+    os.makedirs(os.path.dirname(alt))
+    with open(alt, "w") as f:
+        f.write("{}")
+    assert lifecycle.select_config(name="other").branch == "F2"
+
+
+def test_config_selection_f3_f4_when_primary_not_creatable(cfheads):
+    primary_root, alt_root = cfheads
+    readonly_dir(primary_root)
+    try:
+        sel = lifecycle.select_config(name="ks")
+        assert (sel.branch, sel.presence) == ("F4", "absent")
+        assert sel.logical_path == cfpath(alt_root, ".keri/cf", "", "ks.json")
+        os.makedirs(os.path.dirname(sel.logical_path))
+        with open(sel.logical_path, "w") as f:
+            f.write("")
+        sel = lifecycle.select_config(name="ks")
+        assert (sel.branch, sel.presence) == ("F3", "present")
+        os.chmod(sel.logical_path, 0o400)                              # inaccessible alternate: refused
+        with pytest.raises(lifecycle.ConfigRefused) as e:
+            lifecycle.select_config(name="ks")
+        assert e.value.code == "CONFIG_UNSUPPORTED"
+        os.chmod(sel.logical_path, 0o600)
+    finally:
+        os.chmod(primary_root, 0o700)
+
+
+def test_config_selection_refuses_f5_f6_and_dangling_links(cfheads):
+    primary_root, alt_root = cfheads
+    path = cfpath(primary_root, "keri/cf", "", "ks.json")
+    os.makedirs(os.path.dirname(path))
+    with open(path, "w") as f:
+        f.write("{}")
+    os.chmod(path, 0o400)
+    with pytest.raises(lifecycle.ConfigRefused) as e:
+        lifecycle.select_config(name="ks")
+    assert e.value.code == "CONFIG_UNSUPPORTED"
+    os.chmod(path, 0o600)
+    os.remove(path)
+    os.symlink(os.path.join(primary_root, "nowhere.json"), path)
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.select_config(name="ks")
+    os.remove(path)
+    os.makedirs(path)                                                 # a directory is not a config file
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.select_config(name="ks")
+
+
+def test_config_selection_custom_head_empty_head_and_extension(cfheads, tmp_path, monkeypatch):
+    primary_root, alt_root = cfheads
+    custom = str(tmp_path / "custom")
+    sel = lifecycle.select_config(name="ks", base="", head=custom)
+    assert sel.logical_path == cfpath(custom, "keri/cf", "", "ks.json") and sel.branch == "F2"
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    sel = lifecycle.select_config(name="ks", head="")                 # empty head: CWD-relative, never the default
+    assert sel.logical_path == os.path.abspath(os.path.join("keri", "cf", "ks.json"))
+    assert lifecycle.select_config(name="ks.mgpk", head=custom).logical_path.endswith("ks.mgpk")
+    assert lifecycle.config_filename("a.b") == "a.b" and lifecycle.config_filename("ab") == "ab.json"
+    # a custom head that cannot be created falls to the class alternate (W-34: even for custom heads)
+    readonly_dir(custom)
+    try:
+        sel = lifecycle.select_config(name="ks", head=os.path.join(custom, "deeper"))
+        assert sel.branch == "F4" and sel.logical_path == cfpath(alt_root, ".keri/cf", "", "ks.json")
+    finally:
+        os.chmod(custom, 0o700)
+
+
+def write_cf(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+@pytest.mark.parametrize("fname,raw,interp,expected", [
+    ("a.json", b"", "empty", {}),
+    ("a.weird", b"", "empty", {}),
+    ("a.json", b"# comment\n{dt: '2021-01-01T00:00:00.000000+00:00'}", "hjson",
+     {"dt": "2021-01-01T00:00:00.000000+00:00"}),
+])
+def test_config_snapshot_decodes_like_configer(cfheads, fname, raw, interp, expected):
+    primary_root, _ = cfheads
+    write_cf(cfpath(primary_root, "keri/cf", "", fname), raw)
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name=fname))
+    assert snap.interpretation == interp and dict(snap.decoded()) == expected
+    assert snap.raw == raw
+
+
+def test_config_snapshot_msgpack_cbor_and_refusals(cfheads):
+    import cbor2
+    import msgpack
+    primary_root, _ = cfheads
+    write_cf(cfpath(primary_root, "keri/cf", "", "m.mgpk"), msgpack.dumps({"k": 1}))
+    write_cf(cfpath(primary_root, "keri/cf", "", "c.cbor"), cbor2.dumps({"k": 2}))
+    assert lifecycle.snapshot_config(lifecycle.select_config(name="m.mgpk")).decoded() == {"k": 1}
+    assert lifecycle.snapshot_config(lifecycle.select_config(name="c.cbor")).decoded() == {"k": 2}
+    cases = {"u.txt": (b"{}", "CONFIG_UNSUPPORTED"), "bad.json": (b"{", "CONFIG_INVALID"),
+             "list.json": (b"[1, 2]", "CONFIG_INVALID"),
+             "dt.json": (b'{"dt": "not a date"}', "CONFIG_INVALID"),
+             "urls.json": (b'{"dt": "2021-01-01T00:00:00.000000+00:00", "iurls": "tcp://x"}', "CONFIG_INVALID"),
+             "sec.json": (b'{"nested": {"Passcode": "secret-value"}}', "CONFIG_SECRET_FORBIDDEN")}
+    for fname, (raw, code) in cases.items():
+        write_cf(cfpath(primary_root, "keri/cf", "", fname), raw)
+        with pytest.raises(lifecycle.ConfigRefused) as e:
+            lifecycle.snapshot_config(lifecycle.select_config(name=fname))
+        assert e.value.code == code, fname
+        assert "secret-value" not in repr(e.value) and "not a date" not in repr(e.value)
+
+
+def test_config_effects_global_urls_and_named_section(cfheads):
+    dt = "2021-01-01T00:00:00.000000+00:00"
+    assert lifecycle.config_effects({}) == (False, False)
+    assert lifecycle.config_effects({"dt": dt, "iurls": [], "durls": [], "wurls": []}) == (False, False)
+    assert lifecycle.config_effects({"iurls": ["tcp://x"]}) == (False, False)        # undated: not reached
+    assert lifecycle.config_effects({"dt": dt, "wurls": ["http://x"]}) == (True, False)
+    assert lifecycle.config_effects({"me": {"dt": dt}}, alias="me") == (False, True)  # no curls still replies
+    assert lifecycle.config_effects({"me": {"curls": ["http://x"]}}, alias="me") == (False, False)
+    assert lifecycle.config_effects({"other": {"dt": dt}}, alias="me") == (False, False)
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.config_effects({"me": "dt"}, alias="me")
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.config_effects({"me": {"dt": "x"}}, alias="me")
+
+
+def test_config_snapshot_is_private_and_the_view_is_a_frozen_copy(cfheads):
+    primary_root, _ = cfheads
+    write_cf(cfpath(primary_root, "keri/cf", "", "p.json"), b'{"private": "sentinel-value", "n": [1]}')
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="p"))
+    assert "sentinel-value" not in repr(snap)
+    for attack in (lambda: pickle.dumps(snap), lambda: copy.copy(snap), lambda: copy.deepcopy(snap)):
+        with pytest.raises(TypeError):
+            attack()
+    with pytest.raises(AttributeError):
+        snap.selection = None
+    proj = snap.projection()
+    assert proj == {"logical_path": snap.selection.logical_path, "physical_path": snap.selection.physical_path,
+                    "branch": "F1", "presence": "present", "interpretation": "hjson",
+                    "global_urls_effect": False, "named_endpoint_effect": False}
+    assert "sentinel-value" not in json.dumps(proj)
+    view = lifecycle.FrozenConfigView(snap)
+    got = view.get()
+    got["n"].append(2)
+    assert view.get()["n"] == [1]                                      # defensive copy every time
+    assert view and view.opened is True and view.temp is False and view.close(clear=True) is True
+    assert "sentinel-value" not in repr(view)
+    with pytest.raises(TypeError):
+        pickle.dumps(view)
+    rebuilt = lifecycle.snapshot_from_carrier(snap.carrier())
+    assert rebuilt.decoded() == snap.decoded() and rebuilt.raw == snap.raw
+
+
+def test_config_symlink_logical_extension_and_physical_claim(cfheads, tmp_path):
+    primary_root, _ = cfheads
+    target = tmp_path / "elsewhere" / "target.txt"
+    target.parent.mkdir()
+    target.write_bytes(b"{a: 1}")
+    logical = cfpath(primary_root, "keri/cf", "", "s.json")
+    os.makedirs(os.path.dirname(logical))
+    os.symlink(target, logical)
+    sel = lifecycle.select_config(name="s")
+    assert sel.logical_path == logical and sel.physical_path == os.path.realpath(target)
+    snap = lifecycle.snapshot_config(sel)
+    assert snap.interpretation == "hjson" and snap.decoded() == {"a": 1}   # the logical .json spelling decides
+
+
+def test_config_revalidation_detects_content_and_identity_drift(cfheads):
+    primary_root, _ = cfheads
+    path = cfpath(primary_root, "keri/cf", "", "d.json")
+    write_cf(path, b"{a: 1}")
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="d"))
+    assert lifecycle.revalidate_config(snap).raw == snap.raw
+    write_cf(path, b"{a: 2}")
+    with pytest.raises(lifecycle.ConfigRefused) as e:
+        lifecycle.revalidate_config(snap)
+    assert e.value.code == "STALE_CONFIRMATION"
+    os.remove(path)
+    write_cf(path, b"{a: 1}")                                          # same bytes, replaced file
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.revalidate_config(snap)
+    absent = lifecycle.snapshot_config(lifecycle.select_config(name="fresh"))
+    write_cf(absent.selection.logical_path, b"")
+    with pytest.raises(lifecycle.ConfigRefused):
+        lifecycle.revalidate_config(absent)
+
+
+def test_open_config_resource_existing_is_preset_reuse_without_chmod(cfheads):
+    primary_root, _ = cfheads
+    path = cfpath(primary_root, "keri/cf", "", "e.json")
+    write_cf(path, b"{a: 1}")
+    os.chmod(path, 0o644)
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="e"))
+    owner = Owner()
+    cf = lifecycle.open_config_resource(owner, snap, name="e")
+    assert cf.opened and cf.path == path
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644                # no remake chmod
+    owner.close()
+    assert not cf.opened
+
+
+def test_open_config_resource_creates_exactly_the_selected_target(cfheads):
+    from keri.app.configing import Configer
+    primary_root, alt_root = cfheads
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="n"))
+    owner = Owner()
+    cf = lifecycle.open_config_resource(owner, snap, name="n")
+    assert cf.path == snap.selection.logical_path and os.path.getsize(cf.path) == 0
+    assert stat.S_IMODE(os.stat(cf.path).st_mode) == stat.S_IMODE(Configer.Perm)
+    assert not os.path.exists(cfpath(alt_root, ".keri/cf", "", "n.json"))
+    owner.close()
+    # the target appearing after the snapshot is stale (EEXIST), never consumed
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="race"))
+    write_cf(snap.selection.physical_path, b"{a: 1}")
+    owner = Owner()
+    with pytest.raises(lifecycle.ConfigRefused) as e:
+        lifecycle.open_config_resource(owner, snap, name="race")
+    assert e.value.code == "STALE_CONFIRMATION"
+    owner.close()
+
+
+def test_open_config_resource_f4_never_touches_the_primary(cfheads, monkeypatch):
+    primary_root, alt_root = cfheads
+    readonly_dir(primary_root)
+    try:
+        snap = lifecycle.snapshot_config(lifecycle.select_config(name="f4"))
+        assert snap.selection.branch == "F4"
+        real_open = os.open
+        touched = []
+
+        def guarded(path, *args, **kwargs):
+            if str(path).startswith(primary_root):
+                touched.append(path)
+            return real_open(path, *args, **kwargs)
+        monkeypatch.setattr(os, "open", guarded)
+        owner = Owner()
+        cf = lifecycle.open_config_resource(owner, snap, name="f4")
+        owner.close()
+        assert cf.path == cfpath(alt_root, ".keri/cf", "", "f4.json") and touched == []
+    finally:
+        os.chmod(primary_root, 0o700)
+
+
+# ---------------------------------------------------------------------------
+# W-29: local kel.incept / kel.rotate / kel.interact (W-34 T1–T5, Q5, H5)
+# ---------------------------------------------------------------------------
+
+from keri.cli.services import planning as _planning          # noqa: E402
+from keri.app import keeping                                  # noqa: E402
+from tests.cli.services.test_identifiers_read import writable_db   # noqa: E402
+
+INCEPT = dict(transferable=True, icount=1, isith="1", ncount=1, nsith="1", toad=0, wits=[], delpre=None,
+              est_only=False, data=None, version=None)
+
+
+def incept_intent(**kw):
+    return lifecycle.incept_intent(**{**INCEPT, **kw})
+
+
+def rotate_intent(**kw):
+    base = dict(isith=None, nsith="1", ncount=1, toad=None, wits=None, cuts=None, adds=None, data=None,
+                version=None)
+    return lifecycle.rotate_intent(**{**base, **kw})
+
+
+def kel(kind, name, alias, intent, *, approval="plan", token=None, credential=None, scratch=None, config=None):
+    snapshot = config or lifecycle.snapshot_config(lifecycle.select_config(name=name))
+    req = lifecycle.LifecycleRequest(kind=kind, keystore=ids.KeystoreSelector(name=name), alias=alias,
+                                     intent=intent, config=snapshot, approval=approval, token=token)
+    cred = ids.Credential(credential) if credential is not None else None
+    return execute(lifecycle.lifecycle_operation(req, credential=cred, lock_root=scratch.lock_root))
+
+
+def changed(outcome):
+    assert outcome.failure is None, outcome.failure
+    assert outcome.observation.local == "changed"
+    return thaw(outcome.value)
+
+
+def test_kel_plan_is_readonly_deterministic_and_tokens_commit_exactly_it(scratch):
+    build("k")
+    before = scratch.snapshot("k")
+    plan = ok(kel("incept", "k", "n1", incept_intent(), scratch=scratch))
+    assert plan == ok(kel("incept", "k", "n1", incept_intent(), scratch=scratch))
+    assert scratch.snapshot("k") == before
+    assert plan["operation"] == "kel.incept" and plan["planned_effects"] == ["read", "local-write", "kel-irreversible"]
+    paths = lifecycle.store_paths(ids.KeystoreSelector(name="k"))
+    assert plan["keystore_ref"] == _planning.keystore_ref(state="unencrypted", aeid=None,
+                                                          paths={"ks": paths["ks"], "db": paths["db"], "reg": None})
+    (anchor,) = plan["anchors"]
+    assert anchor["store"] == "keeper" and anchor["aid"] is None and anchor["exists"] is True
+    token = _planning.confirmation_token(plan)
+    failed(kel("incept", "k", "n1", incept_intent(), approval="token", token="v1." + "0" * 64, scratch=scratch),
+           "STALE_CONFIRMATION", "invalid_state")
+    assert scratch.snapshot("k") == before
+    value = changed(kel("incept", "k", "n1", incept_intent(), approval="token", token=token, scratch=scratch))
+    assert value["sn"] == 0 and value["ilk"] == "icp" and value["aid"] == value["said"] and value["alias"] == "n1"
+    failed(kel("incept", "k", "n1", incept_intent(), scratch=scratch), "ALIAS_EXISTS", "invalid_state")
+
+
+def test_kel_readback_matches_the_library_rows(scratch):
+    pres = build("k")
+    rot = changed(kel("rotate", "k", "a1", rotate_intent(), approval="yes", scratch=scratch))
+    ixn = changed(kel("interact", "k", "a1", lifecycle.interact_intent(data=[{"x": 1}], version=None),
+                      approval="yes", scratch=scratch))
+    hby = habbing.Habery(name="k", temp=False, free=True)
+    try:
+        hab = hby.habByName("a1")
+        assert hab.pre == pres["a1"] == rot["aid"] == ixn["aid"]
+        assert (rot["sn"], rot["ilk"], ixn["sn"], ixn["ilk"]) == (1, "rot", 2, "ixn")
+        assert hab.kever.serder.said == ixn["said"] and hby.db.kels.getLast(keys=hab.pre, on=2) == ixn["said"]
+        assert ixn["public_keys"] == [v.qb64 for v in hab.kever.verfers]
+        assert hab.kever.serder.ked["a"] == [{"x": 1}]
+    finally:
+        hby.close()
+
+
+def test_kel_typed_path_emits_only_v2_and_explicit_v1_is_not_local(scratch):
+    """W-34:31 / W-39: explicit v1 stays the human legacy mode; never a
+    silent downgrade or a typed v1 emitter."""
+    assert lifecycle.TYPED_VERSION == lifecycle.default_version()
+    build("k")
+    before = scratch.snapshot("k")
+    _, details = failed(kel("incept", "k", "v1", incept_intent(version=(1, 0)), approval="yes", scratch=scratch),
+                        "MODE_NOT_LOCAL", "invalid_input")
+    assert "protocol-version" in details["reasons"]
+    failed(kel("interact", "k", "a1", lifecycle.interact_intent(data=None, version=(1, 0)), approval="yes",
+               scratch=scratch), "MODE_NOT_LOCAL", "invalid_input")
+    assert scratch.snapshot("k") == before
+    value = changed(kel("incept", "k", "v2", incept_intent(version=(2, 0)), approval="yes", scratch=scratch))
+    hby = habbing.Habery(name="k", temp=False, free=True)
+    try:
+        assert tuple(hby.db.evts.get(keys=(value["aid"], value["said"])).pvrsn) == (2, 0)
+    finally:
+        hby.close()
+
+
+@pytest.mark.parametrize("kind,intent", [
+    ("incept", lambda: incept_intent(toad=1, wits=["B" + "A" * 43])),
+    ("incept", lambda: incept_intent(delpre="E" + "D" * 43)),
+    ("rotate", lambda: rotate_intent(adds=["B" + "A" * 43], toad=1)),
+])
+def test_kel_non_local_intents_refuse_before_effects(scratch, kind, intent):
+    build("k")
+    before = scratch.snapshot("k")
+    alias = "n1" if kind == "incept" else "a1"
+    _, details = failed(kel(kind, "k", alias, intent(), approval="yes", scratch=scratch), "MODE_NOT_LOCAL",
+                        "invalid_input")
+    assert details.get("reasons")
+    assert scratch.snapshot("k") == before
+
+
+def test_kel_group_target_is_not_local(scratch):
+    build("k", group=True)
+    failed(kel("interact", "k", "grp", lifecycle.interact_intent(data=None, version=None), approval="yes",
+               scratch=scratch), "MODE_NOT_LOCAL", "invalid_input")
+
+
+def test_kel_config_oobis_and_pending_queue_are_not_local(scratch):
+    from keri.recording import OobiRecord
+    build("k")
+    hby = habbing.Habery(name="k", temp=False, free=True)
+    try:
+        hby.db.oobis.pin(keys=("http://x/oobi",), val=OobiRecord(date="2026-12-18T01:00:00+00:00", state="q"))
+    finally:
+        hby.close()
+    before = scratch.snapshot("k")
+    _, details = failed(kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch),
+                        "MODE_NOT_LOCAL", "invalid_input")
+    assert "pending-oobis" in details["reasons"]
+    assert scratch.snapshot("k") == before
+
+
+def test_kel_establishment_only_and_missing_signing_keys(scratch):
+    build("k", aliases=())
+    changed(kel("incept", "k", "eo", incept_intent(est_only=True), approval="yes", scratch=scratch))
+    failed(kel("interact", "k", "eo", lifecycle.interact_intent(data=None, version=None), approval="yes",
+               scratch=scratch), "ESTABLISHMENT_ONLY", "invalid_state")
+    pres = build("k", aliases=("a1",))
+    ks = keeping.Keeper(name="k", temp=False, reopen=True)
+    db = writable_db("k")
+    try:
+        state = db.states.get(keys=pres["a1"])
+        ks.pris.rem(keys=state.k[0])
+    finally:
+        ks.close()
+        db.close()
+    before = scratch.snapshot("k")
+    failed(kel("interact", "k", "a1", lifecycle.interact_intent(data=None, version=None), approval="yes",
+               scratch=scratch), "KEYSTORE_INCOMPLETE", "invalid_state")
+    assert scratch.snapshot("k") == before
+
+
+def test_kel_rotation_q5_mismatch_refuses_and_residue_only_warns(scratch):
+    pres = build("k", aliases=("a1", "a2"))
+    ks = keeping.Keeper(name="k", temp=False, reopen=True)
+    try:
+        sit = ks.sits.get(keys=pres["a1"])
+        other = ks.sits.get(keys=pres["a2"])
+        sit.nxt = other.nxt                                 # next keys no longer match the KEL digests
+        ks.sits.pin(keys=pres["a1"], val=sit)
+    finally:
+        ks.close()
+    before = scratch.snapshot("k")
+    failed(kel("rotate", "k", "a1", rotate_intent(), approval="yes", scratch=scratch), "NEXT_KEYS_MISMATCH",
+           "invalid_state")
+    assert scratch.snapshot("k") == before
+    # H5: a replay row left at the next rotation index is only a public warning
+    ks = keeping.Keeper(name="k", temp=False, reopen=True)
+    try:
+        sit = ks.sits.get(keys=pres["a2"])
+        from keri.app.keeping import riKey
+        ks.pubs.pin(keys=riKey(pres["a2"], sit.nxt.ridx + 1), val=keeping.PubSet(pubs=list(sit.nxt.pubs)))
+    finally:
+        ks.close()
+    outcome = kel("rotate", "k", "a2", rotate_intent(), scratch=scratch)
+    assert [w["code"] for w in outcome.public_warnings] == ["REPLAY_RESIDUE"]
+
+
+def test_kel_threshold_and_keystore_refusals(scratch):
+    build("k")
+    failed(kel("incept", "k", "n1", incept_intent(isith="3"), scratch=scratch), "THRESHOLD_INVALID",
+           "invalid_input")
+    failed(kel("incept", "ghost", "n1", incept_intent(), scratch=scratch), "KEYSTORE_NOT_FOUND", "missing_resource")
+    failed(kel("rotate", "k", "nobody", rotate_intent(), scratch=scratch), "ALIAS_NOT_FOUND", "missing_resource")
+
+
+def test_kel_missing_signator_or_globals_refuse_before_effects(scratch):
+    build("k")
+    db = writable_db("k")
+    try:
+        db.hbys.rem(keys=lifecycle.SIGNER_MARKER)
+    finally:
+        db.close()
+    before = scratch.snapshot("k")
+    failed(kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch), "SIGNATOR_INVALID",
+           "invalid_state")
+    assert scratch.snapshot("k") == before
+    build("g")
+    ks = keeping.Keeper(name="g", temp=False, reopen=True)
+    try:
+        ks.gbls.rem("tier")
+    finally:
+        ks.close()
+    before = scratch.snapshot("g")
+    failed(kel("incept", "g", "n1", incept_intent(), approval="yes", scratch=scratch), "KEYSTORE_INCOMPLETE",
+           "invalid_state")
+    assert scratch.snapshot("g") == before
+
+
+def test_kel_config_drift_between_admission_and_commit_is_stale(scratch, monkeypatch):
+    build("k")
+    snapshot = lifecycle.snapshot_config(lifecycle.select_config(name="k"))
+    real = lifecycle.revalidate_config
+
+    def drift(snap, *, budget):
+        with open(snap.selection.physical_path, "a") as f:
+            f.write(" ")
+        return real(snap, budget=budget)
+    monkeypatch.setattr(lifecycle, "revalidate_config", drift)
+    before = {k: v for k, v in scratch.snapshot("k").items()}
+    outcome = kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch, config=snapshot)
+    assert outcome.failure.code == "STALE_CONFIRMATION" and outcome.observation.local == "unchanged"
+    assert {k: v for k, v in scratch.snapshot("k").items() if "/cf/" not in k} == \
+        {k: v for k, v in before.items() if "/cf/" not in k}
+
+
+@pytest.mark.parametrize("exc,code,kind", [(ValueError("x"), "EVENT_REJECTED", "invalid_state"),
+                                           (RuntimeError("x"), "INTERNAL_ERROR", "internal")])
+def test_kel_failures_after_the_writable_open_are_local_unknown(scratch, monkeypatch, exc, code, kind):
+    build("k")
+
+    def boom(self, *a, **kw):
+        raise exc
+    monkeypatch.setattr(habbing.Habery, "makeHab", boom)
+    outcome = kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch)
+    assert outcome.failure.code == code and outcome.failure.kind == kind
+    assert outcome.observation.local == "unknown"
+    assert "x" not in str(outcome.failure.public_details)
+
+
+def test_kel_encrypted_keystore_needs_its_passcode(scratch):
+    build("e", bran=PASSCODE)
+    failed(kel("incept", "e", "n1", incept_intent(), approval="yes", scratch=scratch), "INPUT_REQUIRED",
+           "needs_input")
+    value = changed(kel("incept", "e", "n1", incept_intent(), approval="yes", credential=PASSCODE, scratch=scratch))
+    assert value["sn"] == 0
+
+
+def test_kel_habery_is_constructed_closed_and_set_up_once(scratch, monkeypatch):
+    """architect #2097: closed injection -> owned -> same stores reopened ->
+    one public setup."""
+    build("k")
+    calls = []
+    real_init, real_setup = habbing.Habery.__init__, habbing.Habery.setup
+
+    def init(self, *a, **kw):
+        calls.append(("init", kw["ks"].opened, kw["db"].opened))
+        real_init(self, *a, **kw)
+
+    def setup(self, *a, **kw):
+        calls.append(("setup", self.ks.opened, self.db.opened))
+        return real_setup(self, *a, **kw)
+    monkeypatch.setattr(habbing.Habery, "__init__", init)
+    monkeypatch.setattr(habbing.Habery, "setup", setup)
+    changed(kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch))
+    assert calls == [("init", False, False), ("setup", True, True)]
+
+
+def test_kel_request_redacts_and_rejects_unknown_kinds(scratch):
+    snapshot = lifecycle.snapshot_config(lifecycle.select_config(name="k"))
+    with pytest.raises((TypeError, ValueError)):
+        lifecycle.LifecycleRequest(kind="delete", keystore=ids.KeystoreSelector(name="k"), alias="a",
+                                   intent=incept_intent(), config=snapshot)
+    req = lifecycle.LifecycleRequest(kind="interact", keystore=ids.KeystoreSelector(name="k"), alias="a",
+                                     intent=lifecycle.interact_intent(data=[{"secretish": "zz"}], version=None),
+                                     config=snapshot)
+    assert "zz" not in repr(req)
+
+
+def test_kel_preview_never_opens_writable_stores_or_reopens_configer(scratch, monkeypatch):
+    """T4: poison every writable constructor/reopen and Configer reopen while
+    planning; the preview still completes from the readonly session."""
+    from keri.app import configing
+    from keri.db import dbing
+    build("k")
+    snapshot = lifecycle.snapshot_config(lifecycle.select_config(name="k"))
+    real_reopen = dbing.LMDBer.reopen
+
+    def readonly_only(self, *a, **kw):
+        assert kw.get("readonly", getattr(self, "readonly", False)), "writable reopen during preview"
+        return real_reopen(self, *a, **kw)
+    monkeypatch.setattr(dbing.LMDBer, "reopen", readonly_only)
+    monkeypatch.setattr(configing.Configer, "reopen",
+                        lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError("Configer reopen")))
+    before = scratch.snapshot("k")
+    for kind, alias, intent in (("incept", "n1", incept_intent()), ("rotate", "a1", rotate_intent()),
+                                ("interact", "a1", lifecycle.interact_intent(data=None, version=None))):
+        ok(kel(kind, "k", alias, intent, scratch=scratch, config=snapshot))
+    assert scratch.snapshot("k") == before
+
+
+def test_kel_commit_never_constructs_reger_temp_or_fresh_stores(scratch, monkeypatch):
+    """T6: no Reger, no temp store and no fresh LMDB on the local route."""
+    from keri.vdr import eventing as vdr
+    from keri.db import dbing
+    build("k")
+    monkeypatch.setattr(vdr.Reger, "__init__",
+                        lambda self, *a, **kw: (_ for _ in ()).throw(AssertionError("Reger constructed")))
+    real_init = dbing.LMDBer.__init__
+
+    def no_temp(self, *a, **kw):
+        assert not kw.get("temp"), "temp store constructed"
+        return real_init(self, *a, **kw)
+    monkeypatch.setattr(dbing.LMDBer, "__init__", no_temp)
+    changed(kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch))
+    changed(kel("rotate", "k", "n1", rotate_intent(), approval="yes", scratch=scratch))
+    changed(kel("interact", "k", "n1", lifecycle.interact_intent(data=None, version=None), approval="yes",
+                scratch=scratch))
+
+
+def test_kel_plan_exposes_no_private_sentinels(scratch):
+    """T5: ignored configuration fields, HJSON comments and next-key public
+    material never appear in the public plan or its token preimage."""
+    pres = build("k")
+    path = lifecycle.select_config(name="k").physical_path
+    with open(path, "w") as f:
+        f.write('{\n  # zzcommentsentinel\n  "zzignoredsentinel": 1\n}\n')
+    plan = ok(kel("rotate", "k", "a1", rotate_intent(), scratch=scratch))
+    ks = keeping.Keeper(name="k", temp=False, reopen=True)
+    try:
+        nxt = list(ks.sits.get(keys=pres["a1"]).nxt.pubs)
+    finally:
+        ks.close()
+    text = repr(plan) + _planning.confirmation_token(plan)
+    for sentinel in ("zzcommentsentinel", "zzignoredsentinel", *nxt):
+        assert sentinel not in text
+
+
+def test_kel_dt_only_named_section_is_not_local(scratch):
+    """T7: a dated named block for the new alias makes setup emit a reply,
+    even without curls; it must not slip into local mode."""
+    build("k")
+    path = lifecycle.select_config(name="k").physical_path
+    with open(path, "w") as f:
+        f.write('{"n1": {"dt": "2021-01-01T00:00:00.000000+00:00"}}')
+    before = scratch.snapshot("k")
+    _, details = failed(kel("incept", "k", "n1", incept_intent(), approval="yes", scratch=scratch),
+                        "MODE_NOT_LOCAL", "invalid_input")
+    assert "configuration-endpoint" in details["reasons"]
+    ok(kel("incept", "k", "other", incept_intent(), scratch=scratch))     # another alias does not reach it
+    assert scratch.snapshot("k") == before
+
+
+@pytest.mark.parametrize("kind", ["incept", "interact"])
+def test_kel_orphan_habitat_is_refused_before_any_writable_open(scratch, kind):
+    """advisor #2101 B3: a readonly reopen over an orphan habs row raises;
+    a writable reopen would silently delete it. Refused, nothing changed."""
+    build("k", aliases=("a1", "a2"))
+    hby = habbing.Habery(name="k", temp=False, free=True)
+    try:
+        hby.db.states.rem(keys=hby.habByName("a2").pre)
+    finally:
+        hby.close()
+    before = scratch.snapshot("k")
+    intent = incept_intent() if kind == "incept" else lifecycle.interact_intent(data=None, version=None)
+    outcome = kel(kind, "k", "n1" if kind == "incept" else "a1", intent, approval="yes", scratch=scratch)
+    assert outcome.failure is not None and outcome.failure.code in ("KEYSTORE_UNREADABLE", "STATE_INVALID")
+    assert outcome.observation.local == "unchanged" and scratch.snapshot("k") == before

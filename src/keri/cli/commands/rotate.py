@@ -2,8 +2,22 @@
 """
 keri.kli.commands module
 
+``kli rotate`` (W-29 / P2-T1-mutations, W-34 C2): rotate an identifier's keys.
+
+Local mode (a witnessless, undelegated, single-controller target; no witness
+changes, receipt endpoint, proxy or witness authentication; no reached
+configuration OOBIs; empty pending OOBI queues) runs the typed service
+``keri.cli.services.lifecycle.lifecycle_operation`` with the Q5 next-key
+check (a replay residue only warns). ``--dry-run`` previews (exit 10);
+``--confirm-token`` or ``--yes`` approve. Every other mode is gated: human
+mode hands it to the legacy doer flow (``run_legacy``); a machine mode is
+UNSUPPORTED_CAPABILITY (2).
+
+B4: without --nsith/--next-count, the --file values are kept; the legacy
+defaults ('1' and 1) apply only when neither flag nor file supplies them.
 """
 import argparse
+import importlib
 from dataclasses import dataclass
 
 from hio.base import doing
@@ -38,6 +52,13 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
                     help='KERI protocol version for the rotation event, such as 1.0 or 2.0')
 
 addRotationArgs(parser)
+parser.add_argument('--dry-run', dest='dry_run', action='store_true',
+                    help='preview the rotation and print its confirmation token; change nothing')
+parser.add_argument('--confirm-token', dest='confirm_token', default=None,
+                    help='approve the rotation previewed with --dry-run')
+parser.add_argument('--yes', action='store_true', help='approve the rotation without a preview')
+
+PATH = ("rotate",)
 
 
 @dataclass
@@ -56,6 +77,13 @@ class RotateOptions:
     data: list = None
 
 
+@dataclass
+class _RotateFileOptions(RotateOptions):
+    """File options with nsith absent as None, so B4 can tell a supplied
+    threshold from the dataclass default."""
+    nsith: int | str | list | None = None
+
+
 def rotate(args):
     """
     Performs a rotation of the identifier of the environment represented by the provided name parameter
@@ -63,6 +91,10 @@ def rotate(args):
         args (parseargs):  Command line argument
 
     """
+    if getattr(args, "dry_run", False) or getattr(args, "confirm_token", None) is not None:
+        from ..common import errors
+        raise errors.usage_error("UNSUPPORTED_CAPABILITY", argument="--dry-run",
+                                 message="preview and token approval run through kli, not this handler")
     opts = mergeArgsWithFile(args)
     rotDoer = RotateDoer(name=args.name, base=args.base, alias=args.alias, endpoint=args.endpoint,
                          bran=args.bran, wits=opts.wits,
@@ -91,17 +123,17 @@ def mergeArgsWithFile(args):
     Combine the file-based configuration with command line specified arguments
         args (Namespace): the arguments from the command line
     """
-    rotate_opts = config.loadFileOptions(args.file, RotateOptions) if args.file != '' else emptyOptions()
+    rotate_opts = config.loadFileOptions(args.file, _RotateFileOptions) if args.file != '' else emptyOptions()
 
     if args.isith is not None:
         rotate_opts.isith = args.isith
     if args.nsith is not None:
         rotate_opts.nsith = args.nsith
-    else:
+    elif args.file == '' or rotate_opts.nsith is None:     # B4: a file threshold is kept
         rotate_opts.nsith = '1'
     if args.next_count is not None:
         rotate_opts.ncount = int(args.next_count)
-    else:
+    elif args.file == '' or rotate_opts.ncount is None:    # B4: a file count is kept
         rotate_opts.ncount = 1
     if args.toad is not None:
         rotate_opts.toad = int(args.toad)
@@ -126,7 +158,7 @@ class RotateDoer(doing.DoDoer):
 
     def __init__(self, name, base, bran, alias, version=None, endpoint=False, isith=None, nsith=None, count=None,
                  toad=None, wits=None, cuts=None, adds=None, data: list = None, proxy=None, authenticate=False,
-                 codes=None, codeTime=None):
+                 codes=None, codeTime=None, hby=None, prompt=True):
         """
         Returns DoDoer with all registered Doers needed to perform rotation.
 
@@ -140,6 +172,8 @@ class RotateDoer(doing.DoDoer):
             adds is list of qb64 pre of witnesses to be added to witness list
             data is list of dicts of committed data such as seals
             proxy is optional name of proxy Hab to use to send messages to delegator
+            hby (CLI-only, W-29 run_legacy) is an already set-up Habery whose owner closes it
+            prompt (CLI-only) False means a missing witness code is INPUT_REQUIRED, never input()
 
        """
 
@@ -159,7 +193,8 @@ class RotateDoer(doing.DoDoer):
         self.cuts = cuts if cuts is not None else []
         self.adds = adds if adds is not None else []
 
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
+        self.prompt = prompt
+        self.hby = hby if hby is not None else setupHby(name=name, base=base, bran=bran, version=self.version)
         self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
 
         self.proxy = self.hby.habByName(proxy) if proxy is not None else None
@@ -217,6 +252,11 @@ class RotateDoer(doing.DoDoer):
             for wit in hab.kever.wits:
                 if wit in auths:
                     continue
+                if not self.prompt:
+                    from ..common import errors
+                    raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                                          "a witness authentication code is missing", argument="--code",
+                                          suggested_action="pass --code <witness AID>:<code> for every witness")
                 code = input(f"Entire code for {wit}: ")
                 auths[wit] = f"{code}#{helping.nowIso8601()}"
 
@@ -260,3 +300,76 @@ class RotateDoer(doing.DoDoer):
         self.remove(toRemove)
 
         return
+
+
+# ---------------------------------------------------------------------------
+# W-29 typed route (run_cli) and human-only legacy binding (run_legacy); the
+# shared lifecycle flow lives with the incept leaf.
+# ---------------------------------------------------------------------------
+
+def _incept():
+    return importlib.import_module("keri.cli.commands.incept")
+
+
+def _human(data, out):
+    _incept().human_keys(data, out, sequence=True)
+
+
+def _merge(values, selector):
+    """The (B4-fixed) legacy merge over the typed values, run once."""
+    import argparse as _argparse
+    from ..common import errors
+    from ..services import lifecycle
+    inc = _incept()
+    alias = values.get("alias")
+    if not alias:
+        raise errors.usage_error("MISSING_ARGUMENT", argument="--alias")
+    codes = tuple(values.pop("code", ()) or ())
+    ns = _argparse.Namespace(file=values.get("file", ""), isith=values.get("isith"), nsith=values.get("nsith"),
+                             next_count=inc.to_int(values.get("next_count"), "--next-count"),
+                             toad=inc.to_int(values.get("toad"), "--toad"),
+                             witnesses=list(values.get("witnesses", [])), cuts=list(values.get("cuts", [])),
+                             witness_add=list(values.get("witness_add", [])), data=values.get("data"))
+    opts = mergeArgsWithFile(ns)
+    version = inc.to_version(values.get("version"))
+    reasons = []
+    for key, reason in (("endpoint", "receipt-endpoint"), ("proxy", "proxy"), ("authenticate", "authentication")):
+        if values.get(key):
+            reasons.append(reason)
+    if codes:
+        reasons.append("authentication")
+    try:
+        intent = lifecycle.rotate_intent(isith=opts.isith, nsith=opts.nsith, ncount=inc.to_int(opts.ncount, "--file"),
+                                         toad=inc.to_int(opts.toad, "--file"), wits=opts.wits, cuts=opts.witsCut,
+                                         adds=opts.witsAdd, data=opts.data, version=inc.version_pair(version))
+    except (TypeError, ValueError):
+        raise inc.invalid("--file", "the rotation options are not valid") from None
+    legacy = {"options": dict(opts.__dict__), "endpoint": bool(values.get("endpoint", False)),
+              "proxy": values.get("proxy"), "authenticate": bool(values.get("authenticate", False)),
+              "code_time": values.get("code_time"), "version": inc.version_pair(version)}
+    return inc.Merged(alias=alias, intent=intent, reasons=reasons, cf_name=selector.name, cf_base=selector.base,
+                      cf_head=None, legacy=legacy, codes=codes or None)
+
+
+def run_cli(parsed, *, flags, budget, renderer):
+    return _incept().drive(PATH, "rotate", parsed, flags=flags, budget=budget, renderer=renderer, merge=_merge,
+                           human=_human, slots=("passcode", "codes"))
+
+
+def run_legacy(values, *, secrets, context):
+    """Human-only legacy binding: the unchanged RotateDoer flow over frozen
+    values and the frozen code set; nothing is re-merged, re-read or
+    prompted (a missing witness code is INPUT_REQUIRED)."""
+    from ..services import lifecycle
+    from ...kering import Versionage
+    inc = _incept()
+    opts = lifecycle.thaw_json(values["options"])
+    version = values.get("version")
+    hby = inc.legacy_habery(values, secrets=secrets, context=context)
+    doer = RotateDoer(name=values["name"], base=values["base"], bran=None, alias=values["alias"],
+                      version=None if version is None else Versionage(*version), endpoint=values["endpoint"],
+                      isith=opts["isith"], nsith=opts["nsith"], count=opts["ncount"], toad=opts["toad"],
+                      wits=opts["wits"], cuts=opts["witsCut"], adds=opts["witsAdd"], data=opts["data"],
+                      proxy=values["proxy"], authenticate=values["authenticate"],
+                      codes=list(secrets.get("codes") or ()), codeTime=values["code_time"], hby=hby, prompt=False)
+    return [doer]

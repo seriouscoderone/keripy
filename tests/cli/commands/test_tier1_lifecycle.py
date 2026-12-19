@@ -500,3 +500,510 @@ def test_oobi_clean_legacy_route(scratch, capsys):
     assert raised.value.code == "CONFIRMATION_REQUIRED"
     run(["--name", "q", "--oobi", Q1, "--yes"])
     assert capsys.readouterr().out == "OOBI deleted\n" and _pending("q") == [Q2]
+
+
+# ---------------------------------------------------------------------------
+# W-29: local incept / rotate / interact (W-34 T1–T9) and the human-only
+# legacy delegation of gated modes.
+# ---------------------------------------------------------------------------
+
+from tests.cli.services.test_identifiers_read import PASSCODE, build, secret_file   # noqa: E402
+
+W29_DT = "2021-01-01T00:00:00.000000+00:00"
+
+
+def store_tree(scratch, name="w"):
+    """Logical snapshot of the keystore and database (data.mdb digests) plus
+    every configuration file under scratch."""
+    out = scratch.snapshot(name)
+    for root in (scratch.primary, scratch.alt):
+        for dirpath, _, files in os.walk(root):
+            if "cf" in dirpath.split(os.sep):
+                for fn in files:
+                    p = os.path.join(dirpath, fn)
+                    with open(p, "rb") as f:
+                        out[os.path.relpath(p, scratch.root)] = f.read()
+    return out
+
+
+def w29(name="w", **kw):
+    return build(name, **kw)
+
+
+def incept_args(alias="n1", *extra):
+    return ("incept", "--name", "w", "--alias", alias, "--icount", "1", "--isith", "1", "--ncount", "1",
+            "--nsith", "1", "--toad", "0", "--transferable", *extra)
+
+
+def test_w29_incept_local_human_prints_the_legacy_lines(cli, scratch):
+    w29()
+    rc, out, err = cli(*incept_args())
+    assert rc == 0, err
+    lines = out.split("\n")
+    assert lines[0].startswith("Prefix  E") and lines[1].startswith("\tPublic key 1:  D") and out.endswith("\n\n")
+    assert err == ""
+
+
+def test_w29_incept_json_reads_back_the_accepted_event(cli, scratch):
+    w29()
+    rc, out, err = cli("--output", "json", *incept_args(), "--yes")
+    assert rc == 0, err
+    rec = envelope(out, ("incept",))
+    data = rec["data"]
+    assert data["alias"] == "n1" and data["sn"] == 0 and data["ilk"] == "icp" and data["said"] == data["aid"]
+    assert rec["error"] is None and rec["meta"]["dry_run"] is False
+
+
+def test_w29_machine_without_approval_needs_confirmation_before_any_write(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    rc, out, _ = cli("--output", "json", *incept_args())
+    assert rc == 8 and envelope(out, ("incept",))["error"]["code"] == "CONFIRMATION_REQUIRED"
+    assert store_tree(scratch) == before
+
+
+def test_w29_dry_run_token_roundtrip_and_stale_token(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    rc, out, err = cli("--output", "json", *incept_args(), "--dry-run")
+    assert rc == 10, err
+    preview = envelope(out, ("incept",))["data"]
+    plan = preview["plan"]
+    assert plan["operation"] == "kel.incept" and plan["targets"] == []
+    assert plan["parameters"]["alias_absent"] is True
+    assert plan["parameters"]["configuration"]["branch"] == "F1"          # build() made the default cf
+    assert store_tree(scratch) == before
+    rc, out, err = cli("--output", "json", *incept_args(), "--confirm-token", preview["confirm_token"])
+    assert rc == 0, err
+    rc, out, _ = cli("--output", "json", *incept_args("n2"), "--confirm-token", preview["confirm_token"])
+    assert rc == 5 and envelope(out, ("incept",))["error"]["code"] == "STALE_CONFIRMATION"
+
+
+def test_w29_rotate_and_interact_local(cli, scratch, tmp_path):
+    pres = w29()
+    rc, out, err = cli("--output", "json", "rotate", "--name", "w", "--alias", "a1", "--yes")
+    assert rc == 0, err
+    data = envelope(out, ("rotate",))["data"]
+    assert data["aid"] == pres["a1"] and data["sn"] == 1 and data["ilk"] == "rot"
+    anchor = tmp_path / "anchor.json"
+    anchor.write_text(json.dumps({"i": pres["a1"], "s": "0", "d": pres["a1"]}))
+    rc, out, err = cli("interact", "--name", "w", "--alias", "a1", "--data", "@" + str(anchor))
+    assert rc == 0, err
+    assert out == f"Prefix  {pres['a1']}\nNew Sequence No.  2\n" + out.split("\n", 2)[2]
+    assert "\tPublic key 1:  D" in out
+
+
+def test_w29_gated_machine_mode_is_unsupported_before_effects(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    rc, out, _ = cli("--output", "json", "incept", "--name", "w", "--alias", "x", "--icount", "1", "--isith", "1",
+                     "--ncount", "1", "--nsith", "1", "--toad", "1", "--wits", "B" + "A" * 43, "--transferable",
+                     "--yes")
+    assert rc == 2 and envelope(out, ("incept",))["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+    assert store_tree(scratch) == before
+
+
+def test_w29_conflicting_approval_flags_are_usage_errors(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    for extra in (("--yes", "--dry-run"), ("--yes", "--confirm-token", "v1." + "0" * 64),
+                  ("--dry-run", "--confirm-token", "v1." + "0" * 64)):
+        rc, out, _ = cli("--output", "json", *incept_args(), *extra)
+        assert rc == 2, extra
+        assert envelope(out, ("incept",))["error"]["category"] == "usage"
+    assert store_tree(scratch) == before
+
+
+def test_w29_human_dry_run_previews_and_human_token_is_compared(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    rc, out, err = cli(*incept_args(), "--dry-run")
+    assert rc == 10, err
+    assert "v1." in out and "Prefix" not in out
+    assert store_tree(scratch) == before
+    rc, out, err = cli(*incept_args(), "--confirm-token", "v1." + "0" * 64)
+    assert rc == 5 and out == "" and "[STALE_CONFIRMATION]" in err
+    assert store_tree(scratch) == before
+
+
+def test_w29_b1_est_only_is_strict_true_or_false(cli, scratch):
+    w29()
+    before = store_tree(scratch)
+    for bad in ("yes", "1", "False2", ""):
+        rc, out, _ = cli("--output", "json", *incept_args(), "--est-only", bad, "--yes")
+        assert rc == 2, bad
+        assert envelope(out, ("incept",))["error"]["details"]["argument"] == "--est-only"
+    assert store_tree(scratch) == before
+    rc, out, err = cli("--output", "json", *incept_args("eo"), "--est-only", "TRUE", "--yes")
+    assert rc == 0, err
+    rc, out, _ = cli("--output", "json", "interact", "--name", "w", "--alias", "eo", "--yes")
+    assert rc == 5 and envelope(out, ("interact",))["error"]["code"] == "ESTABLISHMENT_ONLY"
+    rc, out, err = cli("--output", "json", *incept_args("ne"), "--est-only", "false", "--yes")
+    assert rc == 0, err
+    rc, out, err = cli("--output", "json", "interact", "--name", "w", "--alias", "ne", "--yes")
+    assert rc == 0, err
+
+
+def test_w29_b1_legacy_parser_keeps_arity_and_refuses_other_spellings():
+    import importlib
+    incept = importlib.import_module("keri.cli.commands.incept")
+    ns = incept.parser.parse_args(["--name", "w", "--alias", "a", "--est-only", "False"])
+    assert ns.est_only is False
+    ns = incept.parser.parse_args(["--name", "w", "--alias", "a", "-e", "true"])
+    assert ns.est_only is True
+    with pytest.raises(SystemExit):
+        incept.parser.parse_args(["--name", "w", "--alias", "a", "--est-only", "yes"])
+
+
+def test_w29_b3_custom_config_head_is_selected_and_created_exclusively(cli, scratch, tmp_path):
+    w29()
+    head = tmp_path / "custom"
+    head.mkdir()
+    rc, out, err = cli("--output", "json", *incept_args(), "--config", str(head), "--dry-run")
+    assert rc == 10, err
+    cfg = envelope(out, ("incept",))["data"]["plan"]["parameters"]["configuration"]
+    assert cfg["branch"] == "F2"
+    assert not any(head.rglob("*"))                          # the preview creates nothing
+    rc, out, err = cli("--output", "json", *incept_args(), "--config", str(head), "--yes")
+    assert rc == 0, err
+    made = head / "keri" / "cf" / "w.json"
+    assert made.is_file() and made.read_bytes() == b""
+    rc, out, err = cli("--output", "json", *incept_args("n2"), "--config", str(head), "--dry-run")
+    assert envelope(out, ("incept",))["data"]["plan"]["parameters"]["configuration"]["branch"] == "F1"
+
+
+def test_w29_b3_config_secrets_and_dated_urls_are_refused_or_gated(cli, scratch, tmp_path):
+    w29()
+    head = tmp_path / "c"
+    (head / "keri" / "cf").mkdir(parents=True)
+    cf = head / "keri" / "cf" / "w.json"
+    cf.write_text(json.dumps({"salt": "x"}))
+    before = store_tree(scratch)
+    rc, out, _ = cli("--output", "json", *incept_args(), "--config", str(head), "--yes")
+    assert rc == 2 and envelope(out, ("incept",))["error"]["code"] == "CONFIG_SECRET_FORBIDDEN"
+    cf.write_text(json.dumps({"dt": W29_DT, "curls": ["http://127.0.0.1:5642/"]}))    # global curls are inert
+    rc, out, _ = cli("--output", "json", *incept_args(), "--config", str(head), "--dry-run")
+    assert rc == 10
+    cf.write_text(json.dumps({"dt": W29_DT, "iurls": ["http://127.0.0.1:5642/oobi"]}))
+    rc, out, _ = cli("--output", "json", *incept_args(), "--config", str(head), "--yes")
+    assert rc == 2 and envelope(out, ("incept",))["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+    assert store_tree(scratch) == before
+
+
+def test_w29_b4_rotate_file_keeps_its_next_threshold_and_count(cli, scratch, tmp_path):
+    import importlib
+    rotate = importlib.import_module("keri.cli.commands.rotate")
+    opts = tmp_path / "rot.json"
+    opts.write_text(json.dumps({"isith": "1", "ncount": 2, "nsith": "2"}))
+    ns = rotate.parser.parse_args(["--name", "w", "--alias", "a1", "--file", str(opts)])
+    merged = rotate.mergeArgsWithFile(ns)
+    assert (merged.ncount, merged.nsith) == (2, "2")
+    ns = rotate.parser.parse_args(["--name", "w", "--alias", "a1", "--file", str(opts), "--next-count", "3"])
+    assert rotate.mergeArgsWithFile(ns).ncount == 3
+    ns = rotate.parser.parse_args(["--name", "w", "--alias", "a1"])
+    merged = rotate.mergeArgsWithFile(ns)
+    assert (merged.ncount, merged.nsith) == (1, "1")
+    w29()
+    rc, out, err = cli("--output", "json", "rotate", "--name", "w", "--alias", "a1", "--file", str(opts),
+                       "--dry-run")
+    assert rc == 10, err
+    params = envelope(out, ("rotate",))["data"]["plan"]["parameters"]
+    assert (params["ncount"], params["nsith"]) == (2, "2")
+    rc, out, err = cli("--output", "json", "rotate", "--name", "w", "--alias", "a1", "--file", str(opts), "--yes")
+    assert rc == 0, err
+
+
+def test_w29_human_gated_mode_runs_the_legacy_flow(cli, scratch):
+    """--receipt-endpoint is a gated input: human mode hands the request to
+    the unchanged legacy doer (no witnesses, so it completes offline)."""
+    pres = w29()
+    rc, out, err = cli(*incept_args("g1"), "--receipt-endpoint")
+    assert rc == 0, err
+    assert out.startswith("Prefix  E") and out.endswith("\n\n")
+    rc, out, err = cli("rotate", "--name", "w", "--alias", "a1", "--receipt-endpoint")
+    assert rc == 0, err
+    assert out.startswith(f"Prefix  {pres['a1']}\nNew Sequence No.  1\n")
+    rc, out, err = cli("interact", "--name", "w", "--alias", "a1", "--receipt-endpoint")
+    assert rc == 0, err
+    assert "New Sequence No.  2" in out
+    for extra in (("--dry-run",), ("--yes",)):
+        rc, out, err = cli(*incept_args("g2"), "--receipt-endpoint", *extra)
+        assert rc == 2 and "[UNSUPPORTED_CAPABILITY]" in err
+
+
+def test_w29_run_cli_delegation_record_carries_no_secrets(scratch, monkeypatch, tmp_path):
+    from keri.cli.common import dispatching
+    import importlib
+    incept = importlib.import_module("keri.cli.commands.incept")
+    rotate = importlib.import_module("keri.cli.commands.rotate")
+    w29(bran=PASSCODE)
+    pc = secret_file(tmp_path, PASSCODE)
+
+    class R:
+        class mode:
+            machine = False
+        stdout = stderr = None
+
+        def error(self, e, **kw):
+            raise AssertionError(e.code)
+
+        def diagnostic(self, text):
+            pass
+
+    class F:
+        once = False
+        non_interactive = True
+        secret_flags = {"passcode-file": pc}
+
+    parsed = {"name": "w", "alias": "a1", "endpoint": True, "code": ["BWIT:123"]}      # kli's explicit values
+    from keri.cli.services.runtime import begin_budget
+    from keri.cli.services.types import RunPolicy
+    record = rotate.run_cli(parsed, flags=F(), budget=begin_budget(RunPolicy(timeout_s=30.0)), renderer=R())
+    assert isinstance(record, dispatching.LegacyDelegation)
+    assert PASSCODE not in repr(record.values) and "BWIT:123" not in repr(record.values)
+    assert record.secrets.get("passcode") == PASSCODE and tuple(record.secrets.get("codes")) == ("BWIT:123",)
+    assert record.profile.rotation_guard is True and record.profile.mode == "write"
+    assert {c.kind for c in record.profile.claims} == {"ks", "db", "cf"}
+    assert incept.PATH == ("incept",)
+
+
+def test_w29_encrypted_keystore_passcode_and_stream_purity(cli, scratch, tmp_path):
+    w29(bran=PASSCODE)
+    pc = secret_file(tmp_path, PASSCODE)
+    rc, out, _ = cli("--output", "json", *incept_args(), "--yes")
+    assert rc == 8 and envelope(out, ("incept",))["error"]["code"] == "INPUT_REQUIRED"
+    rc, out, err = cli("--output", "json", *incept_args(), "--passcode-file", pc, "--yes")
+    assert rc == 0 and err == "", err
+    assert PASSCODE not in out + err
+
+
+def test_w29_upgrades_exactly_the_three_lifecycle_leaves_and_keeps_the_others_legacy():
+    from keri.cli.common import catalog
+    for path in (("incept",), ("rotate",), ("interact",)):
+        d = catalog.describe(path)
+        assert d["status"] == "upgraded" and set(d["features"]) == {"--dry-run", "--confirm-token", "--yes"}
+        assert d["effects"] == ["read", "local-write", "kel-irreversible", "network-coord"]
+    for path in (("init",), ("witness", "submit"), ("oobi", "resolve"), ("passcode", "set"),
+                 ("passcode", "remove"), ("rollback",)):
+        assert catalog.describe(path)["status"] == "legacy", path
+
+
+def test_w29_explicit_v1_is_the_human_legacy_route_and_unsupported_for_machines(cli, scratch):
+    """W-34:31 / W-39 rows 56–58: the demo scripts' explicit --version 1.0
+    keeps its legacy human output; machines get 2 before any effect, with or
+    without approval; explicit v1 with a control never delegates."""
+    w29()
+    before = store_tree(scratch)
+    for extra in ((), ("--yes",)):
+        rc, out, _ = cli("--output", "json", *incept_args("v1"), "--version", "1.0", *extra)
+        assert rc == 2 and envelope(out, ("incept",))["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+    rc, out, err = cli(*incept_args("v1"), "--version", "1.0", "--yes")
+    assert rc == 2 and "[UNSUPPORTED_CAPABILITY]" in err
+    assert store_tree(scratch) == before
+    rc, out, err = cli(*incept_args("v1"), "--version", "1.0")
+    assert rc == 0, err
+    assert out.startswith("Prefix  ") and out.endswith("\n\n")
+    rc, out, err = cli("rotate", "--name", "w", "--alias", "v1", "--version", "1.0")
+    assert rc == 0, err
+    assert "New Sequence No.  1" in out
+    rc, out, err = cli("--output", "json", *incept_args("v2"), "--version", "2.0", "--yes")
+    assert rc == 0, err
+
+
+# ---------------------------------------------------------------------------
+# W-39 (human #2088 Option A) actual-entrypoint matrix, for all three leaves
+# ---------------------------------------------------------------------------
+
+LEAVES = {
+    "incept": lambda alias: incept_args(alias),
+    "rotate": lambda alias: ("rotate", "--name", "w", "--alias", "a1"),
+    "interact": lambda alias: ("interact", "--name", "w", "--alias", "a1"),
+}
+
+
+@pytest.fixture
+def no_prompt(monkeypatch):
+    """Poison every confirmation/prompt route: Option A never prompts."""
+    from keri.cli.common import existing
+    boom = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("prompted"))
+    monkeypatch.setattr(existing, "prompt_choice", boom)
+    monkeypatch.setattr("builtins.input", boom)
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+@pytest.mark.parametrize("tty,extra", [(False, ()), (True, ()), (False, ("--non-interactive",)),
+                                       (True, ("--yes",))])
+def test_w39_local_human_executes_without_a_prompt(cli, scratch, monkeypatch, no_prompt, leaf, tty, extra):
+    w29()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: tty)
+    rc, out, err = cli(*extra[:1] if extra == ("--non-interactive",) else (), *LEAVES[leaf]("h1"),
+                       *(extra if extra == ("--yes",) else ()))
+    assert rc == 0, err
+    assert out.startswith("Prefix  ") and err == ""
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+@pytest.mark.parametrize("tty", [False, True])
+def test_w39_machine_without_approval_is_8_before_effects(cli, scratch, monkeypatch, no_prompt, leaf, tty):
+    w29()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: tty)
+    before = store_tree(scratch)
+    rc, out, _ = cli("--output", "json", *LEAVES[leaf]("m1"))
+    assert rc == 8 and envelope(out, (leaf,))["error"]["code"] == "CONFIRMATION_REQUIRED"
+    # NDJSON is not advertised by these sidecars: the existing unsupported 2, no adapter execution
+    rc, out, _ = cli("--output", "ndjson", *LEAVES[leaf]("m1"), "--yes")
+    assert rc == 2
+    assert store_tree(scratch) == before
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_w39_preview_and_token_cross_output_formats(cli, scratch, no_prompt, leaf):
+    """A HUMAN preview's token executes under JSON and a JSON preview's token
+    executes under HUMAN: output formatting is outside the intent."""
+    w29()
+    before = store_tree(scratch)
+    rc, out, err = cli(*LEAVES[leaf]("x1"), "--dry-run")
+    assert rc == 10, err
+    token = json.loads(out)["confirm_token"]
+    assert store_tree(scratch) == before
+    rc, out, err = cli("--output", "json", *LEAVES[leaf]("x1"), "--confirm-token", token)
+    assert rc == 0, err
+    rec = envelope(out, (leaf,))
+    rc, out, err = cli("--output", "json", *LEAVES[leaf]("x2"), "--dry-run")
+    token = envelope(out, (leaf,))["data"]["confirm_token"]
+    rc, out, err = cli(*LEAVES[leaf]("x2"), "--confirm-token", token)
+    assert rc == 0, err
+    assert out.startswith("Prefix  ") and rec["data"]["sn"] in (0, 1, 2)
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_w39_stale_empty_and_conflicting_controls(cli, scratch, no_prompt, leaf):
+    w29()
+    rc, out, _ = cli("--output", "json", *LEAVES[leaf]("s1"), "--dry-run")
+    token = envelope(out, (leaf,))["data"]["confirm_token"]
+    rc, _, err = cli(*LEAVES[leaf]("s0"), "--yes") if leaf == "incept" else \
+        cli("interact", "--name", "w", "--alias", "a1", "--yes")        # drift the target state
+    assert rc == 0, err
+    before = store_tree(scratch)
+    if leaf != "incept":                                                # incept's s1 intent is unaffected by s0
+        rc, out, err = cli(*LEAVES[leaf]("s1"), "--confirm-token", token)
+        assert rc == 5 and "[STALE_CONFIRMATION]" in err
+    rc, out, err = cli(*LEAVES[leaf]("s1"), "--confirm-token", "")
+    assert rc == 2 and "Prefix" not in out
+    rc, out, err = cli(*LEAVES[leaf]("s1"), "--yes", "--dry-run", "--confirm-token", token)
+    assert rc == 2 and "Prefix" not in out
+    assert store_tree(scratch) == before
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_w39_held_lease_and_expired_budget_change_nothing(cli, scratch, no_prompt, leaf):
+    from keri.cli.services import lifecycle as lc
+    from keri.cli.services.identifiers import KeystoreSelector
+    from keri.cli.services.locking import Lease
+    w29()
+    before = store_tree(scratch)
+    paths = lc.store_paths(KeystoreSelector(name="w"))
+    claims = lc.lifecycle_claims(paths, lc.select_config(name="w").physical_path)
+    lease = Lease(scratch.lock_root, claims)
+    lease.acquire(deadline=None, once=True)
+    try:
+        rc, out, err = cli("--lock-timeout", "0", *LEAVES[leaf]("b1"))
+        assert rc not in (0, 1) and "Prefix" not in out, err
+    finally:
+        lease.release()
+    rc, out, err = cli("--timeout", "0.000001", *LEAVES[leaf]("b1"))
+    assert rc == 7 and "Prefix" not in out, err
+    assert store_tree(scratch) == before
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_w29_intake_close_failure_is_cleanup_failed_on_the_typed_route(cli, scratch, monkeypatch, leaf):
+    """W-17 G06 parity with kli's legacy-route guard: a readonly admission
+    store that does not close is CLEANUP_FAILED/1, never INTERNAL_ERROR, and
+    nothing is written."""
+    from keri.cli.services import storage
+    w29()
+    real_close = storage.ReadSession.close
+
+    def close(self):
+        real_close(self)
+        raise storage.CloseFailed([(None, RuntimeError("close failed"))])
+    monkeypatch.setattr(storage.ReadSession, "close", close)
+    before = store_tree(scratch)
+    rc, out, _ = cli("--output", "json", *LEAVES[leaf]("c1"), "--yes")
+    rec = envelope(out, (leaf,))
+    assert rc == 1 and rec["error"]["code"] == "CLEANUP_FAILED"
+    assert rec["error"]["partial_state"]["cleanup"] == "failed"
+    assert store_tree(scratch) == before
+
+
+def test_w29_legacy_binding_owns_each_store_and_drains_both_before_release(cli, scratch, monkeypatch):
+    """architect #2149: run_legacy owns the Keeper and Baser independently of
+    the Habery; a Keeper close failure inside Habery.close still leaves the
+    Baser closed (and both stores closed) before the lease is released, and
+    is reported as a cleanup failure."""
+    from keri.app import keeping
+    from keri.db import basing
+    from keri.cli.services import locking
+    w29()
+    stores = []
+    for klas in (keeping.Keeper, basing.Baser):
+        real_init = klas.__init__
+
+        def init(self, *a, _real=real_init, **kw):
+            stores.append(self)
+            return _real(self, *a, **kw)
+        monkeypatch.setattr(klas, "__init__", init)
+    from keri.app import habbing
+    real_close, real_hby_close = keeping.Keeper.close, habbing.Habery.close
+    failed_once, inside = [], []
+
+    def close(self, *a, **kw):
+        result = real_close(self, *a, **kw)
+        if inside and not failed_once:            # the Keeper close inside Habery.close fails once
+            failed_once.append(True)
+            raise RuntimeError("keeper close failed")
+        return result
+
+    def hby_close(self, *a, **kw):
+        inside.append(True)
+        try:
+            return real_hby_close(self, *a, **kw)
+        finally:
+            inside.pop()
+    monkeypatch.setattr(keeping.Keeper, "close", close)
+    monkeypatch.setattr(habbing.Habery, "close", hby_close)
+    at_release = []
+    real_release = locking.Lease.release
+
+    def release(self, *a, **kw):
+        at_release.append([(type(s).__name__, s.opened) for s in stores if not s.readonly])
+        return real_release(self, *a, **kw)
+    monkeypatch.setattr(locking.Lease, "release", release)
+    rc, out, err = cli("rotate", "--name", "w", "--alias", "a1", "--receipt-endpoint")
+    assert failed_once
+    assert at_release and at_release[-1], at_release
+    assert {name for name, _ in at_release[-1]} == {"Keeper", "Baser"}
+    assert all(opened is False for _, opened in at_release[-1])
+    # the legacy HaberyDoer.exit closes the Habery inside the doer loop, so the
+    # injected failure surfaces there (kli's delegation reports it as 1); the
+    # independent owners still closed both stores before the lease release
+    assert rc == 1 and ("INTERNAL_ERROR" in err or "CLEANUP_FAILED" in err)
+
+
+@pytest.mark.parametrize("leaf", ["incept", "interact"])
+def test_w29_legacy_binding_refuses_a_missing_database_before_creating_it(cli, scratch, leaf):
+    """architect #2153: the legacy route reuses only the admitted existing
+    environments at their preset paths; a missing Baser is refused, never
+    created or remade (incept/interact are not rotation-guarded, so the core
+    guard does not probe the Baser)."""
+    import shutil
+    from keri.cli.services import lifecycle as lc
+    from keri.cli.services.identifiers import KeystoreSelector
+    w29()
+    db = lc.store_paths(KeystoreSelector(name="w"))["db"]
+    shutil.rmtree(db)
+    args = incept_args("m1") if leaf == "incept" else ("interact", "--name", "w", "--alias", "a1")
+    rc, out, err = cli(*args, "--receipt-endpoint")
+    assert rc == 5 and "[KEYSTORE_INCOMPLETE]" in err and "Prefix" not in out
+    assert not os.path.exists(db)

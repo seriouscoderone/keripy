@@ -1,0 +1,443 @@
+{
+  "contract_version": "1",
+  "command": "kli incept",
+  "path": [
+    "incept"
+  ],
+  "status": "upgraded",
+  "summary": "Create a new identifier. Local (witnessless, undelegated) inception runs typed with --dry-run, --confirm-token and --yes; witnessed, delegated, endpoint or proxy modes run the legacy flow in human mode only.",
+  "mutability": "network-coord",
+  "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "network-coord"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "alias": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "config": {
+        "type": "string"
+      },
+      "endpoint": {
+        "type": "boolean"
+      },
+      "proxy": {
+        "type": "string"
+      },
+      "file": {
+        "type": "string"
+      },
+      "version": {
+        "type": "string",
+        "enum": [
+          "1.0",
+          "2.0"
+        ]
+      },
+      "aeid": {
+        "type": "string"
+      },
+      "transferable": {
+        "type": "boolean"
+      },
+      "wits": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "toad": {
+        "type": "string",
+        "pattern": "^-?[0-9]+$"
+      },
+      "icount": {
+        "type": "string",
+        "pattern": "^-?[0-9]+$"
+      },
+      "isith": {
+        "type": "string"
+      },
+      "ncount": {
+        "type": "string",
+        "pattern": "^-?[0-9]+$"
+      },
+      "nsith": {
+        "type": "string"
+      },
+      "est_only": {
+        "type": "string",
+        "enum": [
+          "true",
+          "false",
+          "True",
+          "False",
+          "TRUE",
+          "FALSE"
+        ]
+      },
+      "data": {
+        "type": "string"
+      },
+      "delpre": {
+        "type": "string"
+      },
+      "dry_run": {
+        "type": "boolean"
+      },
+      "confirm_token": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "yes": {
+        "type": "boolean"
+      }
+    },
+    "required": []
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias",
+        "-a"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "config",
+      "flags": [
+        "--config",
+        "-c"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "endpoint",
+      "flags": [
+        "--receipt-endpoint"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "proxy",
+      "flags": [
+        "--proxy"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "file",
+      "flags": [
+        "--file",
+        "-f"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "version",
+      "flags": [
+        "--version"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "aeid",
+      "flags": [
+        "--aeid"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "transferable",
+      "flags": [
+        "--transferable",
+        "-tf"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "wits",
+      "flags": [
+        "--wits",
+        "-w"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "toad",
+      "flags": [
+        "--toad",
+        "-t"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "icount",
+      "flags": [
+        "--icount",
+        "-ic"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "isith",
+      "flags": [
+        "--isith",
+        "-s"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "ncount",
+      "flags": [
+        "--ncount",
+        "-nc"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "nsith",
+      "flags": [
+        "--nsith",
+        "-x"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "est_only",
+      "flags": [
+        "--est-only",
+        "-e"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "data",
+      "flags": [
+        "--data",
+        "-d"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "delpre",
+      "flags": [
+        "--delpre",
+        "-di"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "dry_run",
+      "flags": [
+        "--dry-run"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "confirm_token",
+      "flags": [
+        "--confirm-token"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "yes",
+      "flags": [
+        "--yes"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "alias",
+          "aid",
+          "sn",
+          "said",
+          "ilk",
+          "public_keys"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "aid": {
+            "type": "string"
+          },
+          "sn": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "said": {
+            "type": "string"
+          },
+          "ilk": {
+            "type": "string"
+          },
+          "public_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "plan",
+          "display",
+          "confirm_token"
+        ],
+        "properties": {
+          "plan": {
+            "type": "object"
+          },
+          "display": {
+            "type": "object"
+          },
+          "confirm_token": {
+            "type": "string"
+          }
+        }
+      }
+    ]
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [
+    "--dry-run",
+    "--confirm-token",
+    "--yes"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    10,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": [
+      "2.0"
+    ]
+  }
+}
