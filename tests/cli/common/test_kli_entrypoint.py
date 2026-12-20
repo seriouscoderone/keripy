@@ -855,9 +855,13 @@ def test_r10_held_lease_is_keystore_busy_within_lock_timeout(heads, capsys, monk
 
 
 def test_r11_namespace_warning_precedes_handler_for_based_notifier_commands(heads, capsys, monkeypatch):
+    # W-47: probes `location add`, a Notifier site (runtime.NOTIFIER_SITES; location/add.py:70) that no
+    # Phase 3 item upgrades, so `notifications list` can move to the typed path without breaking this test.
     import importlib
+    path = ("location", "add")
+    assert not cat.is_upgraded(path), "r11 probes the legacy route: retarget it if location add is upgraded"
     make_store("n", base="b")
-    mod = importlib.import_module("keri.cli.commands.notifications.list")
+    mod = importlib.import_module("keri.cli.commands.location.add")
     order = []
 
     def handler(args):
@@ -867,11 +871,12 @@ def test_r11_namespace_warning_precedes_handler_for_based_notifier_commands(head
     monkeypatch.setitem(mod.parser._defaults, "handler", handler)
     from keri.app import directing
     monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
-    assert kli.main(["notifications", "list", "--name", "n", "--base", "b"]) == 0
+    probe = ["--alias", "w47", "--url", "http://127.0.0.1:5631/"]
+    assert kli.main([*path, "--name", "n", "--base", "b", *probe]) == 0
     assert order == [("handler", True)]
     make_store("n0")
     order.clear()
-    assert kli.main(["notifications", "list", "--name", "n0"]) == 0
+    assert kli.main([*path, "--name", "n0", *probe]) == 0
     assert order == [("handler", False)]
 
 
