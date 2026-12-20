@@ -3,31 +3,49 @@
 KERI
 keri.kli.commands.contacts.delete module
 
+``kli contacts delete`` (W-46 / P3-T2-ops Part B): delete one contact,
+selected by --aid or exact --alias, through the typed service
+``keri.cli.services.contacts.contact_change_operation``. The contact's
+signed record must verify (a tampered contact is refused and kept); the
+removal is the public Organizer.rem on a Baser-only writable open, and the
+contact's stored image is kept and disclosed. A failure part way is
+reported, never retried.
+
+Approval: on a terminal the legacy question is asked (bounded y/N; a decline
+is 8); --yes/-y or --confirm-token approve; --dry-run previews (10); machine
+output or --non-interactive without an approval is 8. Nothing prompts outside that bounded question.
 """
 import argparse
+import importlib
 
 from hio.base import doing
 from hio.help import ogler
 
-from ...common import existingHby
-
-from ....kering import ConfigurationError
-from ....app import Organizer
+from ...common import Parsery
 
 
 logger = ogler.getLogger()
 
-parser = argparse.ArgumentParser(description='Delete a contact')
+PATH = ("contacts", "delete")
+
+parser = argparse.ArgumentParser(description='Delete a contact', parents=[Parsery.keystore()])
 parser.set_defaults(handler=lambda args: handler(args),
                     transferable=True)
-parser.add_argument('--name', '-n', help='keystore name and file location of KERI keystore', required=True)
-parser.add_argument('--base', '-b', help='additional optional prefix to file location of KERI keystore',
-                    required=False, default="")
-parser.add_argument('--passcode', '-p', help='22 character encryption passcode for keystore (is not saved)',
-                    dest="bran", default=None)  # passcode => bran
 parser.add_argument('--aid', '-a', help='contact AID prefix', required=False, default=None)
 parser.add_argument('--alias', help='contact alias to lookup', required=False, default=None)
 parser.add_argument('--yes', '-y', help='skip confirmation', action='store_true', default=False)
+parser.add_argument('--dry-run', dest='dry_run', action='store_true',
+                    help='preview the change and print its confirmation token; change nothing')
+parser.add_argument('--confirm-token', dest='confirm_token', default=None,
+                    help='approve the change previewed with --dry-run')
+
+
+def _get():
+    return importlib.import_module("keri.cli.commands.contacts.get")
+
+
+def run_cli(parsed, *, flags, budget, renderer):
+    return _get().run_change("delete", PATH, parsed, flags=flags, budget=budget, renderer=renderer)
 
 
 def handler(args):
@@ -36,58 +54,7 @@ def handler(args):
 
 
 def delete(tymth, tock=0.0, **opts):
-    """ Command line handler for deleting a contact
-
-    """
+    """ Command line handler for deleting a contact (typed path; --yes required, no prompt) """
     _ = (yield tock)
     args = opts["args"]
-    name = args.name
-    base = args.base
-    bran = args.bran
-    aid = args.aid
-    alias = args.alias
-    yes = args.yes
-
-    if aid is None and alias is None:
-        print("Either --aid or --alias is required")
-        return -1
-
-    try:
-        with existingHby(name=name, base=base, bran=bran) as hby:
-            org = Organizer(hby=hby)
-
-            contact = None
-            pre = None
-
-            if aid:
-                pre = aid
-                contact = org.get(aid)
-            elif alias:
-                contacts = org.findExact('alias', alias)
-                if len(contacts) == 0:
-                    print(f"Contact with alias '{alias}' not found")
-                    return -1
-                if len(contacts) > 1:
-                    print(f"Multiple contacts match alias '{alias}'")
-                    return -1
-                contact = contacts[0]
-                pre = contact['id']
-
-            if contact is None:
-                print("Contact not found")
-                return -1
-
-            alias_display = contact.get('alias', pre)
-
-            if not yes:
-                confirm = input(f"Delete contact '{alias_display}' ({pre})? [y/N]: ")
-                if confirm.lower() != 'y':
-                    print("Aborted")
-                    return 0
-
-            org.rem(pre)
-            print(f"Deleted contact '{alias_display}' ({pre})")
-
-    except ConfigurationError as e:
-        print(f"identifier prefix for {name} does not exist, incept must be run first")
-        return -1
+    _get().legacy_change("delete", PATH, args, yes=bool(getattr(args, "yes", False)))
