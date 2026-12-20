@@ -478,6 +478,62 @@ class DatabaseError(KeriError):
     """
 
 
+class ExactTargetError(KeriError):
+    """
+    Failure of an exact LMDB target open (LMDBer.reopen(exact=...), ADR-012 L-7/L-9)
+
+    Messages are fixed literals: no path, name or other target text. A translated
+    filesystem, decode or parse error is chained as __cause__.
+
+    Attributes:
+        created (bool): True means this call won the final mkdir of a fresh leaf
+        cleanupFailed (bool): True means closing the environment after the
+            failure also failed; release is uncertain
+        Neither flag proves the absence of other effects.
+
+    Usage:
+        raise ExactTargetMissingError() from ex
+    """
+    Message = "exact target failure"
+    created = False
+    cleanupFailed = False
+
+    def __init__(self):
+        super().__init__(self.Message)
+        self.created = False
+        self.cleanupFailed = False
+
+    def __reduce__(self):
+        return (type(self), (), dict(created=self.created, cleanupFailed=self.cleanupFailed))
+
+
+class ExactTargetMissingError(ExactTargetError):
+    """Required head, component or data file missing at admission."""
+    Message = "exact target missing"
+
+
+class ExactTargetExistsError(ExactTargetError):
+    """Fresh final mkdir collided with an existing entry, including a symlink."""
+    Message = "exact target exists"
+
+
+class ExactTargetUnsafeError(ExactTargetError):
+    """Unsafe kind, permissions or ownership, empty data, or a filesystem
+    inspection or creation error."""
+    Message = "exact target unsafe"
+
+
+class ExactTargetChangedError(ExactTargetError):
+    """Observed change after admission, unexpected fresh contents or a failed
+    identity comparison."""
+    Message = "exact target changed"
+
+
+class ExactTargetVersionError(ExactTargetError):
+    """Rejected stored version or fresh readback mismatch."""
+    Message = "exact target version invalid"
+
+
 class MissingEntryError(DatabaseError):
     """
     Error Missing entry or entry not found in database

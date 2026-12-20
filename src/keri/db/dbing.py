@@ -53,11 +53,14 @@ from contextlib import contextmanager
 from typing import Union
 
 import lmdb
+import semver
 from ordered_set import OrderedSet as oset
 from hio.base import filing
 
 from keri import __version__
 from ..kering import MaxON  # maximum ordinal number for seqence or first seen
+from ..kering import (ExactTargetError, ExactTargetMissingError, ExactTargetExistsError,
+                      ExactTargetUnsafeError, ExactTargetChangedError, ExactTargetVersionError)
 from ..help import helping
 
 ProemSize = 32  # does not include trailing separator
@@ -317,6 +320,44 @@ def openLMDB(*, cls=None, name="test", temp=True, **kwa):
             lmdber.close(clear=lmdber.temp)  # clears if lmdber.temp
 
 
+ExactModes = ("existing", "fresh")  # LMDBer.reopen(exact=...) selections, ADR-012 L-7/L-9
+ExactInvalid = "invalid exact target"  # fixed TypeError/ValueError text, never formats inputs
+ExactFlags = ("temp", "clean", "clear", "filed", "extensioned")  # selected reopen: only boolean False
+ExactPerms = (0o700, 0o1700)  # private directory modes accepted for an exact target
+ExactBadChars = ("/", "\\", "\x00")
+
+
+def _exactPart(part):
+    """True when part is one safe nonempty path component."""
+    return (type(part) is str and part not in ("", ".", "..")
+            and not any(c in part for c in ExactBadChars))
+
+
+def _exactVersion(raw):
+    """Return True when raw is a semver no newer than this library.
+
+    Comparison follows Baser.current: prerelease and build are stripped from
+    both sides, so only an ahead major, minor or patch is rejected."""
+    try:
+        ver = semver.Version.parse(raw)
+    except (TypeError, ValueError):
+        return False
+    lib = semver.Version.parse(__version__)
+    return (ver.major, ver.minor, ver.patch) <= (lib.major, lib.minor, lib.patch)
+
+
+def _exactChain(primary, secondary):
+    """Attach a secondary cleanup failure to primary as context.
+
+    Keeps primary's own cause and any existing context reachable and formats
+    neither."""
+    if secondary is primary or primary.__context__ is secondary:
+        return
+    if primary.__context__ is not None and secondary.__context__ is None:
+        secondary.__context__ = primary.__context__
+    primary.__context__ = secondary
+
+
 class LMDBer(filing.Filer):
     """
     LBDBer base class for LMDB manager instances.
@@ -403,19 +444,66 @@ class LMDBer(filing.Filer):
             fext (str): File extension when filed
 
             readonly (bool): True means open database in readonly mode
-                False means open database in read/write mode"""
+                False means open database in read/write mode
 
+        Raises:
+            TypeError: "exact is reopen-only" when kwa holds exact, even None.
+                An exact target is selected only by reopen(exact=...)."""
+        if "exact" in kwa:
+            raise TypeError("exact is reopen-only")
         self.env = None
         self._version = None
         self.readonly = True if readonly else False
+        self.exact = None  # latched selection: None, "existing" or "fresh"
+        self._exactTarget = None  # latched (head, base, name, tail, perm)
+        self._exactDead = False  # True after an uncertain close: reopen prohibited
         super(LMDBer, self).__init__(**kwa)
 
 
-    def reopen(self, readonly=False, **kwa):
+    @classmethod
+    def exactPath(cls, headDirPath, base, name):
+        """Return the exact target path join(headDirPath, cls.TailDirPath, base, name).
+
+        Pure: no expansion, probes or alternate tails. Callers use it for claims
+        before opening.
+
+        Parameters:
+            headDirPath (str): normalized absolute POSIX head other than /,
+                without double leading slash, tilde or NUL
+            base (str): one safe component, or "" to omit the component
+            name (str): one safe nonempty component
+
+        Raises:
+            TypeError: a non-str argument or class tail ("invalid exact target")
+            ValueError: an unsafe head, component or class tail ("invalid exact target")"""
+        cls._exactParts(headDirPath, base, name)
+        return os.path.join(headDirPath, cls.TailDirPath, base, name)
+
+
+    @classmethod
+    def _exactParts(cls, headDirPath, base, name):
+        """Validate an exact target and return its components below the head."""
+        tail = cls.TailDirPath
+        if not all(type(v) is str for v in (headDirPath, base, name, tail)):
+            raise TypeError(ExactInvalid)
+        if (not headDirPath.startswith("/") or headDirPath == "/" or headDirPath.startswith("//")
+                or "~" in headDirPath or "\x00" in headDirPath
+                or os.path.normpath(headDirPath) != headDirPath):
+            raise ValueError(ExactInvalid)
+        parts = tail.split("/") + ([base] if base != "" else []) + [name]
+        if not all(_exactPart(part) for part in parts):
+            raise ValueError(ExactInvalid)
+        return parts
+
+
+    def reopen(self, readonly=False, *, exact=None, **kwa):
         """
         Open if closed or close and reopen if opened or create and open if not
         if not preexistent, directory path for lmdb at .path and then
         Open lmdb and assign to .env
+
+        With exact None on an unselected instance this is the legacy open below,
+        unchanged. Otherwise see _exactReopen (ADR-012 L-7/L-9).
 
         Parameters:
             temp (bool): assign to .temp
@@ -434,7 +522,13 @@ class LMDBer(filing.Filer):
             mode (str): file open mode when .filed
             fext (str): File extension when .filed
             readonly (bool): True means open database in readonly mode
-                False means open database in read/write mode"""
+                False means open database in read/write mode
+            exact (str | None): "existing" or "fresh" selects an exact target,
+                latched on the instance; None keeps the latched selection or,
+                when there is none, the legacy open"""
+        if exact is not None or self.exact is not None:
+            return self._exactReopen(readonly, exact, kwa)
+
         exists = self.exists(name=self.name, base=self.base)
         opened = super(LMDBer, self).reopen(**kwa)
         if readonly is not None:
@@ -497,7 +591,12 @@ class LMDBer(filing.Filer):
         Close lmdb at .env and if clear or .temp then remove lmdb directory at .path
 
         Parameters:
-            clear: boolean, True means clear lmdb directory"""
+            clear: boolean, True means clear lmdb directory
+
+        A selected (exact) instance never clears: clear must be boolean False."""
+        if self.exact is not None:
+            return self._exactClose(clear)
+
         if self.env:
             try:
                 self.env.close()
@@ -507,6 +606,315 @@ class LMDBer(filing.Filer):
         self.env = None
 
         return super(LMDBer, self).close(clear=clear)
+
+
+    def _exactAdmit(self, readonly, exact, kwa):
+        """Validate a selected reopen before any close or I/O.
+
+        Returns:
+            tuple: (mode, target) where target is the latched target tuple
+
+        Raises:
+            TypeError: wrong types and unknown keywords ("invalid exact target")
+            ValueError: bad values, state, mode change or retarget ("invalid exact target")"""
+        if exact is not None and type(exact) is not str:
+            raise TypeError(ExactInvalid)
+        if exact is not None and exact not in ExactModes:
+            raise ValueError(ExactInvalid)
+        if type(readonly) is not bool:
+            raise TypeError(ExactInvalid)
+        for key, val in kwa.items():
+            if key in ExactFlags or key == "reuse":
+                if type(val) is not bool:
+                    raise TypeError(ExactInvalid)
+                if val and key != "reuse":  # reuse is accepted and ignored
+                    raise ValueError(ExactInvalid)
+            elif key == "headDirPath":
+                if type(val) is not str:
+                    raise TypeError(ExactInvalid)
+            elif key == "perm":
+                if type(val) is not int:
+                    raise TypeError(ExactInvalid)
+            else:
+                raise TypeError(ExactInvalid)
+        perm = self.perm
+        if type(perm) is not int:
+            raise TypeError(ExactInvalid)
+        if (perm not in ExactPerms or self.temp is not False or self.filed is not False
+                or self.extensioned is not False):
+            raise ValueError(ExactInvalid)
+        parts = self._exactParts(self.headDirPath, self.base, self.name)
+        if "headDirPath" in kwa and kwa["headDirPath"] != self.headDirPath:
+            raise ValueError(ExactInvalid)
+        if "perm" in kwa and kwa["perm"] != perm:
+            raise ValueError(ExactInvalid)
+        target = (self.headDirPath, self.base, self.name, tuple(parts), perm)
+        if self._exactDead:
+            raise ValueError(ExactInvalid)
+        if self.exact is None:  # first selection: a closed, unused instance
+            if self.path is not None or self.env is not None or self.opened:
+                raise ValueError(ExactInvalid)
+            mode = exact
+        else:
+            if exact is not None and exact != self.exact:
+                raise ValueError(ExactInvalid)
+            if target != self._exactTarget:
+                raise ValueError(ExactInvalid)
+            mode = self.exact
+        if mode == "fresh" and readonly:
+            raise ValueError(ExactInvalid)
+        return mode, target
+
+
+    def _exactReopen(self, readonly, exact, kwa):
+        """Open the exact target selected now or latched earlier (ADR-012 L-7/L-9).
+
+        "existing" opens only an already provisioned environment and never
+        creates directories, falls back, chmods or stamps a version. "fresh"
+        exclusively creates the final leaf, opens it and stamps the version
+        once; on base success the selection becomes "existing".
+
+        Returns:
+            bool: True on base success, with .path, .env and .opened published
+
+        Raises:
+            ExactTargetError subclasses for translated failures; native
+            lmdb.Error and BaseException propagate unchanged."""
+        mode, target = self._exactAdmit(readonly, exact, kwa)
+        self.exact = mode  # latched before the first filesystem check
+        self._exactTarget = target
+        self.readonly = readonly
+        self._version = None
+        if self.env is not None:  # live selected environment: close it first
+            self._exactClose(False)
+        self.opened = False
+        self._exactOpen(mode, target, readonly)
+        if mode == "fresh":
+            self.exact = "existing"
+        return self.opened
+
+
+    def _exactOpen(self, mode, target, readonly):
+        """Admit, open and verify the exact target; publish it on success."""
+        head, base, name, parts, perm = target
+        path = os.path.join(head, self.TailDirPath, base, name)
+        fresh = mode == "fresh"
+        fds = []
+        state = dict(created=False)
+        env = None
+        try:
+            dirs = self._exactWalk(head, parts, fds, fresh, perm, state)
+            files = self._exactFiles(fds[-1], fresh)
+            env = lmdb.open(path, max_dbs=self.MaxNamedDBs, map_size=self.MapSize,
+                            mode=perm, readonly=readonly, create=False)
+            self.env = env
+            self._exactRecheck(env, path, head, parts, dirs, files, fresh)
+            if fresh:
+                self._exactStamp()
+            else:
+                self._exactCheckVersion()
+        except BaseException as ex:
+            if env is not None:
+                self._exactAbandon(env, ex)
+            if isinstance(ex, ExactTargetError):
+                ex.created = state["created"]
+            raise
+        finally:
+            for fd in reversed(fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.path = path
+        self.opened = True
+
+
+    def _exactWalk(self, head, parts, fds, fresh, perm, state):
+        """Open head and each component below it without following links.
+
+        Fresh mode creates missing intermediates (0o700) and exclusively
+        creates the final leaf with perm, applying perm by descriptor.
+
+        Returns:
+            list: (st_dev, st_ino) of each component, leaf last"""
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fds.append(os.open(head, flags))
+        except FileNotFoundError as ex:
+            raise ExactTargetMissingError() from ex
+        except OSError as ex:
+            raise ExactTargetUnsafeError() from ex
+        dirs = []
+        euid = os.geteuid()
+        for i, part in enumerate(parts):
+            leaf = i == len(parts) - 1
+            if fresh:
+                try:
+                    os.mkdir(part, perm if leaf else 0o700, dir_fd=fds[-1])
+                except FileExistsError as ex:
+                    if leaf:
+                        raise ExactTargetExistsError() from ex
+                except OSError as ex:
+                    raise ExactTargetUnsafeError() from ex
+                else:
+                    if leaf:
+                        state["created"] = True
+            try:
+                fds.append(os.open(part, flags, dir_fd=fds[-1]))
+            except FileNotFoundError as ex:
+                raise (ExactTargetChangedError() if fresh and leaf else ExactTargetMissingError()) from ex
+            except OSError as ex:
+                raise (ExactTargetChangedError() if fresh and leaf else ExactTargetUnsafeError()) from ex
+            try:
+                if fresh and leaf:
+                    os.fchmod(fds[-1], perm)
+                st = os.fstat(fds[-1])
+            except OSError as ex:
+                raise ExactTargetUnsafeError() from ex
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != euid
+                    or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                raise ExactTargetUnsafeError()
+            dirs.append((st.st_dev, st.st_ino))
+        return dirs
+
+
+    def _exactFiles(self, leafFd, fresh):
+        """Inspect data.mdb and lock.mdb in the leaf before the native open.
+
+        Returns:
+            dict: name to (st_dev, st_ino), or None when absent"""
+        files = {}
+        for fname in ("data.mdb", "lock.mdb"):
+            try:
+                st = os.stat(fname, dir_fd=leafFd, follow_symlinks=False)
+            except FileNotFoundError:
+                if fname == "data.mdb" and not fresh:
+                    raise ExactTargetMissingError() from None
+                files[fname] = None
+                continue
+            except OSError as ex:
+                raise ExactTargetUnsafeError() from ex
+            if fresh:
+                raise ExactTargetChangedError()  # unexpected fresh contents
+            if not self._exactFileSafe(st) or (fname == "data.mdb" and st.st_size <= 0):
+                raise ExactTargetUnsafeError()
+            files[fname] = (st.st_dev, st.st_ino)
+        return files
+
+
+    @staticmethod
+    def _exactFileSafe(st):
+        """True for a regular, single-link file owned by the effective uid
+        without group or other write."""
+        return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+                and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+    def _exactRecheck(self, env, path, head, parts, dirs, files, fresh):
+        """After the native open: compare the environment path and recheck the
+        recorded identities. Any difference is ExactTargetChangedError."""
+        if env.path() != path:
+            raise ExactTargetChangedError()
+        fds = []
+        try:
+            try:
+                again = self._exactWalk(head, parts, fds, False, None, dict(created=False))
+            except ExactTargetError as ex:
+                raise ExactTargetChangedError() from ex
+            if again != dirs:
+                raise ExactTargetChangedError()
+            for fname, ident in files.items():
+                try:
+                    st = os.stat(fname, dir_fd=fds[-1], follow_symlinks=False)
+                except OSError as ex:
+                    raise ExactTargetChangedError() from ex
+                if ident is not None and (st.st_dev, st.st_ino) != ident:
+                    raise ExactTargetChangedError()
+                if not self._exactFileSafe(st):
+                    raise ExactTargetChangedError()
+        finally:
+            for fd in reversed(fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+    def _exactCheckVersion(self):
+        """Existing mode: accept the stored version read from this environment,
+        never writing one."""
+        try:
+            raw = self.getVer()
+        except UnicodeDecodeError as ex:
+            raise ExactTargetVersionError() from ex
+        if raw is None or not _exactVersion(raw):
+            raise ExactTargetVersionError()
+        self._version = raw
+
+
+    def _exactStamp(self):
+        """Fresh mode: require no version, write this library's once, read it back."""
+        try:
+            prior = self.getVer()
+        except UnicodeDecodeError as ex:
+            raise ExactTargetChangedError() from ex
+        if prior is not None:
+            raise ExactTargetChangedError()
+        self.version = __version__
+        self._version = None
+        try:
+            back = self.getVer()
+        except UnicodeDecodeError as ex:
+            raise ExactTargetVersionError() from ex
+        if back != __version__:
+            raise ExactTargetVersionError()
+        self._version = back
+
+
+    def _exactAbandon(self, env, primary):
+        """Close env after a base failure, keeping primary as the failure.
+
+        A failed close keeps the handle reachable on .env, marks the instance
+        closed and prohibits reopen."""
+        try:
+            env.close()
+        except BaseException as cex:
+            self.env = env
+            self.opened = False
+            self._exactDead = True
+            if isinstance(primary, ExactTargetError):
+                primary.cleanupFailed = True
+            _exactChain(primary, cex)
+        else:
+            self.env = None
+            self._version = None
+
+
+    def _exactClose(self, clear):
+        """Selected close: never clears; closes the environment directly.
+
+        Returns:
+            bool: True, also for an already closed instance
+
+        Raises:
+            TypeError, ValueError: clear is not boolean False (before effects)
+            the close failure itself, keeping the handle on .env, marking the
+            instance closed and prohibiting reopen"""
+        if type(clear) is not bool:
+            raise TypeError(ExactInvalid)
+        if clear:
+            raise ValueError(ExactInvalid)
+        if self.env is not None:
+            try:
+                self.env.close()
+            except BaseException:
+                self.opened = False
+                self._exactDead = True
+                raise
+            self.env = None
+        self.opened = False
+        self._version = None
+        return True
 
 
     def getVer(self):
