@@ -800,7 +800,7 @@ class Tever:
 
     def __init__(self, cues=None, rsr=None, serder=None, seqner=None, saider=None,
                  bigers=None, db=None, reger=None, noBackers=None, estOnly=None,
-                 regk=None, local=False):
+                 regk=None, local=False, *, diagnostic=None):
         """ Create incepting tever and state from registry inception serder
 
         Create incepting tever and state from registry inception serder
@@ -821,9 +821,14 @@ class Tever:
             local (bool): True means only process msgs for own controller's
                 events if .regk. False means only process msgs for not own events
                 if .regk
+            diagnostic (Callable[[str], object] | None): optional sink used only
+                while validating the inception backers; never stored. None keeps
+                the original presentation (ADR-012 LC-DIAG).
 
         Returns:
             Tever:  instance representing credential Registry"""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
 
         if not (rsr or serder):
             raise ValueError("Missing required arguments. Need state or serder")
@@ -849,12 +854,14 @@ class Tever:
         self.incept(serder=serder)
         self.config(serder=serder, noBackers=noBackers, estOnly=estOnly)
 
+        dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
         bigers = self.valAnchorBigs(serder=serder,
                                     seqner=seqner,
                                     saider=saider,
                                     bigers=bigers,
                                     toad=self.toad,
-                                    baks=self.baks)
+                                    baks=self.baks,
+                                    **dkwa)
 
         self.logEvent(pre=self.prefixer.qb64b,
                       sn=0,
@@ -988,7 +995,7 @@ class Tever:
         if TraitDex.EstOnly in cnfg:
             self.estOnly = True
 
-    def update(self, serder, seqner=None, saider=None, bigers=None):
+    def update(self, serder, seqner=None, saider=None, bigers=None, *, diagnostic=None):
         """ Process registry non-inception events.
 
         Process non-inception registry and credential events and update local
@@ -1000,7 +1007,13 @@ class Tever:
             saider (Saider): issuing event SAID from controlling KEL.
             bigers (list): of Siger instances of indexed witness signatures.
                 Index is offset into wits list of associated witness nontrans pre
-                from which public key may be derived."""
+                from which public key may be derived.
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                call only, passed on to backer validation. None keeps the
+                original presentation (ADR-012 LC-DIAG)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
 
         ked = serder.ked
         ilk = ked["t"]
@@ -1024,7 +1037,8 @@ class Tever:
                                         saider=saider,
                                         bigers=bigers,
                                         toad=toad,
-                                        baks=baks)
+                                        baks=baks,
+                                        **dkwa)
 
             self.sn = sn
             self.serder = serder
@@ -1045,9 +1059,9 @@ class Tever:
             return
 
         elif ilk in (Ilks.iss, Ilks.bis):
-            self.issue(serder, seqner=seqner, saider=saider, sn=sn, bigers=bigers)
+            self.issue(serder, seqner=seqner, saider=saider, sn=sn, bigers=bigers, **dkwa)
         elif ilk in (Ilks.rev, Ilks.brv):
-            self.revoke(serder, seqner=seqner, saider=saider, sn=sn, bigers=bigers)
+            self.revoke(serder, seqner=seqner, saider=saider, sn=sn, bigers=bigers, **dkwa)
         else:  # unsupported event ilk so discard
             raise ValidationError("Unsupported ilk = {} for evt = {}.".format(ilk, ked))
 
@@ -1137,7 +1151,7 @@ class Tever:
 
         return toad, baks, cuts, adds
 
-    def issue(self, serder, seqner, saider, sn, bigers=None):
+    def issue(self, serder, seqner, saider, sn, bigers=None, *, diagnostic=None):
         """ Process VC TEL issuance events (iss, bis)
 
         Validate and process credential issuance events.  If valid, event is persisted
@@ -1150,7 +1164,13 @@ class Tever:
             sn (int): event sequence event
             bigers (list): of Siger instances of indexed witness signatures.
                 Index is offset into wits list of associated witness nontrans pre
-                from which public key may be derived."""
+                from which public key may be derived.
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                call only, passed on to backer validation. None keeps the
+                original presentation (ADR-012 LC-DIAG)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
 
         ked = serder.ked
         vcpre = ked["i"]
@@ -1195,14 +1215,15 @@ class Tever:
                                         saider=saider,
                                         bigers=bigers,
                                         toad=rtoad,
-                                        baks=baks)
+                                        baks=baks,
+                                        **dkwa)
 
             self.logEvent(pre=vci, sn=sn, serder=serder, seqner=seqner, saider=saider, bigers=bigers)
 
         else:
             raise ValidationError("Unsupported ilk = {} for evt = {}.".format(ilk, ked))
 
-    def revoke(self, serder, seqner, saider, sn, bigers=None):
+    def revoke(self, serder, seqner, saider, sn, bigers=None, *, diagnostic=None):
         """ Process VC TEL revocation events (rev, brv)
 
         Validate and process credential revocation events.  If valid, event is persisted
@@ -1215,7 +1236,13 @@ class Tever:
             sn (int): event sequence event
             bigers (list): of Siger instances of indexed witness signatures.
                 Index is offset into wits list of associated witness nontrans pre
-                from which public key may be derived."""
+                from which public key may be derived.
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                call only, passed on to backer validation. None keeps the
+                original presentation (ADR-012 LC-DIAG)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
 
         ked = serder.ked
         vcpre = ked["i"]
@@ -1267,7 +1294,8 @@ class Tever:
                                         saider=saider,
                                         bigers=bigers,
                                         toad=rtoad,
-                                        baks=baks)
+                                        baks=baks,
+                                        **dkwa)
 
             self.logEvent(pre=vci, sn=sn, serder=serder, seqner=seqner, saider=saider, bigers=bigers)
             self.cues.push(dict(kin="revoked", serder=serder))
@@ -1372,7 +1400,7 @@ class Tever:
                     serder.ilk, pre.decode(), serder.said, self.regk, self.pre)
         logger.debug("TEL Event Body=\n%s\n", serder.pretty())
 
-    def valAnchorBigs(self, serder, seqner, saider, bigers, toad, baks):
+    def valAnchorBigs(self, serder, seqner, saider, bigers, toad, baks, *, diagnostic=None):
         """ Validate anchor and backer signatures (bigers) when provided.
 
         Validates sigers signatures by validating indexes, verifying signatures, and
@@ -1394,11 +1422,23 @@ class Tever:
             toad (int):  str hex of witness threshold
             baks (list): qb64 non-transferable prefixes of backers used to
                 derive werfers for bigers
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                call only. None keeps the original per-backer print; a callable
+                receives the fixed code ``tever.anchor.backer`` once per backer
+                instead (ADR-012 LC-DIAG). Never stored.
 
         Returns:
             list: unique validated signature verified members of inputed bigers"""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
         for bak in baks:
-            print("BAK :", bak)
+            if diagnostic is None:
+                print("BAK :", bak)
+            else:
+                try:
+                    diagnostic("tever.anchor.backer")
+                except Exception:
+                    pass
         berfers = [Verfer(qb64=bak) for bak in baks]
 
         # get unique verified bigers and bindices lists from bigers list
@@ -1573,7 +1613,8 @@ class Tevery:
 
     TimeoutTSN = 3600
 
-    def __init__(self, reger=None, db=None, local=False, lax=False, cues=None, rvy=None):
+    def __init__(self, reger=None, db=None, local=False, lax=False, cues=None, rvy=None, *,
+                 diagnostic=None):
         """ Initialize instance:
 
         Parameters:
@@ -1581,7 +1622,13 @@ class Tevery:
             db (Baser):  local LMDB identifier database
             local (bool): True means only process msgs for own events if .regk
                 False means only process msgs for not own events if .regk
-            cues (Deck): notices generated from processing events"""
+            cues (Deck): notices generated from processing events
+            diagnostic (Callable[[str], object] | None): optional sink this
+                instance passes per call to the Tevers it drives. None keeps
+                the original presentation (ADR-012 LC-DIAG)."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.db = db if db is not None else Baser(reopen=True)  # default name = "main"
         self.rvy = rvy
         self.reger = reger if reger is not None else Reger()
@@ -1630,6 +1677,7 @@ class Tevery:
         pre = serder.pre
         ked = serder.ked
         ilk = ked["t"]
+        dkwa = {} if self.diagnostic is None else dict(diagnostic=self.diagnostic)
         # validate SN
         inceptive = ilk in (Ilks.vcp, Ilks.iss, Ilks.bis)
         sn = Number(numh=ked["s"]).validate(inceptive=inceptive).sn
@@ -1655,7 +1703,8 @@ class Tevery:
                               db=self.db,
                               regk=regk,
                               local=self.local,
-                              cues=self.cues)
+                              cues=self.cues,
+                              **dkwa)
                 self.tevers[regk] = tever
                 if regk not in self.registries:
                     # witness style backers will need to send receipts so lets queue them up for now
@@ -1695,7 +1744,7 @@ class Tevery:
                 self.escrowOOEvent(serder=serder, seqner=seqner, saider=saider)
                 raise OutOfOrderError("Out-of-order event={}.".format(ked))
             elif sn == sno:  # new inorder event
-                tever.update(serder=serder, seqner=seqner, saider=saider, bigers=wigers)
+                tever.update(serder=serder, seqner=seqner, saider=saider, bigers=wigers, **dkwa)
 
                 if regk not in self.registries:
                     # witness style backers will need to send receipts so lets queue them up for now

@@ -211,6 +211,21 @@ def streamCESRRequests(client, ims, dest, path=None, headers=None):
     return cnt
 
 
+def _chainLater(primary, later):
+    """Keep a later cleanup failure reachable from primary without formatting it.
+
+    Appends ``later`` at the end of primary's context chain, so neither
+    primary's own cause nor its existing context is lost."""
+    tail, seen = primary, {id(primary)}
+    while tail.__context__ is not None and id(tail.__context__) not in seen:
+        tail = tail.__context__
+        seen.add(id(tail))
+    if id(later) not in seen:
+        if later.__context__ is not None and id(later.__context__) in seen:
+            later.__context__ = None
+        tail.__context__ = later
+
+
 class Clienter(doing.DoDoer):
     """
     Clienter is a DoDoer that manages hio HTTP clients using a ClientDoer for each HTTP request.
@@ -291,6 +306,44 @@ class Clienter(doing.DoDoer):
         self.clients.append((client, clientDoer, nowUTC()))
 
         return client
+
+    def closeClients(self):
+        """Close every published client: an explicit terminal operation.
+
+        Snapshots ``.clients`` and attempts ``close()`` once on each distinct
+        client, most recently acquired first, continuing after any failure.
+        Entries of a client that closed are removed from ``.clients``; entries
+        of a client whose close failed stay for a later cleanup attempt. Doers
+        are neither removed nor rescheduled, and nothing calls this method
+        automatically (ADR-012 L-6). A client built by ``request`` but never
+        published to ``.clients`` is outside its reach.
+
+        Returns:
+            None: when every attempted close succeeded.
+
+        Raises:
+            BaseException: the first close failure, after every attempt. Later
+                failures are chained as its context, never formatted.
+        """
+        order = []
+        for client, _, _ in reversed(list(self.clients)):
+            if not any(client is seen for seen in order):
+                order.append(client)
+
+        first = None
+        for client in order:
+            try:
+                client.close()
+            except BaseException as ex:
+                if first is None:
+                    first = ex
+                else:
+                    _chainLater(first, ex)
+                continue
+            self.clients[:] = [entry for entry in self.clients if entry[0] is not client]
+
+        if first is not None:
+            raise first
 
     def remove(self, client):
         """

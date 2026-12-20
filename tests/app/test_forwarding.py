@@ -832,3 +832,133 @@ def test_essr_mbx(seeder, witnessPorter):
 
         # Chunks can come out of order, so check for difference of SAIDs
         assert set(saids) == set(mbxSaids)
+
+
+# ---------------------------------------------------------------------------
+# W-50 (ADR-012 Set W, LC-DIAG): ForwardHandler(hby, mbx, *, diagnostic=None).
+# Only the empty V1 path is a diagnostic site (forwarder.payload.empty); its
+# return and every mailbox outcome stay the same.
+# ---------------------------------------------------------------------------
+
+import builtins
+import inspect
+
+W50_TYPE_ERROR = "diagnostic must be callable or None"
+W50_SENTINEL = "ZZ-w50-forward-sentinel"
+
+
+class W50Sink:
+    def __init__(self, raises=None):
+        self.calls, self.raises = [], raises
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+        if self.raises is not None:
+            raise self.raises
+
+
+class W50Falsey(W50Sink):
+    def __bool__(self):
+        return False
+
+
+class W50Hostile:
+    def __repr__(self):
+        raise AssertionError("formatted the rejected object")
+
+    __str__ = __repr__
+
+    def __bool__(self):
+        raise AssertionError("tested the truth of the rejected object")
+
+
+def _w50_forward_run(sink, poison=False, monkeypatch=None):
+    """Drive non-empty V1, empty V1 and native V2 forwards; return (returns, mailbox rows, empty ked)."""
+    with openHab(name="w50snd", salt=b"w50-sender-salt0", transferable=True,
+                 temp=True) as (hby, hab), \
+            openHab(name="w50rcp", salt=b"w50-recpnt-salt0", transferable=True,
+                    temp=True) as (_, recpHab):
+        mbx = Mailboxer(temp=True)
+        kw = {} if sink is None else dict(diagnostic=sink)
+        forwarder = ForwardHandler(hby=hby, mbx=mbx, **kw)
+        inner = exchange(route="/echo", attributes=dict(msg=W50_SENTINEL), sender=hab.pre,
+                         version=Vrsn_1_0, kind=Kinds.json)
+        atc = hab.endorse(inner, last=False, framed=False, gvrsn=Vrsn_1_0)
+        del atc[:inner.size]
+        evt = bytearray(inner.raw)
+        evt.extend(atc)
+        fwd, _ = specialExchange(sender=hab.pre, route='/fwd',
+                                 modifiers=dict(pre=recpHab.pre, topic=W50_SENTINEL),
+                                 attributes={}, embeds=dict(evt=evt), version=Vrsn_1_0, kind=Kinds.json)
+        printed = []
+        if poison:
+            def poisoned(*args, **kwa):
+                printed.append(args)                 # recorded even if a handler swallows the raise
+                raise AssertionError("selected branch printed")
+            monkeypatch.setattr(builtins, "print", poisoned)
+        returns = [forwarder.handle(serder=fwd, attachments=[(Pather(path=["evt"]), atc)]),
+                   forwarder.handle(serder=fwd, attachments=[])]
+        child = exchange(sender=hab.pre, route="/echo", attributes=dict(msg="native"), kind=Kinds.json)
+        nest = hab.endorse(child, nested=True)
+        exc = Exchanger(hby=hby, handlers=[forwarder])
+        parser = Parser(kvy=hby.kvy, exc=exc, version=Vrsn_2_0)
+        native = exchange(sender=hab.pre, route="/fwd", modifiers=dict(pre=recpHab.pre, topic="native"),
+                          attributes=dict(evt=Diger(ser=child.raw).qb64), kind=Kinds.json)
+        parser.parse(ims=hab.endorse(native, nests=[nest]), local=False)
+        assert exc.complete(native.said)
+        rows = {t: [bytes(r[2]) for r in mbx.cloneTopicIter(topic=f"{recpHab.pre}/{t}")]
+                for t in (W50_SENTINEL, "native")}
+        assert len(rows[W50_SENTINEL]) == 1 and len(rows["native"]) == 1
+        assert printed == []
+        return returns, rows, fwd.ked
+
+
+def test_w50_forward_handler_signature_is_exactly_the_adr012_abi():
+    assert str(inspect.signature(ForwardHandler)) == "(hby, mbx, *, diagnostic=None)"
+    with pytest.raises(TypeError):
+        ForwardHandler(None, None, print)              # keyword-only
+
+
+@pytest.mark.parametrize("bad", [0, "", b"", "print", W50Hostile()])
+def test_w50_forward_handler_validates_the_sink_first(bad):
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError("touched a store before validation")
+    with pytest.raises(TypeError) as ex:
+        ForwardHandler(hby=Untouchable(), mbx=Untouchable(), diagnostic=bad)
+    assert str(ex.value) == W50_TYPE_ERROR
+
+
+def test_w50_forward_handler_default_prints_the_empty_v1_line_exactly(capsys):
+    returns, rows, ked = _w50_forward_run(None)
+    assert returns == [None, None]
+    assert capsys.readouterr().out == f"error with message, nothing to forward {ked}\n"
+
+
+@pytest.mark.parametrize("mode", ["recording", "falsey", "noop", "raising"])
+def test_w50_forward_handler_selected_emits_only_the_code_with_the_same_outcomes(mockHelpingNowUTC, monkeypatch,
+                                                                                capsys, mode):
+    _, default_rows, _ = _w50_forward_run(None)
+    capsys.readouterr()
+    sink = {"recording": W50Sink(), "falsey": W50Falsey(), "noop": (lambda code: None),
+            "raising": W50Sink(raises=RuntimeError(W50_SENTINEL))}[mode]
+    returns, rows, _ = _w50_forward_run(sink, poison=True, monkeypatch=monkeypatch)
+    assert returns == [None, None] and capsys.readouterr() == ("", "")
+    assert rows == default_rows                                       # byte-identical mailbox rows
+    if mode != "noop":
+        assert sink.calls == [(("forwarder.payload.empty",), {})]      # once, empty V1 path only
+        assert W50_SENTINEL not in repr(sink.calls)
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3), GeneratorExit()])
+def test_w50_forward_handler_process_control_from_the_sink_stays_visible(exc):
+    with openHab(name="w50pc", transferable=True, temp=True) as (hby, hab):
+        mbx = Mailboxer(temp=True)
+        forwarder = ForwardHandler(hby=hby, mbx=mbx, diagnostic=W50Sink(raises=exc))
+        inner = exchange(route="/echo", attributes={}, sender=hab.pre, version=Vrsn_1_0, kind=Kinds.json)
+        fwd, _ = specialExchange(sender=hab.pre, route='/fwd', modifiers=dict(pre=hab.pre, topic="t"),
+                                 attributes={}, embeds=dict(evt=bytearray(inner.raw)), version=Vrsn_1_0,
+                                 kind=Kinds.json)
+        with pytest.raises(type(exc)):
+            forwarder.handle(serder=fwd, attachments=[])
+        assert not list(mbx.cloneTopicIter(topic=f"{hab.pre}/t"))

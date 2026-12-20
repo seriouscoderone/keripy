@@ -28,10 +28,11 @@ from ..end import loadEnds as loadEndingEnds
 from ..help import nowUTC
 from ..peer import Exchanger
 
-from .habbing import GroupHab
+from .habbing import GroupHab, Habery
 from .directing import Directant
 from .storing import Mailboxer, Respondant
-from .httping import Clienter, createCESRRequest, parseCesrHttpRequest, CESR_CONTENT_TYPE
+from .httping import (Clienter, createCESRRequest, parseCesrHttpRequest, CESR_CONTENT_TYPE,
+                      _chainLater)
 from .forwarding import ForwardHandler
 from .agenting import httpClient
 from .oobiing import Oobiery, loadEnds as loadOobiingEnds
@@ -39,33 +40,165 @@ from .oobiing import Oobiery, loadEnds as loadOobiingEnds
 logger = ogler.getLogger()
 
 
+_WitnessInvalid = "invalid witness configuration"
+
+
+def _witnessAdmit(hby, mbx, tcpPort, httpPort, keypath, certpath, cafilepath, *,
+                  reger, httpHost, tcpHost, owner):
+    """Validate the setupWitness keyword-only controls before any effect.
+
+    Raises TypeError for a wrong type and ValueError for a missing required
+    argument, an unsupported combination or a bad state, both with the fixed
+    text ``invalid witness configuration``. Rejected objects are never
+    formatted, compared or truth-tested. With every control None nothing is
+    checked and nothing is touched (ADR-012 L-5)."""
+    if owner is not None and not callable(owner):
+        raise TypeError(_WitnessInvalid)
+
+    for host in (httpHost, tcpHost):
+        if host is None:
+            continue
+        if not isinstance(host, str):
+            raise TypeError(_WitnessInvalid)
+        if not host or "\x00" in host or any(c.isspace() for c in host):
+            raise ValueError(_WitnessInvalid)
+
+    if ((httpHost is not None or owner is not None)
+            and (keypath is not None or certpath is not None or cafilepath is not None)):
+        raise ValueError(_WitnessInvalid)  # the TLS servant ignores the wrapper host
+
+    if reger is not None:
+        from ..vdr import Reger  # dynamic import because of circular import
+        if not isinstance(reger, Reger):
+            raise TypeError(_WitnessInvalid)
+        if reger.opened is not True or reger.env is None:
+            raise ValueError(_WitnessInvalid)
+
+    if owner is None:
+        return
+
+    if reger is None or mbx is None:
+        raise ValueError(_WitnessInvalid)
+    if not isinstance(mbx, Mailboxer):
+        raise TypeError(_WitnessInvalid)
+    if mbx.opened is not True or mbx.env is None:
+        raise ValueError(_WitnessInvalid)
+    if not isinstance(hby, Habery):
+        raise TypeError(_WitnessInvalid)
+    if (hby.inited is not True
+            or hby.ks is None or hby.ks.opened is not True or hby.ks.env is None
+            or hby.db is None or hby.db.opened is not True or hby.db.env is None):
+        raise ValueError(_WitnessInvalid)
+
+    if httpPort is None:
+        raise ValueError(_WitnessInvalid)
+    for port in (httpPort, tcpPort):
+        if port is None:
+            continue
+        if type(port) is not int:  # excludes bool and int subclasses
+            raise TypeError(_WitnessInvalid)
+        if not 1 <= port <= 65535:
+            raise ValueError(_WitnessInvalid)
+    if tcpPort is not None and tcpPort == httpPort:
+        raise ValueError(_WitnessInvalid)
+
+
+def _witnessRegister(owner, resource, closer):
+    """Hand one constructed resource to the owner, or close it locally.
+
+    If registration raises any BaseException the resource counts as
+    unregistered: its closer is attempted, a cleanup failure is kept as
+    context, and the registration failure is re-raised."""
+    try:
+        owner(resource)
+    except BaseException as ex:
+        try:
+            closer()
+        except BaseException as cex:
+            _chainLater(ex, cex)
+        raise
+
+
+def _witnessHttpError(diagnostic):
+    """Return a Falcon generic error handler that emits one fixed code.
+
+    Specific HTTPError and HTTPStatus handlers keep precedence. The handler
+    never logs, formats or exposes the exception; Falcon serializes the fresh
+    500 it raises."""
+
+    def handler(req, resp, ex, params):
+        try:
+            diagnostic("witness.http.unhandled")
+        except Exception:
+            pass
+        raise falcon.HTTPInternalServerError() from None
+
+    return handler
+
+
 def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPort=5632,
-                 keypath=None, certpath=None, cafilepath=None, **kwa):
+                 keypath=None, certpath=None, cafilepath=None, *, reger=None,
+                 httpHost=None, tcpHost=None, owner=None, diagnostic=None, **kwa):
     """
-    Setup witness controller and doers"""
+    Setup witness controller and doers
+
+    With every keyword-only control omitted (None) the graph, binds, doer list
+    and exceptions are the original ones. Each control changes only its own
+    dimension (ADR-012 L-5, L-6, L-8 and LC-DIAG).
+
+    Parameters:
+        reger (Reger | None): an open Reger borrowed by identity. No regDoer is
+            created for it and it is never reopened or closed here.
+        httpHost (str | None): HTTP listen host. None keeps the default.
+            Not allowed with any TLS path.
+        tcpHost (str | None): TCP listen host. None keeps the default.
+        owner (Callable[[object], object] | None): owner mode. Requires reger,
+            an open Mailboxer mbx, an initialized open Habery with an existing
+            alias and valid ports. Each constructed resource (Clienter, raw
+            HTTP servant, HTTP wrapper, optional raw TCP server) is passed to
+            it immediately after construction; nothing binds before return.
+        diagnostic (Callable[[str], object] | None): sink passed to the witness
+            graph's named sites. None keeps the original presentation.
+    """
+    if not (diagnostic is None or callable(diagnostic)):
+        raise TypeError("diagnostic must be callable or None")
+    _witnessAdmit(hby, mbx, tcpPort, httpPort, keypath, certpath, cafilepath,
+                  reger=reger, httpHost=httpHost, tcpHost=tcpHost, owner=owner)
+    dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
+
     host = "0.0.0.0"
     if platform.system() == "Windows":
         host = "127.0.0.1"
+    if httpHost is not None:
+        host = httpHost
     cues = decking.Deck()
     doers = []
 
     # make hab
     hab = hby.habByName(name=alias)
     if hab is None:
+        if owner is not None:
+            raise ValueError("witness alias not found")
         hab = hby.makeHab(name=alias, transferable=False, **kwa)
 
     from ..vdr import Reger,Verifier  # dynamic import because of circular import
 
-    reger = Reger(name=hab.name, db=hab.db, temp=hby.temp)
+    borrowed = reger is not None
+    if not borrowed:
+        reger = Reger(name=hab.name, db=hab.db, temp=hby.temp)
     verfer = Verifier(hby=hby, reger=reger)
 
     mbx = mbx if mbx is not None else Mailboxer(name=alias, base=hby.base, temp=hby.temp)
-    forwarder = ForwardHandler(hby=hby, mbx=mbx)
+    forwarder = ForwardHandler(hby=hby, mbx=mbx, **dkwa)
     exchanger = Exchanger(hby=hby, handlers=[forwarder])
-    clienter = Clienter()
-    oobiery = Oobiery(hby=hby, clienter=clienter)
+    clienter = Clienter(**dkwa)
+    if owner is not None:
+        _witnessRegister(owner, clienter, clienter.closeClients)
+    oobiery = Oobiery(hby=hby, clienter=clienter, **dkwa)
 
     app = falcon.App(cors_enable=True)
+    if diagnostic is not None:
+        app.add_error_handler(Exception, _witnessHttpError(diagnostic))
     loadEndingEnds(app=app, hby=hby, default=hab.pre)
     loadOobiingEnds(app=app, hby=hby, prefix="/ext")
     rep = Respondant(hby=hby, mbx=mbx, aids=aids)
@@ -85,7 +218,8 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
     tvy = Tevery(reger=verfer.reger,
                  db=hby.db,
                  local=False,
-                 cues=cues)
+                 cues=cues,
+                 **dkwa)
 
     tvy.registerReplyRoutes(router=rvy.rtr)
     parser_version = kwa.get("version", hby.version)
@@ -103,29 +237,155 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
     queryEnd = QueryEnd(hab=hab, reger=reger)
     app.add_route("/query", queryEnd)
 
-    server = createHttpServer(host, httpPort, app, keypath, certpath, cafilepath)
-    if not server.reopen():
-        raise RuntimeError(f"cannot create http server on port {httpPort}")
+    if owner is None:
+        server = createHttpServer(host, httpPort, app, keypath, certpath, cafilepath)
+        if not server.reopen():
+            raise RuntimeError(f"cannot create http server on port {httpPort}")
+    else:  # plain unbound servant and wrapper, each registered on construction
+        servant = _TrackingServer(ha=(host, httpPort), eha=None, bufsize=8096, wl=None,
+                                  tymeout=http.Server.Tymeout)
+        _witnessRegister(owner, servant, servant.close)
+        server = http.Server(host=host, port=httpPort, app=app, servant=servant)
+        _witnessRegister(owner, server, server.close)
     httpServerDoer = http.ServerDoer(server=server)
 
     # setup doers
-    regDoer = BaserDoer(baser=reger)
+    if not borrowed:
+        regDoer = BaserDoer(baser=reger)
 
     if tcpPort is not None:
-        server = serving.Server(host="", port=tcpPort)
-        if not server.reopen():
-            raise RuntimeError(f"cannot create tcp server on port {tcpPort}")
+        if owner is None:
+            server = serving.Server(host="" if tcpHost is None else tcpHost, port=tcpPort)
+            if not server.reopen():
+                raise RuntimeError(f"cannot create tcp server on port {tcpPort}")
+        else:
+            server = _TrackingServer(host="" if tcpHost is None else tcpHost, port=tcpPort)
+            _witnessRegister(owner, server, server.close)
         serverDoer = serving.ServerDoer(server=server)
 
-        directant = Directant(hab=hab, server=server, verifier=verfer)
+        directant = Directant(hab=hab, server=server, verifier=verfer, **dkwa)
         doers.extend([directant, serverDoer])
 
     witStart = WitnessStart(hab=hab, parser=parser, cues=receiptEnd.outbound,
                             kvy=kvy, tvy=tvy, rvy=rvy, exc=exchanger, replies=rep.reps,
-                            responses=rep.cues, queries=httpEnd.qrycues)
+                            responses=rep.cues, queries=httpEnd.qrycues, **dkwa)
 
-    doers.extend([regDoer, httpServerDoer, rep, witStart, receiptEnd, *oobiery.doers])
+    if not borrowed:
+        doers.append(regDoer)
+    doers.extend([httpServerDoer, rep, witStart, receiptEnd, *oobiery.doers])
     return doers
+
+
+class _TrackingServer(serving.Server):
+    """Plain TCP server that keeps custody of every socket it accepts.
+
+    Owner mode only (ADR-012 L-6). Each socket returned by ``accept`` is held
+    by strong object identity (never by fd number) until it is observed closed
+    or closed here, so sockets that HIO queues in ``.axes``, pops before a
+    Remoter exists, or replaces in ``.ixes`` are still released. It wraps the
+    public HIO methods without copying their protocol logic. TLS is out of
+    scope."""
+
+    def __init__(self, *pa, **kwa):
+        super().__init__(*pa, **kwa)
+        self._tracked = dict()  # id(socket) -> socket, strong references
+
+    def accept(self):
+        """Accept as HIO does, tracking a returned socket before returning it."""
+        cs, ca = super().accept()
+        if cs is not None:
+            try:
+                self._tracked[id(cs)] = cs
+            except BaseException as ex:
+                try:
+                    cs.close()
+                except BaseException as cex:
+                    _chainLater(ex, cex)
+                raise
+        return (cs, ca)
+
+    def serviceAxes(self):
+        """Service accepted sockets as HIO does, then release orphans.
+
+        On failure custody is kept for the next service or for close. After
+        success closed sockets are forgotten and each tracked socket that is
+        neither queued in ``.axes`` nor held by a current Remoter is closed."""
+        super().serviceAxes()
+        held = {id(cs) for cs, _ in self.axes}
+        held.update(id(ix.cs) for ix in self.ixes.values() if ix.cs is not None)
+        first = None
+        for key, sock in list(self._tracked.items()):
+            if sock.fileno() == -1:
+                del self._tracked[key]
+                continue
+            if key in held:
+                continue
+            try:
+                sock.close()
+            except BaseException as ex:
+                if first is None:
+                    first = ex
+                else:
+                    _chainLater(first, ex)
+                continue
+            del self._tracked[key]
+        if first is not None:
+            raise first
+
+    def close(self):
+        """Close the listener and every queued, indexed and tracked socket.
+
+        Attempts the parent close, then each still-live socket independently,
+        even after an earlier failure. Failed live handles stay reachable for a
+        later attempt; repeated close of released resources is safe. The first
+        failure is raised after every attempt, later ones kept as its context."""
+        listener = self.ss
+        socks, seen = [], set()
+        candidates = list(self._tracked.values())
+        candidates.extend(cs for cs, _ in self.axes)
+        candidates.extend(ix.cs for ix in self.ixes.values() if ix.cs is not None)
+        for sock in candidates:
+            if id(sock) not in seen:
+                seen.add(id(sock))
+                socks.append(sock)
+
+        first = None
+        try:
+            super().close()
+        except BaseException as ex:
+            first = ex
+
+        failed = set()
+        for sock in socks:
+            if sock.fileno() != -1:
+                try:
+                    sock.close()
+                except BaseException as ex:
+                    failed.add(id(sock))
+                    if first is None:
+                        first = ex
+                    else:
+                        _chainLater(first, ex)
+                    continue
+            self._tracked.pop(id(sock), None)
+        kept = [(cs, ca) for cs, ca in self.axes if id(cs) in failed]
+        self.axes.clear()
+        self.axes.extend(kept)
+
+        if listener is not None and listener.fileno() != -1:
+            try:
+                listener.close()
+            except BaseException as ex:
+                if first is None:
+                    first = ex
+                else:
+                    _chainLater(first, ex)
+        if listener is not None and listener.fileno() == -1 and self.ss is listener:
+            self.ss = None
+            self.opened = False
+
+        if first is not None:
+            raise first
 
 
 def createHttpServer(host, port, app, keypath=None, certpath=None, cafilepath=None):
@@ -160,7 +420,17 @@ def createHttpServer(host, port, app, keypath=None, certpath=None, cafilepath=No
 class WitnessStart(doing.DoDoer):
     """ Doer to print witness prefix after initialization"""
 
-    def __init__(self, hab, parser, kvy, tvy, rvy, exc, cues=None, replies=None, responses=None, queries=None, **opts):
+    def __init__(self, hab, parser, kvy, tvy, rvy, exc, cues=None, replies=None, responses=None, queries=None, *,
+                 diagnostic=None, **opts):
+        """
+        Parameters:
+            diagnostic (Callable[[str], object] | None): optional sink. None
+                keeps the original start print; a callable receives the fixed
+                code ``witness.start.initialized`` instead (ADR-012 LC-DIAG).
+        """
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hab = hab
         self.parser = parser
         self.kvy = kvy
@@ -189,7 +459,13 @@ class WitnessStart(doing.DoDoer):
         while not self.hab.inited:
             yield self.tock
 
-        print("Witness", self.hab.name, ":", self.hab.pre)
+        if self.diagnostic is None:
+            print("Witness", self.hab.name, ":", self.hab.pre)
+        else:
+            try:
+                self.diagnostic("witness.start.initialized")
+            except Exception:
+                pass
 
     def msgDo(self, tymth=None, tock=0.0, **kwa):
         """

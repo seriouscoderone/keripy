@@ -927,6 +927,243 @@ def test_walk_edge_section_skips_the_reserved_label_union():
     """End Test"""
 
 
+
+
+# ---------------------------------------------------------------------------
+# W-50 (ADR-012 Set W, LC-DIAG): per-invocation TEL diagnostics.
+# Tevery stores the sink; Tever never does. Tevery.processEvent passes it to a
+# new Tever (vcp) or to a cached/restored Tever.update (vrt, bis, brv), which
+# forwards it into valAnchorBigs. None omits the keyword everywhere.
+# ---------------------------------------------------------------------------
+
+import builtins
+import inspect
+
+from keri.core import Salter
+from keri.vdr import eventing as w50ev
+
+W50_TYPE_ERROR = "diagnostic must be callable or None"
+W50_CODE = "tever.anchor.backer"
+
+
+class W50Sink:
+    def __init__(self, raises=None):
+        self.calls, self.raises = [], raises
+
+    def __call__(self, *args, **kwa):
+        self.calls.append((args, kwa))
+        if self.raises is not None:
+            raise self.raises
+
+
+class W50Falsey(W50Sink):
+    def __bool__(self):
+        return False
+
+
+class W50Hostile:
+    """Not callable; formatting it in an error message would fail the test."""
+
+    def __repr__(self):
+        raise AssertionError("formatted the rejected object")
+
+    __str__ = __repr__
+
+    def __bool__(self):
+        raise AssertionError("tested the truth of the rejected object")
+
+
+def _w50_poison_print(monkeypatch):
+    """Poison print; return the record of attempts (kept even if a handler swallows the raise)."""
+    printed = []
+
+    def poisoned(*args, **kwa):
+        printed.append(args)
+        raise AssertionError("selected branch printed")
+    monkeypatch.setattr(builtins, "print", poisoned)
+    return printed
+
+
+def _w50_anchor(hab, serder):
+    rseal = SealEvent(serder.ked["i"], serder.ked["s"], serder.said)
+    rot = hab.rotate(data=[rseal._asdict()], framed=True, gvrsn=Vrsn_1_0, version=Vrsn_1_0, kind=Kinds.json)
+    rotser = SerderKERI(raw=rot)
+    return Seqner(sn=int(rotser.ked["s"], 16)), Diger(qb64=rotser.said)
+
+
+def _w50_events(hab):
+    """vcp (1 backer), vrt (2), bis (2), brv (2): seven natural backer iterations."""
+    val, deb = Salter(raw=b"w50-backer-salt0").signers(count=2, transferable=False, temp=True)
+    vcp = incept(hab.pre, baks=[val.verfer.qb64], toad=1, cnfg=[], code=MtrDex.Blake3_256,
+                 version=Vrsn_1_0, kind=Kinds.json)
+    regk = vcp.pre
+    events = [("vcp", vcp, [val.sign(ser=vcp.raw, index=0)])]
+    vrt = rotate(regk, dig=vcp.said, baks=[val.verfer.qb64], adds=[deb.verfer.qb64],
+                 version=Vrsn_1_0, kind=Kinds.json)
+    events.append(("vrt", vrt, [val.sign(ser=vrt.raw, index=0), deb.sign(ser=vrt.raw, index=1)]))
+    vcdig = "EEBp64Aw2rsjdJpAR0e2qCq3jX7q7gLld3LjAwZgaLXU"
+    bis = backerIssue(vcdig=vcdig, regk=regk, regsn=1, regd=vrt.said, version=Vrsn_1_0, kind=Kinds.json)
+    events.append(("bis", bis, [val.sign(ser=bis.raw, index=0), deb.sign(ser=bis.raw, index=1)]))
+    brv = backerRevoke(vcdig=vcdig, regk=regk, regsn=1, regd=vrt.said, dig=bis.said,
+                       version=Vrsn_1_0, kind=Kinds.json)
+    events.append(("brv", brv, [val.sign(ser=brv.raw, index=0), deb.sign(ser=brv.raw, index=1)]))
+    out = []
+    for ilk, serder, bigers in events:
+        seqner, saider = _w50_anchor(hab, serder)
+        out.append((ilk, serder, seqner, saider, bigers))
+    return regk, [val.verfer.qb64, deb.verfer.qb64], out
+
+
+def _w50_tel(reg, regk):
+    """A comparable raw snapshot of the TEL outcome in the registry stores."""
+    snap = {}
+    for name in ("tvts", "tels", "tibs", "ancs", "twes", "states", "oots", "baks"):
+        sub = getattr(reg, name, None)
+        if sub is None:
+            continue
+        with reg.env.begin(db=sub.sdb) as txn:
+            snap[name] = [(bytes(k), bytes(v)) for k, v in txn.cursor().iternext()]
+    return snap
+
+
+def _w50_run(sink, monkeypatch=None, spy=None):
+    """Process the four TEL paths through one Tevery; return (codes, tel snapshot, tevers)."""
+    with openDB() as db, openKS() as kpr, openReger() as reg:
+        hby, hab = buildHab(db, kpr, version=Vrsn_1_0, kind=Kinds.json)
+        regk, baks, events = _w50_events(hab)
+        kw = {} if sink is None else dict(diagnostic=sink)
+        tvy = Tevery(reger=reg, db=db, **kw)
+        for ilk, serder, seqner, saider, bigers in events:
+            tvy.processEvent(serder=serder, seqner=seqner, saider=saider, wigers=bigers)
+        return regk, baks, _w50_tel(reg, regk), dict.__getitem__(reg.tevers, regk)
+
+
+W50_SIGNATURES = {
+    "Tevery": "(reger=None, db=None, local=False, lax=False, cues=None, rvy=None, *, diagnostic=None)",
+    "Tever": "(cues=None, rsr=None, serder=None, seqner=None, saider=None, bigers=None, db=None, "
+             "reger=None, noBackers=None, estOnly=None, regk=None, local=False, *, diagnostic=None)",
+    "Tever.update": "(self, serder, seqner=None, saider=None, bigers=None, *, diagnostic=None)",
+    "Tever.issue": "(self, serder, seqner, saider, sn, bigers=None, *, diagnostic=None)",
+    "Tever.revoke": "(self, serder, seqner, saider, sn, bigers=None, *, diagnostic=None)",
+    "Tever.valAnchorBigs": "(self, serder, seqner, saider, bigers, toad, baks, *, diagnostic=None)",
+}
+
+
+def test_w50_tel_signatures_are_exactly_the_adr012_abi():
+    for name, expected in W50_SIGNATURES.items():
+        obj = w50ev
+        for part in name.split("."):
+            obj = getattr(obj, part)
+        assert str(inspect.signature(obj)) == expected, name
+
+
+def test_w50_default_prints_one_bak_line_per_backer_on_all_four_paths(capsys):
+    regk, baks, tel, tever = _w50_run(None)
+    val, deb = baks
+    assert capsys.readouterr().out == "".join(f"BAK : {b}\n" for b in [val, val, deb, val, deb, val, deb])
+    assert not hasattr(tever, "diagnostic") and len(tel["tels"]) == 4 and tel["states"]
+
+
+def test_w50_default_call_shape_omits_the_keyword(monkeypatch, capsys):
+    seen = []
+    for name in ("update", "issue", "revoke", "valAnchorBigs"):
+        orig = getattr(Tever, name)
+
+        def spy(self, *pa, _orig=orig, _name=name, **kwa):
+            seen.append((_name, "diagnostic" in kwa))
+            return _orig(self, *pa, **kwa)
+        monkeypatch.setattr(Tever, name, spy)
+    init = Tever.__init__
+
+    def initSpy(self, *pa, **kwa):
+        seen.append(("__init__", "diagnostic" in kwa))
+        return init(self, *pa, **kwa)
+    monkeypatch.setattr(Tever, "__init__", initSpy)
+    _w50_run(None)
+    assert ("__init__", False) in seen and ("issue", False) in seen and ("revoke", False) in seen
+    assert [n for n, _ in seen].count("valAnchorBigs") == 4
+    assert not [s for s in seen if s[1]]
+
+
+@pytest.mark.parametrize("mode", ["recording", "falsey", "noop"])
+def test_w50_selected_emits_only_the_code_once_per_backer_iteration(monkeypatch, capsys, mode):
+    sink = {"recording": W50Sink(), "falsey": W50Falsey(), "noop": (lambda code: None)}[mode]
+    printed = _w50_poison_print(monkeypatch)
+    regk, baks, tel, tever = _w50_run(sink)
+    assert capsys.readouterr() == ("", "") and printed == []
+    if mode != "noop":
+        assert sink.calls == [((W50_CODE,), {})] * 7
+    assert not hasattr(tever, "diagnostic") and tel["tels"]
+
+
+def test_w50_selected_and_default_reach_the_same_tel_outcome(mockHelpingNowUTC, mockCoringRandomNonce,
+                                                              capsys):
+    _, _, default, _ = _w50_run(None)
+    raising = W50Sink(raises=RuntimeError("w50-sentinel"))
+    _, _, selected, _ = _w50_run(raising)
+    assert len(raising.calls) == 7            # ordinary sink failures were contained
+    assert selected == default
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3), GeneratorExit()])
+def test_w50_process_control_from_the_sink_stays_visible(exc):
+    with pytest.raises(type(exc)):
+        _w50_run(W50Sink(raises=exc))
+
+
+@pytest.mark.parametrize("bad", [0, "", b"", "print", W50Hostile()])
+def test_w50_tel_entries_validate_the_sink_first(monkeypatch, bad):
+    def boom(*a, **k):
+        raise AssertionError("effect before validation")
+    monkeypatch.setattr(w50ev, "Baser", boom)
+    monkeypatch.setattr(w50ev, "Reger", boom)
+    for call in (lambda: Tevery(diagnostic=bad),
+                 lambda: Tever(diagnostic=bad)):                 # before the missing-state ValueError
+        with pytest.raises(TypeError) as ex:
+            call()
+        assert str(ex.value) == W50_TYPE_ERROR
+    tever = object.__new__(Tever)
+    poison = W50Hostile()
+    for call in (lambda: tever.update(poison, diagnostic=bad),
+                 lambda: tever.issue(poison, None, None, 0, diagnostic=bad),
+                 lambda: tever.revoke(poison, None, None, 0, diagnostic=bad),
+                 lambda: tever.valAnchorBigs(poison, None, None, None, 0, [poison], diagnostic=bad)):
+        with pytest.raises(TypeError) as ex:
+            call()
+        assert str(ex.value) == W50_TYPE_ERROR
+
+
+def test_w50_cached_restored_and_shared_tevers_stay_independent(monkeypatch, capsys):
+    """Two Teverys share one Reger: only the one holding the sink emits codes, a
+    restored Tever receives the sink per call, and no Tever ever stores it."""
+    with openDB() as db, openKS() as kpr, openReger(db=db) as reg:     # db lets the cache restore
+        hby, hab = buildHab(db, kpr, version=Vrsn_1_0, kind=Kinds.json)
+        regk, (val, deb), events = _w50_events(hab)
+        sink = W50Sink()
+        quiet, loud = Tevery(reger=reg, db=db, diagnostic=sink), Tevery(reger=reg, db=db)
+        (_, vcp, s0, d0, b0), (_, vrt, s1, d1, b1), (_, bis, s2, d2, b2), (_, brv, s3, d3, b3) = events
+
+        quiet.processEvent(serder=vcp, seqner=s0, saider=d0, wigers=b0)        # new Tever
+        assert sink.calls == [((W50_CODE,), {})] and capsys.readouterr().out == ""
+        first = dict.__getitem__(reg.tevers, regk)
+
+        loud.processEvent(serder=vrt, seqner=s1, saider=d1, wigers=b1)         # cached, default
+        assert capsys.readouterr().out == f"BAK : {val}\nBAK : {deb}\n" and len(sink.calls) == 1
+        assert dict.__getitem__(reg.tevers, regk) is first
+
+        dict.__delitem__(reg.tevers, regk)                                     # drop the cache only
+        quiet.processEvent(serder=bis, seqner=s2, saider=d2, wigers=b2)        # restored, selected
+        restored = dict.__getitem__(reg.tevers, regk)
+        assert restored is not first and len(sink.calls) == 3 and capsys.readouterr().out == ""
+
+        loud.processEvent(serder=brv, seqner=s3, saider=d3, wigers=b3)         # restored, default
+        assert capsys.readouterr().out == f"BAK : {val}\nBAK : {deb}\n" and len(sink.calls) == 3
+        assert not hasattr(first, "diagnostic") and not hasattr(restored, "diagnostic")
+        assert quiet.diagnostic is sink and loud.diagnostic is None
+        assert all(call == ((W50_CODE,), {}) for call in sink.calls)
+        assert val not in repr(sink.calls) and deb not in repr(sink.calls)
+
+
 if __name__ == "__main__":
     #test_tever_escrow()
     #test_tevery_process_escrow()

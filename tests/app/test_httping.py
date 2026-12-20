@@ -652,5 +652,132 @@ def test_w38_library_surface_imports_cold_with_keri_cli_poisoned(tmp_path):
     assert data["sigs"] == {f"{m}.{n}": sig for (m, n), sig in ADR010_SIGNATURES.items()}
 
 
+
+# ---------------------------------------------------------------------------
+# W-50 (ADR-012 L-6): Clienter.closeClients(), an explicit terminal operation.
+# Distinct published clients close in reverse acquisition order; successes are
+# removed, failures stay; the first failure is raised after every attempt.
+# Nothing calls it automatically and it never reschedules doers.
+# ---------------------------------------------------------------------------
+
+
+class W50Client:
+    def __init__(self, log, name, raises=None):
+        self.log, self.name, self.raises = log, name, raises
+
+    def close(self):
+        self.log.append(self.name)
+        if self.raises is not None:
+            raise self.raises
+
+
+def _w50_clienter(*specs):
+    log, clienter = [], httping.Clienter()
+    made = {}
+    for name, raises in specs:
+        client = made.get(name) or W50Client(log, name, raises)
+        made[name] = client
+        clienter.clients.append((client, object(), None))
+    return clienter, log, made
+
+
+def test_w50_close_clients_signature_and_constructor_abi_are_unchanged():
+    assert str(inspect.signature(httping.Clienter.closeClients)) == "(self)"
+    assert str(inspect.signature(httping.Clienter)) == "(*, diagnostic=None)"
+
+
+def test_w50_close_clients_closes_distinct_clients_in_reverse_order_and_removes_them():
+    clienter, log, made = _w50_clienter(("a", None), ("b", None), ("a", None), ("c", None))
+    listed = clienter.clients
+    assert clienter.closeClients() is None
+    assert log == ["c", "a", "b"] and clienter.clients == [] and clienter.clients is listed
+    assert clienter.closeClients() is None and log == ["c", "a", "b"]       # repeat is a no-op
+
+
+def test_w50_close_clients_retains_failures_and_raises_the_first_after_all_attempts():
+    first, second = OSError("w50-first"), RuntimeError("w50-second")
+    clienter, log, made = _w50_clienter(("a", None), ("b", second), ("c", None), ("d", first))
+    with pytest.raises(OSError) as ex:
+        clienter.closeClients()
+    assert ex.value is first and log == ["d", "c", "b", "a"]
+    assert [c.name for c, _, _ in clienter.clients] == ["b", "d"]           # failed entries kept, in order
+    chain, seen = [], ex.value.__context__
+    while seen is not None:
+        chain.append(seen)
+        seen = seen.__context__
+    assert second in chain                                                  # later failure kept, unformatted
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3)])
+def test_w50_close_clients_never_swallows_process_control(exc):
+    clienter, log, made = _w50_clienter(("a", None), ("b", exc), ("c", None))
+    with pytest.raises(type(exc)) as ex:
+        clienter.closeClients()
+    assert ex.value is exc and log == ["c", "b", "a"]
+    assert [c.name for c, _, _ in clienter.clients] == ["b"]
+
+
+def test_w50_close_clients_is_never_called_automatically_and_never_reschedules(monkeypatch):
+    calls = []
+    monkeypatch.setattr(httping.Clienter, "closeClients", lambda self: calls.append("close"))
+    clienter = httping.Clienter()
+    doist = hio_doing.Doist(tock=0.03125, limit=0.1, doers=[clienter])
+    doist.do()
+    assert calls == []
+    monkeypatch.undo()
+    clienter, log, made = _w50_clienter(("a", None))
+    removed = []
+    monkeypatch.setattr(hio_doing.DoDoer, "remove", lambda self, doers: removed.append(doers))
+    monkeypatch.setattr(hio_doing.DoDoer, "extend", lambda self, doers: removed.append(doers))
+    before = list(clienter.doers)
+    clienter.closeClients()
+    assert removed == [] and clienter.doers == before and log == ["a"]
+
+
+def _w50_wound():
+    """A Clienter wound to a Tymist, as when it runs under a Doist."""
+    from hio.base import tyming
+    clienter = httping.Clienter()
+    clienter.wind(tyming.Tymist(tock=0.03125).tymen())
+    return clienter
+
+
+def test_w50_close_clients_closes_real_published_hio_clients(unused_tcp_port):
+    clienter = _w50_wound()
+    clients = [clienter.request("GET", f"http://127.0.0.1:{unused_tcp_port}/w50") for _ in range(2)]
+    for client in clients:                  # the ClientDoer entered and opened each connector
+        assert client.connector.cs is not None
+    assert clienter.closeClients() is None
+    assert all(client.connector.cs is None for client in clients) and clienter.clients == []
+
+
+def test_w50_residual_unpublished_client_is_outside_close_clients(monkeypatch):
+    """L-6 residual (ADR-012 L-6 item 5): a client built before extend/publish
+    fails is never reachable through closeClients; earlier published ones are."""
+    clienter = _w50_wound()
+    published = clienter.request("GET", "http://127.0.0.1:1/first")
+    built = []
+    real = httping.http.clienting.Client
+
+    def tracking(**kwa):
+        built.append(real(**kwa))
+        return built[-1]
+    monkeypatch.setattr(httping.http.clienting, "Client", tracking)
+
+    def failing(self, doers):
+        raise RuntimeError("w50-extend")
+    monkeypatch.setattr(httping.Clienter, "extend", failing)
+    with pytest.raises(RuntimeError):
+        clienter.request("GET", "http://127.0.0.1:1/second")
+    assert len(built) == 1 and built[0] is not published
+    assert [c for c, _, _ in clienter.clients] == [published]
+    monkeypatch.undo()
+    closed = []
+    published.close = lambda: closed.append("published")
+    built[0].close = lambda: closed.append("unpublished")
+    clienter.closeClients()
+    assert closed == ["published"]                                       # residual: never reached
+
+
 if __name__ == '__main__':
     test_parse_cesr_request()

@@ -511,14 +511,20 @@ class ForwardHandler:
 
     resource = "/fwd"
 
-    def __init__(self, hby, mbx):
+    def __init__(self, hby, mbx, *, diagnostic=None):
         """
 
         Parameters:
             hby (Habery): database environment
             mbx (Mailboxer): message storage for store and forward
+            diagnostic (Callable[[str], object] | None): optional sink for this
+                instance's diagnostics. None keeps the original presentation;
+                a callable receives a fixed code string instead (ADR-012 LC-DIAG).
 
         """
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hby = hby
         self.mbx = mbx
 
@@ -563,7 +569,13 @@ class ForwardHandler:
             pevt.extend(atc)
 
         if not pevt:
-            print("error with message, nothing to forward", serder.ked)
+            if self.diagnostic is None:
+                print("error with message, nothing to forward", serder.ked)
+            else:
+                try:
+                    self.diagnostic("forwarder.payload.empty")
+                except Exception:
+                    pass
             return
 
         self.mbx.storeMsg(topic=resource, msg=pevt)

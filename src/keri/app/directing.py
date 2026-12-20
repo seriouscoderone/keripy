@@ -311,7 +311,7 @@ class Directant(doing.DoDoer):
         opts (dict): Injected options passed to the .do generator.
         doers (list): Scheduled Doer instances or generator functions."""
 
-    def __init__(self, hab, server, verifier=None, exchanger=None, doers=None, **kwa):
+    def __init__(self, hab, server, verifier=None, exchanger=None, doers=None, *, diagnostic=None, **kwa):
         """Initialize instance and extend doers with serviceDo.
 
         Parameters:
@@ -326,7 +326,13 @@ class Directant(doing.DoDoer):
             doers (list, optional): Initial list of Doer instances or generator
                 functions to schedule. serviceDo is always appended.
                 Defaults to None.
+            diagnostic (Callable[[str], object] | None): optional sink passed
+                to each Reactant this instance creates. None keeps the original
+                presentation and call shape (ADR-012 LC-DIAG).
             **kwa: Additional keyword arguments forwarded to DoDoer.__init__."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hab = hab
         self.verifier = verifier
         self.exchanger = exchanger
@@ -379,8 +385,9 @@ class Directant(doing.DoDoer):
                     continue
 
                 if ca not in self.rants:  # create Reactant and extend doers with it
+                    dkwa = {} if self.diagnostic is None else dict(diagnostic=self.diagnostic)
                     rant = Reactant(tymth=self.tymth, hab=self.hab, verifier=self.verifier,
-                                    exchanger=self.exchanger, remoter=ix)
+                                    exchanger=self.exchanger, remoter=ix, **dkwa)
                     self.rants[ca] = rant
                     # add Reactant (rant) doer to running doers
                     self.extend(doers=[rant])  # open and run rant as doer
@@ -434,7 +441,7 @@ class Reactant(doing.DoDoer):
         opts (dict): Injected options passed to the .do generator.
         doers (list): Scheduled Doer instances or generator functions."""
 
-    def __init__(self, hab, remoter, verifier=None, exchanger=None, doers=None, **kwa):
+    def __init__(self, hab, remoter, verifier=None, exchanger=None, doers=None, *, diagnostic=None, **kwa):
         """Initialize instance and extend doers with msgDo, cueDo, escrowDo.
 
         A Revery is always created and its router is registered on both
@@ -452,7 +459,13 @@ class Reactant(doing.DoDoer):
             doers (list, optional): Initial list of Doer instances or generator
                 functions to schedule. msgDo, cueDo, and escrowDo are always
                 appended. Defaults to None.
+            diagnostic (Callable[[str], object] | None): optional sink passed
+                to this instance's Tevery. None keeps the original presentation
+                and call shape (ADR-012 LC-DIAG).
             **kwa: Additional keyword arguments forwarded to DoDoer.__init__."""
+        if not (diagnostic is None or callable(diagnostic)):
+            raise TypeError("diagnostic must be callable or None")
+        self.diagnostic = diagnostic
         self.hab = hab
         self.verifier = verifier
         self.exchanger = exchanger
@@ -473,9 +486,10 @@ class Reactant(doing.DoDoer):
                              rvy=rvy)
 
         if self.verifier is not None:
+            dkwa = {} if self.diagnostic is None else dict(diagnostic=self.diagnostic)
             self.tevery = Tevery(reger=self.verifier.reger,
                                  db=self.hab.db,
-                                 local=False, rvy=rvy)
+                                 local=False, rvy=rvy, **dkwa)
             self.tevery.registerReplyRoutes(router=rvy.rtr)
         else:
             self.tevery = None
