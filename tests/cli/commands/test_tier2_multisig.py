@@ -1,12 +1,15 @@
 # -*- encoding: utf-8 -*-
 """
-W-45 / P3-T2-multisig S1 (Option B): ``kli multisig update`` and ``kli
-multisig notice`` stay legacy leaves (no sidecars, no typed operation) with
-in-place safety fixes, driven through kli.main on real scratch keystores:
-three members and an accepted three-of-three group built with
-tests.app.openMultiSig (persistent, under the scratch heads). Network
-clients (the witness messenger, the WitnessInquisitor query and the Poster)
-are replaced at the leaf's own names, so no socket is opened.
+W-45 / P3-T2-multisig S1 and W-53 / S2 (Option B): ``kli multisig update``,
+``notice``, ``incept``, ``interact`` and ``rotate`` stay legacy leaves (no
+sidecars, no typed operation) with in-place safety fixes, driven through
+kli.main on real scratch keystores: three members and an accepted
+three-of-three group built with tests.app.openMultiSig (persistent, under
+the scratch heads). The other members sign in their own keystores and the
+member keystore receives their signed events, as the /multisig handler
+would. Network clients (the witness messenger, the WitnessInquisitor query
+and the Poster) are replaced at the leaf's own names, so no socket is
+opened.
 """
 import dataclasses
 import hashlib
@@ -454,3 +457,632 @@ def test_s1_sources_have_no_print_and_return_or_members_call():
         source = inspect.getsource(importlib.import_module(f"keri.cli.commands.multisig.{leaf}")).split('"""', 2)[2]
         assert not re.search(r"print\([^)]*\)\s*\n\s*(self\.remove\([^)]*\)\s*\n\s*)?return\b", source), leaf
         assert ".members()" not in source and "input(" not in source, leaf
+
+
+# ---------------------------------------------------------------------------
+# W-53 / S2: multisig interact
+
+INTERACT = ("multisig", "interact")
+ANCHOR = ('{"i": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao", "s": "0", '
+          '"d": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao"}')
+
+
+def others_sign(data, *, kind="ixn"):
+    """The other two members sign the same group event (deterministic: same
+    prior state and data) in their own keystores; their signed messages are
+    returned for the member keystore to receive."""
+    from keri.app import habbing
+    msgs = []
+    for i in (2, 3):
+        hby = habbing.Habery(name=f"{PREFIX}_{i}", temp=False)
+        try:
+            ghab = hby.habByName(f"{PREFIX}_group{i}")
+            msgs.append(bytes(ghab.interact(data=data, framed=True)))
+        finally:
+            hby.close()
+    return msgs
+
+
+def receive(msgs, name=MEMBER):
+    """The member keystore receives the other members' signed events (as
+    the /multisig handler would), escrowed until its own signature."""
+    from keri.core import eventing, parsing
+    from keri.db.basing import Baser
+    db = Baser(name=name, temp=False, reopen=True)
+    try:
+        kvy = eventing.Kevery(db=db, lax=False, local=False)
+        for msg in msgs:
+            parsing.Parser().parse(ims=bytearray(msg), kvy=kvy)
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def ipost(monkeypatch):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.interact")
+    fake = FakePoster()
+    monkeypatch.setattr(module, "Poster", fake)
+    return fake
+
+
+def noter_reopenable(name=MEMBER):
+    from keri.app.notifying import Noter
+    Noter(name=name, temp=False, reopen=True).close()
+    return True
+
+
+def test_interact_success_requires_digest_and_accepted_kel(cli, scratch, ipost, no_input):
+    import json
+    group = build_group()
+    receive(others_sign(json.loads(f"[{ANCHOR}]")))
+    rc, out, err = cli(*INTERACT, "--name", MEMBER, "--alias", GROUP, "--data", ANCHOR)
+    assert rc == 0, err
+    said = db_read(lambda db: db.kels.getLast(keys=group.pre, on=1))
+    from keri.core import Number
+    digest = db_read(lambda db: db.cgms.get(keys=(group.pre, Number(sn=1).qb64)))
+    assert said is not None and digest.qb64 == said
+    assert sorted({s["dest"] for s in ipost.sent}) == sorted(group.others)
+    assert all(s["serder"].ked["r"] == "/multisig/ixn" for s in ipost.sent)
+    assert reopenable() and noter_reopenable()
+
+
+@pytest.mark.parametrize("case,rc_,code_", [("alias", 3, "ALIAS_NOT_FOUND"), ("member", 2, "NOT_A_GROUP"),
+                                            ("aids", 2, "INVALID_ARGUMENT"), ("json", 2, "CONFIG_INVALID"),
+                                            ("seal", 2, "INVALID_ARGUMENT")])
+def test_interact_readonly_checks_refuse_before_writable_setup(cli, scratch, monkeypatch, ipost, no_input,
+                                                               case, rc_, code_):
+    """Legacy signed and stored an interaction in a single-sig identifier's
+    KEL for a non-group alias and only then failed (advisor W-53/X1). A
+    malformed seal is refused by the dry-built event, as GroupHab.interact
+    would refuse it, but before any store opens."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.interact")
+    build_group()
+    before = stores(scratch)
+    poison_writable(monkeypatch, module)
+    alias = {"alias": "nobody", "member": MEMBER}.get(case, GROUP)
+    more = ("--aids", "nope") if case == "aids" else ()
+    data = {"json": "{not json", "seal": '{"i": "Eshort", "s": "0", "d": "Eshort"}'}.get(case, ANCHOR)
+    rc, out, err = cli(*INTERACT, "--name", MEMBER, "--alias", alias, "--data", data, *more)
+    assert (rc, err_code(err), out) == (rc_, code_, ""), err
+    assert stores(scratch) == before and ipost.sent == []
+
+
+def test_interact_non_signing_member_is_refused_before_writable_setup(cli, scratch, monkeypatch, ipost, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.interact")
+    build_group()
+    poison_writable(monkeypatch, module)
+
+    class Nobody:
+        def fetchLatestContribTo(self, verfers, sn=None):
+            return None
+    from keri.cli.services import identifiers
+    real = identifiers.current_kever
+    monkeypatch.setattr(identifiers, "current_kever",
+                        lambda db, pre: Nobody() if pre != db.names.get(keys=("", GROUP)) else real(db, pre))
+    rc, out, err = cli(*INTERACT, "--name", MEMBER, "--alias", GROUP, "--data", ANCHOR)
+    assert (rc, err_code(err)) == (2, "NOT_A_SIGNING_MEMBER"), err
+    assert ipost.sent == []
+
+
+def test_interact_unsigned_by_others_times_out_and_reports_what_is_stored(cli, scratch, ipost, no_input):
+    group = build_group()
+    rc, out, err = cli("--timeout", "3", *INTERACT, "--name", MEMBER, "--alias", GROUP, "--data", ANCHOR)
+    assert (rc, err_code(err)) == (7, "OPERATION_TIMEOUT"), err
+    assert "stored locally but the group key event log has not accepted it" in err
+    assert "signs a new interaction event" in err and "continue" not in err
+    assert db_read(lambda db: db.kels.getLast(keys=group.pre, on=1)) is None
+    assert reopenable() and noter_reopenable()
+
+
+def test_interact_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.interact")
+    build_group()
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    monkeypatch.setattr(module, "Counselor", boom)
+    rc, out, err = cli(*INTERACT, "--name", MEMBER, "--alias", GROUP, "--data", ANCHOR)
+    assert rc == 1 and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable() and noter_reopenable()
+
+
+# ---------------------------------------------------------------------------
+# W-53 / S2: multisig rotate
+
+ROTATE = ("multisig", "rotate")
+
+
+def open_store(i):
+    from keri.app import habbing
+    return habbing.Habery(name=f"{PREFIX}_{i}", temp=False)
+
+
+def deliver(msgs, to):
+    """Each keystore in ``to`` receives the signed events in ``msgs``."""
+    for i in to:
+        receive(msgs, name=f"{PREFIX}_{i}")
+
+
+def member_event(i, how):
+    """Member ``i`` signs one event of its own identifier in its keystore
+    (``how(hab)``), and the other keystores receive it."""
+    hby = open_store(i)
+    try:
+        msg = bytes(how(hby.habByName(f"{PREFIX}_{i}")))
+    finally:
+        hby.close()
+    deliver([msg], [j for j in (1, 2, 3) if j != i])
+    return msg
+
+
+def rotate_members():
+    for i in (1, 2, 3):
+        member_event(i, lambda hab: hab.rotate(framed=True))
+
+
+def others_rotate(group):
+    """The other members sign the group rotation the command will build
+    (stored members, latest keys, default thresholds)."""
+    msgs = []
+    for i in (2, 3):
+        hby = open_store(i)
+        try:
+            ghab = hby.habByName(f"{PREFIX}_group{i}")
+            merfers = [hby.kevers[m].verfers[0] for m in ghab.smids]
+            migers = [hby.kevers[m].ndigers[0] for m in ghab.smids]
+            msgs.append(bytes(ghab.rotate(verfers=merfers, digers=migers, framed=True)))
+        finally:
+            hby.close()
+    return msgs
+
+
+@pytest.fixture
+def rpost(monkeypatch):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.rotate")
+    fake = FakePoster()
+    monkeypatch.setattr(module, "Poster", fake)
+    return fake
+
+
+def keeper_rows(name=MEMBER):
+    """Every row of every sub-database of the member's Keeper."""
+    from keri.app.keeping import Keeper
+    ks = Keeper(name=name, temp=False, reopen=True)
+    try:
+        out = {}
+        with ks.env.begin() as txn:
+            for attr, sub in vars(ks).items():
+                if hasattr(sub, "sdb"):
+                    out[attr] = sorted(txn.cursor(sub.sdb).iternext())
+        assert out.get("pris") is not None
+        return out
+    finally:
+        ks.close()
+
+
+def test_rotate_success_needs_digest_and_kel_and_leaves_the_keeper(cli, scratch, rpost, no_input):
+    group = build_group()
+    rotate_members()
+    receive(others_rotate(group))
+    keeper = keeper_rows()
+    rc, out, err = cli(*ROTATE, "--name", MEMBER, "--alias", GROUP)
+    assert rc == 0, err
+    assert "warning" not in err
+    from keri.core import Number
+    said = db_read(lambda db: db.kels.getLast(keys=group.pre, on=1))
+    digest = db_read(lambda db: db.cgms.get(keys=(group.pre, Number(sn=1).qb64)))
+    assert said is not None and digest.qb64 == said
+    assert sorted({s["dest"] for s in rpost.sent}) == sorted(group.others)
+    assert all(s["serder"].ked["r"] == "/multisig/rot" for s in rpost.sent)
+    assert keeper_rows() == keeper                   # group rotation never changes the Keeper (advisor D4)
+    assert reopenable() and noter_reopenable()
+
+
+@pytest.mark.parametrize("more", [("--smids", "nope"), ("--smids", "{m}:x"), ("--smids", "{m}:-1"),
+                                  ("--rmids", "{m}:1:2"), ("--witnesses", "nope"),
+                                  ("--witnesses", "{w}", "--witness-cut", "{w}")])
+def test_rotate_invalid_arguments_refuse_before_any_store(cli, scratch, rpost, no_input, more):
+    group = build_group()
+    before = stores(scratch)
+    wit = a_witness()
+    more = [m.format(m=group.member, w=wit) for m in more]
+    rc, out, err = cli(*ROTATE, "--name", MEMBER, "--alias", GROUP, *more)
+    assert (rc, err_code(err), out) == (2, "INVALID_ARGUMENT", ""), err
+    assert stores(scratch) == before and rpost.sent == []
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("unknown", 3, "MEMBER_NOT_FOUND"), ("no-event", 3, "EVENT_NOT_FOUND"),
+    ("local-excluded", 2, "NOT_A_SIGNING_MEMBER"), ("not-rotated", 5, "PRIOR_NEXT_UNSATISFIED"),
+    ("non-group", 2, "NOT_A_GROUP"), ("ixn", 2, "NOT_ESTABLISHMENT"), ("abandoned", 2, "MEMBER_ABANDONED"),
+    ("multi-key", 2, "UNSUPPORTED_MEMBER"), ("stale", 5, "STALE_MEMBERSHIP")])
+def test_rotate_readonly_resolution_refuses_before_writable_setup(cli, scratch, monkeypatch, rpost, no_input,
+                                                                  case, rc_, code_):
+    """Legacy raised these inside the doer after the writable open (or, for
+    an unrotated member set, after setup); a multi-key member was silently
+    truncated to its first key."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.rotate")
+    group = build_group()
+    m1, (m2, m3) = group.member, group.others
+    alias, more = GROUP, ()
+    if case != "not-rotated":
+        if case == "ixn":
+            member_event(2, lambda hab: hab.interact(framed=True))
+        if case == "abandoned":
+            member_event(2, lambda hab: hab.rotate(ncount=0, nsith="0", framed=True))
+        else:
+            rotate_members()
+    if case == "unknown":
+        more = ("--smids", m1, "--smids", a_witness())
+    elif case == "no-event":
+        more = ("--smids", m1, "--smids", f"{m2}:9", "--smids", m3)
+    elif case == "local-excluded":
+        more = ("--smids", m2, "--smids", m3)
+    elif case == "non-group":
+        alias = MEMBER
+    elif case == "ixn":
+        more = ("--smids", m1, "--smids", f"{m2}:1", "--smids", m3)
+    elif case == "abandoned":
+        more = ("--smids", m1, "--smids", m2, "--smids", m3, "--rmids", m1, "--rmids", m2)
+    elif case == "multi-key":
+        hby = open_store(1)
+        try:
+            multi = hby.makeHab(name="multi", icount=2, isith="2", ncount=2, nsith="2", transferable=True).pre
+        finally:
+            hby.close()
+        more = ("--smids", m1, "--smids", multi)
+    elif case == "stale":
+        import dataclasses as dc
+        hby = open_store(1)
+        try:
+            habord = hby.db.habs.get(keys=group.pre)
+            hby.db.habs.pin(keys=group.pre, val=dc.replace(habord, smids=[m1, m2]))
+        finally:
+            hby.close()
+    before = stores(scratch)
+    poison_writable(monkeypatch, module)
+    rc, out, err = cli(*ROTATE, "--name", MEMBER, "--alias", alias, *more)
+    assert (rc, err_code(err), out) == (rc_, code_, ""), err
+    assert stores(scratch) == before and rpost.sent == []
+
+
+def test_rotate_membership_change_warns_and_times_out_with_what_is_stored(cli, scratch, rpost, no_input):
+    group = build_group()
+    rotate_members()
+    m1, (m2, m3) = group.member, group.others
+    rc, out, err = cli("--timeout", "3", *ROTATE, "--name", MEMBER, "--alias", GROUP,
+                       "--smids", m2, "--smids", m1, "--smids", m3)
+    from keri.cli.commands.multisig.rotate import MEMBERSHIP_WARNING
+    assert MEMBERSHIP_WARNING in err
+    assert (rc, err_code(err)) == (7, "OPERATION_TIMEOUT"), err
+    assert "rotation event" in err and "signs a new rotation event" in err and "continue" not in err
+    assert db_read(lambda db: db.kels.getLast(keys=group.pre, on=1)) is None
+    assert reopenable() and noter_reopenable()
+
+
+def test_rotate_state_changed_after_the_check_signs_nothing(cli, scratch, monkeypatch, rpost, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.rotate")
+    group = build_group()
+    rotate_members()
+    real, calls = module.resolve, []
+
+    def drifting(db, pre, kever, request):
+        plan = real(db, pre, kever, request)
+        calls.append(plan)
+        if len(calls) == 2:
+            plan.said = "Echanged"
+        return plan
+    monkeypatch.setattr(module, "resolve", drifting)
+    before = db_read(lambda db: len(list(db.evts.getTopItemIter())))
+    rc, out, err = cli(*ROTATE, "--name", MEMBER, "--alias", GROUP)
+    assert (rc, err_code(err)) == (5, "STATE_CHANGED"), err
+    assert db_read(lambda db: len(list(db.evts.getTopItemIter()))) == before and rpost.sent == []
+    assert reopenable() and noter_reopenable()
+
+
+def test_rotate_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.rotate")
+    build_group()
+    rotate_members()
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    monkeypatch.setattr(module, "Counselor", boom)
+    rc, out, err = cli(*ROTATE, "--name", MEMBER, "--alias", GROUP)
+    assert rc == 1 and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable() and noter_reopenable()
+
+
+# ---------------------------------------------------------------------------
+# W-53 / S2: multisig incept
+
+INCEPT = ("multisig", "incept")
+NEW_GROUP = "fresh"
+
+
+def build_members():
+    """Three member keystores (ms_1..3) that know each other's identifiers
+    and hold no group. Returns the member prefixes in order."""
+    from keri.app import habbing
+    from keri.core import eventing, parsing
+    with (habbing.openHab(name=f"{PREFIX}_1", salt=b'0123456789abcdef', transferable=True, temp=False) as (h1, a1),
+          habbing.openHab(name=f"{PREFIX}_2", salt=b'0123456789abcdef', transferable=True, temp=False) as (h2, a2),
+          habbing.openHab(name=f"{PREFIX}_3", salt=b'0123456789abcdef', transferable=True, temp=False) as (h3, a3)):
+        habs = [a1, a2, a3]
+        for src in habs:
+            icp = src.msgOwnEvent(sn=0, framed=True)
+            for dst in habs:
+                if dst is not src:
+                    parsing.Parser().parse(ims=bytearray(icp), kvy=eventing.Kevery(db=dst.db, lax=True, local=False))
+        return [a.pre for a in habs]
+
+
+def options(mids, **more):
+    return dict(aids=list(mids), isith="3", nsith="3", toad=0, wits=[], **more)
+
+
+def write_options(scratch, opts, name="opts.json"):
+    import json
+    path = os.path.join(scratch.primary, name)
+    with open(path, "w") as f:
+        f.write(opts if isinstance(opts, str) else json.dumps(opts))
+    return path
+
+
+def others_incept(mids, opts):
+    """The other members make the same group (deterministic prefix) in their
+    keystores; their signed inception events are returned."""
+    msgs = []
+    for i in (2, 3):
+        hby = open_store(i)
+        try:
+            hab = hby.habByName(f"{PREFIX}_{i}")
+            inits = {k: v for k, v in opts.items() if k not in ("aids", "rmids")}
+            ghab = hby.makeGroupHab(group=f"{PREFIX}_group{i}", mhab=hab, smids=list(mids), **inits)
+            msgs.append(bytes(ghab.msgOwnInception(allowPartiallySigned=True, framed=True)))
+        finally:
+            hby.close()
+    return msgs
+
+
+@pytest.fixture
+def cpost(monkeypatch):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.incept")
+    fake = FakePoster()
+    monkeypatch.setattr(module, "Poster", fake)
+    return fake
+
+
+def incept_argv(path, group=NEW_GROUP, *more, alias=MEMBER):
+    return (*INCEPT, "--name", MEMBER, "--alias", alias, "--group", group, "--file", path, *more)
+
+
+def group_pre(group=NEW_GROUP, ns=""):
+    return db_read(lambda db: db.names.get(keys=(ns, group)))
+
+
+@pytest.mark.parametrize("explicit", [{}, {"code": "E", "transferable": True, "ns": None}])
+def test_incept_new_group_completes_on_digest_and_kel(cli, scratch, cpost, no_input, explicit):
+    """Explicit default options keep working (architect W-53/Q6)."""
+    mids = build_members()
+    opts = options(mids, **explicit)
+    receive(others_incept(mids, options(mids)))
+    rc, out, err = cli(*incept_argv(write_options(scratch, opts)))
+    assert rc == 0, err
+    pre = group_pre()
+    from keri.core import Number
+    assert db_read(lambda db: db.kels.getLast(keys=pre, on=0)) == pre
+    assert db_read(lambda db: db.cgms.get(keys=(pre, Number(sn=0).qb64))).qb64 == pre
+    assert sorted({s["dest"] for s in cpost.sent}) == sorted(mids[1:])
+    assert all(s["serder"].ked["r"] == "/multisig/icp" for s in cpost.sent)
+    assert "warning" not in err
+    assert reopenable() and noter_reopenable()
+
+
+@pytest.mark.parametrize("content,rc_,code_", [
+    (None, 3, "CONFIG_NOT_FOUND"), ("{not json", 2, "CONFIG_INVALID"), ("[1, 2]", 2, "CONFIG_INVALID"),
+    ('{"version": [3, 0]}', 2, "CONFIG_INVALID"), ('{"version": [1]}', 2, "CONFIG_INVALID")])
+def test_incept_file_is_refused_before_any_store(cli, scratch, cpost, no_input, content, rc_, code_):
+    """Legacy printed and called sys.exit(-1) for a missing or invalid file."""
+    build_members()
+    before = stores(scratch)
+    path = os.path.join(scratch.primary, "missing.json") if content is None else write_options(scratch, content)
+    rc, out, err = cli(*incept_argv(path))
+    assert (rc, err_code(err), out) == (rc_, code_, ""), err
+    assert stores(scratch) == before and cpost.sent == []
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("unknown-field", 2, "INVALID_ARGUMENT"), ("merfers", 2, "INVALID_ARGUMENT"), ("no-aids", 2, "INVALID_ARGUMENT"),
+    ("repeat", 2, "INVALID_ARGUMENT"), ("local-missing", 2, "NOT_A_SIGNING_MEMBER"),
+    ("unknown-member", 3, "MEMBER_NOT_FOUND"), ("threshold", 2, "INVALID_ARGUMENT"),
+    ("non-transferable", 2, "INVALID_ARGUMENT"), ("prefix-code", 2, "UNSUPPORTED_OPTION"),
+    ("delegator-unknown", 3, "DELEGATOR_NOT_FOUND"),
+    ("delegator-malformed", 2, "INVALID_ARGUMENT"), ("not-single", 2, "NOT_A_SINGLE_SIG"),
+    ("same-group", 5, "GROUP_EXISTS"), ("alias", 3, "ALIAS_NOT_FOUND")])
+def test_incept_new_group_refusals_before_writable_setup(cli, scratch, monkeypatch, cpost, no_input,
+                                                         case, rc_, code_):
+    """Legacy raised these after the writable open; a local member missing
+    from aids failed after the group was stored, and the same members and
+    options under a new alias stored the group a second time (advisor
+    W-53/D1, D6)."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.incept")
+    if case in ("not-single", "same-group"):
+        group = build_group()
+        mids = [group.member, *group.others]
+    else:
+        mids = build_members()
+    opts, alias = options(mids), MEMBER
+    if case == "unknown-field":
+        opts["colour"] = "blue"
+    elif case == "merfers":
+        opts["merfers"] = []
+    elif case == "no-aids":
+        del opts["aids"]
+    elif case == "repeat":
+        opts["aids"] = [mids[0], mids[0], mids[1]]
+    elif case == "local-missing":
+        opts["aids"], opts["rmids"] = mids[1:], mids
+        opts["isith"] = opts["nsith"] = "2"
+    elif case == "unknown-member":
+        opts["aids"] = [mids[0], mids[1], a_witness()]
+    elif case == "threshold":
+        opts["isith"] = "9"
+    elif case == "non-transferable":
+        opts["transferable"] = False
+    elif case == "prefix-code":
+        from keri.core.coring import MtrDex
+        opts["code"] = MtrDex.Blake2b_256
+    elif case == "delegator-unknown":
+        from keri.core import Diger
+        opts["delpre"] = Diger(ser=b"nobody").qb64
+    elif case == "delegator-malformed":
+        opts["delpre"] = "nope"
+    elif case == "not-single":
+        alias = GROUP
+    elif case == "alias":
+        alias = "nobody"
+    before = stores(scratch)
+    poison_writable(monkeypatch, module)
+    rc, out, err = cli(*incept_argv(write_options(scratch, opts), alias=alias))
+    assert (rc, err_code(err), out) == (rc_, code_, ""), err
+    assert stores(scratch) == before and cpost.sent == []
+
+
+@pytest.mark.parametrize("wait", [None, "10"])
+def test_incept_existing_complete_group_waits_on_what_is_stored(cli, scratch, cpost, no_input, wait):
+    """The existing-group branch keeps legacy behaviour: the file's fields
+    are not used ({} is fine). --wait is still unused; when given, even as
+    the old default, a fixed warning says so."""
+    from keri.core import Diger, Number
+    from keri.cli.commands.multisig.incept import WAIT_WARNING
+    group = build_group()
+    hby = open_store(1)
+    try:
+        hby.db.cgms.put(keys=(group.pre, Number(sn=0).qb64), val=Diger(qb64=group.pre))
+    finally:
+        hby.close()
+    more = () if wait is None else ("--wait", wait)
+    rc, out, err = cli(*incept_argv(write_options(scratch, {}), GROUP, *more))
+    assert rc == 0, err
+    assert (WAIT_WARNING in err) == (wait is not None)
+    assert group.pre in out and cpost.sent == []
+
+
+def test_incept_existing_group_in_progress_resumes_from_its_escrow(cli, scratch, cpost, no_input):
+    """An escrowed sn 0 inception for exactly this prefix and digest is a
+    progress path: the Counselor's escrow pass completes it; nothing is
+    signed or sent again."""
+    from keri.core import Diger, Number
+    group = build_group()
+    hby = open_store(1)
+    try:
+        hby.db.gpse.add(keys=(group.pre,), val=(Number(sn=0), Diger(qb64=group.pre)))
+        before = len(list(hby.db.evts.getTopItemIter()))
+    finally:
+        hby.close()
+    rc, out, err = cli(*incept_argv(write_options(scratch, {}), GROUP))
+    assert rc == 0, err
+    assert db_read(lambda db: db.cgms.get(keys=(group.pre, Number(sn=0).qb64))).qb64 == group.pre
+    assert db_read(lambda db: len(list(db.evts.getTopItemIter()))) == before and cpost.sent == []
+    assert reopenable() and noter_reopenable()
+
+
+@pytest.mark.parametrize("case,rc_,code_", [("no-progress", 5, "NOT_RESUMABLE"), ("other-digest", 5, "KEL_CONFLICT"),
+                                            ("not-a-group", 2, "NOT_A_GROUP"), ("stalled", 5, "STALLED"),
+                                            ("unrelated-row", 5, "NOT_RESUMABLE")])
+def test_incept_existing_group_refusals_before_writable_setup(cli, scratch, monkeypatch, cpost, no_input,
+                                                              case, rc_, code_):
+    """Legacy waited for ever on an existing group with no way to progress."""
+    import importlib
+    from keri.core import Diger, Number
+    module = importlib.import_module("keri.cli.commands.multisig.incept")
+    group = build_group()
+    hby = open_store(1)
+    try:
+        if case == "other-digest":
+            hby.db.cgms.put(keys=(group.pre, Number(sn=0).qb64), val=Diger(ser=b"other"))
+        elif case == "stalled":
+            hby.db.gpwe.add(keys=(group.pre,), val=(Number(sn=0), Diger(qb64=group.pre)))
+            monkeypatch.setattr(module, "_elected_stall", lambda db, pre, habord: True)
+        elif case == "unrelated-row":
+            hby.db.gpse.add(keys=(group.pre,), val=(Number(sn=1), Diger(ser=b"other")))
+    finally:
+        hby.close()
+    before = stores(scratch)
+    poison_writable(monkeypatch, module)
+    target = MEMBER if case == "not-a-group" else GROUP
+    rc, out, err = cli(*incept_argv(write_options(scratch, {}), target))
+    assert (rc, err_code(err), out) == (rc_, code_, ""), err
+    assert stores(scratch) == before and cpost.sent == []
+
+
+def test_incept_namespaced_group_rerun_finds_it_in_its_namespace(cli, scratch, cpost, no_input):
+    """Legacy looked the group up without its namespace on a rerun and so
+    incepted it again; the lookup now uses the file's ns."""
+    mids = build_members()
+    opts = options(mids, ns="team")
+    receive(others_incept(mids, options(mids)))
+    path = write_options(scratch, opts)
+    rc, out, err = cli(*incept_argv(path))
+    assert rc == 0, err
+    pre = group_pre(ns="team")
+    rows = db_read(lambda db: (len(list(db.habs.getTopItemIter())), len(list(db.names.getTopItemIter()))))
+    rc, out, err = cli(*incept_argv(path))
+    assert rc == 0, err
+    assert pre in out and len(cpost.sent) == 2           # the rerun sent nothing
+    assert db_read(lambda db: (len(list(db.habs.getTopItemIter())), len(list(db.names.getTopItemIter())))) == rows
+
+
+def test_incept_unsigned_by_others_times_out_and_reports_what_is_stored(cli, scratch, cpost, no_input):
+    mids = build_members()
+    rc, out, err = cli("--timeout", "3", *incept_argv(write_options(scratch, options(mids))))
+    assert (rc, err_code(err)) == (7, "OPERATION_TIMEOUT"), err
+    assert "stored locally but the group key event log has not accepted it" in err
+    assert "does not send the proposal to the other members again" in err and "continue" not in err
+    assert reopenable() and noter_reopenable()
+
+
+def test_incept_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.incept")
+    mids = build_members()
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    monkeypatch.setattr(module, "Counselor", boom)
+    rc, out, err = cli(*incept_argv(write_options(scratch, options(mids))))
+    assert rc == 1 and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable() and noter_reopenable()
+
+
+# ---------------------------------------------------------------------------
+# W-53 / S2: catalog and sources
+
+def test_s2_leaves_stay_legacy_without_sidecars():
+    from keri.cli.common import catalog
+    root = os.path.join(os.path.dirname(catalog.__file__), "..", "commands", "multisig")
+    for leaf in ("incept", "interact", "rotate"):
+        assert catalog.describe(("multisig", leaf))["status"] == "legacy", leaf
+        assert not os.path.exists(os.path.join(root, f"{leaf}.spec.json")), leaf
+
+
+def test_s2_sources_have_no_print_and_return_exit_or_prompt():
+    import importlib
+    import inspect
+    import re
+    for leaf in ("incept", "interact", "rotate"):
+        source = inspect.getsource(importlib.import_module(f"keri.cli.commands.multisig.{leaf}")).split('"""', 2)[2]
+        assert not re.search(r"print\([^)]*\)\s*\n\s*(self\.remove\([^)]*\)\s*\n\s*)?return\b", source), leaf
+        assert "sys.exit" not in source and "input(" not in source, leaf
+        assert "ConfigurationError" not in source, leaf
