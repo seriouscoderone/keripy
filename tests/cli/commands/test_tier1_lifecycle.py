@@ -783,7 +783,9 @@ def test_w29_upgrades_exactly_the_three_lifecycle_leaves_and_keeps_the_others_le
         d = catalog.describe(path)
         assert d["status"] == "upgraded" and set(d["features"]) == {"--dry-run", "--confirm-token", "--yes"}
         assert d["effects"] == ["read", "local-write", "kel-irreversible", "network-coord"]
-    for path in (("init",), ("witness", "submit"), ("oobi", "resolve"), ("passcode", "set"),
+    init = catalog.describe(("init",))           # W-60 upgrades init on its own (W-58 D-INIT-FRESH-PATH)
+    assert init["status"] == "upgraded" and set(init["features"]) == {"--dry-run", "--confirm-token", "--yes"}
+    for path in (("witness", "submit"), ("oobi", "resolve"), ("passcode", "set"),
                  ("passcode", "remove"), ("rollback",)):
         assert catalog.describe(path)["status"] == "legacy", path
 

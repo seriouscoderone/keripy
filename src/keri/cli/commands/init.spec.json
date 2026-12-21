@@ -1,0 +1,329 @@
+{
+ "contract_version": "1",
+ "command": "kli init",
+ "path": [
+  "init"
+ ],
+ "status": "upgraded",
+ "summary": "Create or open a keystore, its database and its credential store at one exact shared root. Public local persistent initialization runs typed with --dry-run, --confirm-token and --yes; temporary, protocol 1.0, --salt, --seed and OOBI-configured modes run in human mode only. Configured OOBI and well-known goals are awaited within --timeout; the OOBI resolver processes the keystore's whole pending OOBI queue.",
+ "mutability": "network-coord",
+ "effects": [
+  "read",
+  "local-write",
+  "kel-irreversible",
+  "network-coord"
+ ],
+ "input_schema": {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+   "name": {
+    "type": "string",
+    "minLength": 1,
+    "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+   },
+   "base": {
+    "type": "string",
+    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+   },
+   "passcode": {
+    "type": "string",
+    "writeOnly": true
+   },
+   "temp": {
+    "type": "string",
+    "pattern": "^([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee])$"
+   },
+   "salt": {
+    "type": "string",
+    "writeOnly": true
+   },
+   "config_dir": {
+    "type": "string",
+    "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+   },
+   "config_file": {
+    "type": "string",
+    "minLength": 1,
+    "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+   },
+   "nopasscode": {
+    "type": "boolean"
+   },
+   "aeid": {
+    "type": "string",
+    "pattern": "^[A-Za-z0-9_-]*$"
+   },
+   "seed": {
+    "type": "string",
+    "writeOnly": true
+   },
+   "version": {
+    "type": "string",
+    "enum": [
+     "1.0",
+     "2.0"
+    ]
+   },
+   "dry_run": {
+    "type": "boolean"
+   },
+   "confirm_token": {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 128
+   },
+   "yes": {
+    "type": "boolean"
+   }
+  }
+ },
+ "parameters": [
+  {
+   "name": "name",
+   "flags": [
+    "--name",
+    "-n"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": [
+    "KLI_KEYSTORE_NAME"
+   ]
+  },
+  {
+   "name": "base",
+   "flags": [
+    "--base",
+    "-b"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": [
+    "KLI_KEYSTORE_BASE"
+   ]
+  },
+  {
+   "name": "passcode",
+   "flags": [
+    "--passcode",
+    "-p"
+   ],
+   "arity": "1",
+   "secret": true,
+   "env": [
+    "KLI_KEYSTORE_PASSCODE"
+   ]
+  },
+  {
+   "name": "temp",
+   "flags": [
+    "--temp",
+    "-t"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "salt",
+   "flags": [
+    "--salt",
+    "-s"
+   ],
+   "arity": "1",
+   "secret": true,
+   "env": []
+  },
+  {
+   "name": "config_dir",
+   "flags": [
+    "--config-dir",
+    "-c"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "config_file",
+   "flags": [
+    "--config-file"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "nopasscode",
+   "flags": [
+    "--nopasscode"
+   ],
+   "arity": "0",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "aeid",
+   "flags": [
+    "--aeid",
+    "-a"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "seed",
+   "flags": [
+    "--seed",
+    "-e"
+   ],
+   "arity": "1",
+   "secret": true,
+   "env": []
+  },
+  {
+   "name": "version",
+   "flags": [
+    "--version"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "dry_run",
+   "flags": [
+    "--dry-run"
+   ],
+   "arity": "0",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "confirm_token",
+   "flags": [
+    "--confirm-token"
+   ],
+   "arity": "1",
+   "secret": false,
+   "env": []
+  },
+  {
+   "name": "yes",
+   "flags": [
+    "--yes"
+   ],
+   "arity": "0",
+   "secret": false,
+   "env": []
+  }
+ ],
+ "result_schema": {
+  "oneOf": [
+   {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "base",
+     "temporary",
+     "encrypted",
+     "stores",
+     "resolved",
+     "authenticated"
+    ],
+    "properties": {
+     "name": {
+      "type": "string"
+     },
+     "base": {
+      "type": "string"
+     },
+     "temporary": {
+      "type": "boolean"
+     },
+     "encrypted": {
+      "type": "boolean"
+     },
+     "stores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "ks",
+       "db",
+       "reg"
+      ],
+      "properties": {
+       "ks": {
+        "enum": [
+         "created",
+         "opened"
+        ]
+       },
+       "db": {
+        "enum": [
+         "created",
+         "opened"
+        ]
+       },
+       "reg": {
+        "enum": [
+         "created",
+         "opened"
+        ]
+       }
+      }
+     },
+     "resolved": {
+      "type": "integer",
+      "minimum": 0
+     },
+     "authenticated": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   },
+   {
+    "$ref": "urn:keri:kli:preview:1"
+   }
+  ]
+ },
+ "item_schema": null,
+ "formats": [
+  "human",
+  "json"
+ ],
+ "features": [
+  "--dry-run",
+  "--confirm-token",
+  "--yes"
+ ],
+ "exit_codes": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  130
+ ],
+ "protocol_versions": {
+  "reads": [
+   "1.0",
+   "2.0"
+  ],
+  "emits": [
+   "1.0",
+   "2.0"
+  ]
+ }
+}
