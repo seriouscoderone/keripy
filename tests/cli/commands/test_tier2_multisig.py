@@ -1604,3 +1604,1090 @@ def test_s1b_continue_stays_legacy_without_sidecar():
                       "every stored partially signed exchange message", "sends one query for the delegator's",
                       "nothing is retried or re-sent", "a mismatch is not detected and ends in a timeout"):
         assert disclosed in doc
+
+
+# ===========================================================================
+# W-54 / P3-T2-multisig S3 (Option B): kli multisig join stays a legacy leaf
+# (no sidecar) with in-place safety fixes under human #2963 (J-D1-A..J-D4-A).
+# Proposals are real /multisig exn messages built by another member's
+# keystore and delivered to the member's notices as the /multisig handler
+# does (Exchanger + Multiplexor + Notifier).
+# ===========================================================================
+
+JOIN = ("multisig", "join")
+
+
+def join_module():
+    import importlib
+    return importlib.import_module("keri.cli.commands.multisig.join")
+
+
+class JoinPoster(FakePoster):
+    """FakePoster with the Poster's ``sent(said)`` check over its cues."""
+
+    def __call__(self, hby, **kwa):
+        doer = super().__call__(hby, **kwa)
+
+        def sent(said):
+            return any(cue.get("said") == said for cue in doer.cues)
+        doer.sent = sent
+        return doer
+
+
+@pytest.fixture
+def jpost(monkeypatch):
+    fake = JoinPoster()
+    monkeypatch.setattr(join_module(), "Poster", fake)
+    return fake
+
+
+def deliver_proposal(msg, name=MEMBER):
+    """The member keystore receives a signed /multisig exn as its mailbox
+    handler would: verified by the Exchanger, routed by the Multiplexor, and
+    noted for the controller. Returns the notes' routes and exn SAIDs."""
+    from keri.app import habbing
+    from keri.app.grouping import loadHandlers
+    from keri.app.notifying import Notifier
+    from keri.app import Multiplexor
+    from keri.core import parsing, serdering
+    from keri.peer import exchanging
+    version = serdering.SerderKERI(raw=bytes(msg)).pvrsn       # the exn's attachments use its genus
+    hby = habbing.Habery(name=name, temp=False)
+    notifier = Notifier(hby=hby)
+    try:
+        mux = Multiplexor(hby=hby, notifier=notifier)
+        exc = exchanging.Exchanger(hby=hby, handlers=[])
+        loadHandlers(exc=exc, mux=mux)
+        parsing.Parser(version=version).parse(ims=bytearray(msg), exc=exc, kvy=hby.kvy)
+        return [(n.attrs["r"], n.attrs["d"]) for _, n in notifier.noter.notes.getTopItemIter()]
+    finally:
+        notifier.noter.close()
+        hby.close()
+
+
+def notes(name=MEMBER):
+    from keri.app.notifying import Noter
+    noter = Noter(name=name, temp=False, reopen=True)
+    try:
+        return [(n.attrs["r"], n.attrs["d"]) for _, n in noter.notes.getTopItemIter()]
+    finally:
+        noter.close()
+
+
+def propose_interact(data, *, by=2, signed=None):
+    """Member ``by`` proposes the group interaction ``data``: its own signed
+    ixn (``signed`` overrides it) embedded in a /multisig/ixn exn it signs."""
+    from keri.app.grouping import multisigInteractExn
+    from keri.kering import Vrsn_1_0
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        ixn = signed if signed is not None else bytes(ghab.interact(data=data, framed=True))
+        exn, ims = multisigInteractExn(ghab, aids=ghab.smids, ixn=ixn, version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(ims), exn.said
+    finally:
+        hby.close()
+
+
+def join_argv(*more, name=MEMBER):
+    return (*JOIN, "--name", name, *more)
+
+
+def join_stores_reopenable(name=MEMBER):
+    from keri.app.notifying import Noter
+    from keri.vdr.eventing import Reger
+    reopenable(name)
+    Noter(name=name, temp=False, reopen=True).close()
+    Reger(name=name, temp=False, reopen=True).close()
+    return True
+
+
+def group_kel(name=MEMBER):
+    def read(db):
+        pre = db.names.get(keys=("", GROUP))
+        return [dig for _, _, dig in db.kels.getAllItemIter(keys=pre)] if hasattr(db.kels, "getAllItemIter") else None
+    return db_read(read, name)
+
+
+def test_join_interaction_auto_signs_the_exact_proposal_and_completes(cli, scratch, jpost, no_input):
+    """--auto joins an existing group's interaction from a current member:
+    the event signed is the proposal (same SAID), completion is the
+    group's digest plus the KEL row, and the notice is removed."""
+    build_group()
+    data = [{"i": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao", "s": "0",
+             "d": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao"}]
+    signed = others_sign(data)
+    msg, exn_said = propose_interact(data, signed=signed[0])
+    assert deliver_proposal(msg) == [("/multisig/ixn", exn_said)]
+    receive(signed)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 0, err
+    assert "Group Multisig Interaction" in out
+    assert notes() == []
+    assert join_stores_reopenable()
+
+
+IXN_DATA = [{"i": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao", "s": "0",
+             "d": "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao"}]
+
+
+def outsider(name="ms_x"):
+    """An identifier that is not a group member, whose KEL the member
+    keystore knows (so its exn messages authenticate)."""
+    from keri.app import habbing
+    with habbing.openHab(name=name, salt=b'abcdef0123456789', transferable=True, temp=False) as (hby, hab):
+        icp = bytes(hab.msgOwnEvent(sn=0, framed=True))
+    receive([icp])
+    return name
+
+
+def propose_as(name, alias, gid, smids, ixn):
+    """``alias`` in keystore ``name`` sends a /multisig/ixn proposal for
+    group ``gid`` (a sender the Multiplexor accepts: it checks only that the
+    group is local)."""
+    import types
+    from keri.app import habbing
+    from keri.app.grouping import multisigInteractExn
+    from keri.kering import Vrsn_1_0
+    hby = habbing.Habery(name=name, temp=False)
+    try:
+        fake = types.SimpleNamespace(pre=gid, mhab=hby.habByName(alias))
+        exn, ims = multisigInteractExn(fake, aids=smids, ixn=ixn, version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(ims), exn.said
+    finally:
+        hby.close()
+
+
+def interaction_ready(signed=None, *, receive_others=True):
+    """The group, member 2's proposal of IXN_DATA delivered, and (by
+    default) the other members' signatures received."""
+    group = build_group()
+    signed = signed or others_sign(IXN_DATA)
+    msg, said = propose_interact(IXN_DATA, signed=signed[0])
+    deliver_proposal(msg)
+    if receive_others:
+        receive(signed)
+    return group, signed, said
+
+
+def mutated(name=MEMBER):
+    """What the member keystore holds that join could change: Baser rows
+    other than the notices' own effects."""
+    def read(db):
+        return {"kels": sorted((bytes(k), bytes(v)) for k, v in db.getTopItemIter(db=db.kels.sdb)),
+                "sigs": sorted((bytes(k), bytes(v)) for k, v in db.getTopItemIter(db=db.sigs.sdb)),
+                "habs": sorted(bytes(k) for k, _ in db.getTopItemIter(db=db.habs.sdb)),
+                "names": sorted(bytes(k) for k, _ in db.getTopItemIter(db=db.names.sdb)),
+                "cgms": sorted(bytes(k) for k, _ in db.getTopItemIter(db=db.cgms.sdb))}
+    return db_read(read, name)
+
+
+def test_join_without_auto_and_no_terminal_is_refused_before_any_store(cli, scratch, jpost, monkeypatch, no_input):
+    """J-D1-A: every proposal needs approval; with no terminal the command
+    refuses (8) before any store opens (legacy crashed on EOF in input())."""
+    interaction_ready()
+    before = stores(scratch)
+    poison_writable(monkeypatch, join_module())
+    rc, out, err = cli("--timeout", "10", *join_argv())
+    assert rc == 8 and err_code(err) == "INPUT_REQUIRED" and stores(scratch) == before
+
+
+def test_join_waits_for_an_eligible_notice_within_the_budget(cli, scratch, jpost, no_input):
+    """No multisig proposal within the budget is a timeout (7). A notice
+    that is not a proposal neither counts nor is removed (legacy exited 0
+    after an empty pass, or waited for ever)."""
+    from keri.app import habbing
+    from keri.app.notifying import Notifier
+    build_group()
+    hby = habbing.Habery(name=MEMBER, temp=False)
+    notifier = Notifier(hby=hby)
+    try:
+        notifier.add(attrs=dict(r="/other", d="x"))
+    finally:
+        notifier.noter.close()
+        hby.close()
+    kept = notes()
+    rc, out, err = cli("--timeout", "3", *join_argv("--auto"))
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "proposal" in err
+    assert notes() == kept and join_stores_reopenable()
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("outsider", 5, "SENDER_NOT_AUTHORIZED"),
+    ("wrong-signature", 9, "INVALID_SIGNATURE"),
+    ("conflict", 5, "PROPOSAL_CONFLICT"),
+    ("not-a-group", 3, "GROUP_NOT_FOUND"),
+])
+def test_join_interaction_refusals_sign_nothing_and_keep_the_notice(cli, scratch, jpost, no_input, case, rc_, code_):
+    """F-56 / J-D4-A: a sender outside the group (the Multiplexor only
+    checks the group is local), a proposal whose attached signature is not
+    its sender's, another pending event at the same sn, or an unknown group:
+    refused before any signature, the notice kept."""
+    group = build_group()
+    signed = others_sign(IXN_DATA)
+    if case == "outsider":
+        name = outsider()
+        msg, said = propose_as(name, name, group.pre, [group.member, *group.others], signed[0])
+    elif case == "wrong-signature":
+        msg, said = propose_interact(IXN_DATA, signed=signed[1])       # member 3's signature, member 2's exn
+    elif case == "conflict":
+        msg, said = propose_interact(IXN_DATA, signed=signed[0])
+        receive(others_sign([{"i": group.pre, "s": "0", "d": group.pre}]))   # another ixn pending at sn 1
+    else:
+        msg, said = propose_interact(IXN_DATA, signed=signed[0])
+    deliver_proposal(msg)
+    if case == "not-a-group":
+        def drop(db):
+            db.habs.rem(keys=group.pre)
+        db_read(drop)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == rc_ and err_code(err) == code_, err
+    assert mutated() == before and ("/multisig/ixn", said) in notes() and join_stores_reopenable()
+
+
+def test_join_interaction_second_notice_and_stale_proposal_sign_nothing_new(cli, scratch, jpost, no_input):
+    """J11: legacy built a new interaction at sn + 1 from local state for
+    every notice. Now a second member's notice for an event joined in the
+    same pass is complete (removed, nothing more signed), and a proposal on
+    an older state is PROPOSAL_STALE (5)."""
+    group, signed, said = interaction_ready()
+    msg, second = propose_interact(IXN_DATA, by=3, signed=signed[1])   # the same event, from member 3
+    deliver_proposal(msg)
+    assert len(notes()) == 2
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 0, err
+    assert notes() == [] and "already complete" in out
+    assert db_read(lambda db: db.kels.getLast(keys=group.pre, on=2)) is None
+    before = mutated()
+    other = [{"i": group.pre, "s": "1", "d": group.pre}]
+    msg, stale = propose_interact(other)                     # member 2 is still at sn 0
+    deliver_proposal(msg)
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 5 and err_code(err) == "PROPOSAL_STALE" and mutated() == before
+    assert notes() == [("/multisig/ixn", stale)]
+
+
+def test_join_pass_isolates_pre_effect_refusals_and_completes_the_rest(cli, scratch, jpost, no_input):
+    """J-D2-A: a notice refused before any effect keeps its notice and the
+    pass goes on to the next; the exit is that refusal's (here 5)."""
+    group = build_group()
+    signed = others_sign(IXN_DATA)
+    name = outsider()
+    bad, bad_said = propose_as(name, name, group.pre, [group.member, *group.others], signed[0])
+    deliver_proposal(bad)
+    good, good_said = propose_interact(IXN_DATA, signed=signed[0])
+    deliver_proposal(good)
+    receive(signed)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 5 and err_code(err) == "SENDER_NOT_AUTHORIZED"
+    assert notes() == [("/multisig/ixn", bad_said)]
+    assert db_read(lambda db: db.kels.getLast(keys=group.pre, on=1)) is not None
+
+
+def test_join_unsigned_by_others_times_out_and_stops_the_pass(cli, scratch, jpost, no_input):
+    """A wait after an effect (the local signature) is bounded: 7, the notice
+    kept, the stores closed."""
+    group, signed, said = interaction_ready(receive_others=False)
+    rc, out, err = cli("--timeout", "4", *join_argv("--auto"))
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT"
+    assert notes() == [("/multisig/ixn", said)] and join_stores_reopenable()
+
+
+def test_join_interactive_approval_and_decline(cli, scratch, jpost, monkeypatch, no_input):
+    """At a terminal the proposal is approved through the bounded reader; a
+    decline is APPROVAL_DECLINED (8) and the notice is kept unless the
+    person deletes it."""
+    module = join_module()
+    group, signed, said = interaction_ready()
+    answers = iter(["n", "n"])
+    monkeypatch.setattr(module, "interactive", lambda: True)
+    monkeypatch.setattr(module, "ask", lambda prompt: next(answers))
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv())
+    assert rc == 8 and err_code(err) == "APPROVAL_DECLINED" and mutated() == before
+    assert notes() == [("/multisig/ixn", said)]
+    answers = iter(["y"])
+    rc, out, err = cli("--timeout", "20", *join_argv())
+    assert rc == 0 and notes() == []
+
+
+@pytest.mark.parametrize("site", ["Regery", "owned_noter", "Verifier", "Counselor", "MailboxDirector", "DoDoer"])
+def test_join_constructor_failure_closes_every_store(cli, scratch, jpost, monkeypatch, no_input, site):
+    """J1: the Habery, the Reger and the Noter close independently on a
+    constructor failure (legacy closed none)."""
+    from hio.base import doing
+    from keri.cli.commands.vc import create
+    module = join_module()
+    build_group()
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    if site == "DoDoer":
+        def init(self, *a, **k):
+            if type(self) is module.JoinDoer:
+                return boom()
+            return original(self, *a, **k)
+        original = doing.DoDoer.__init__
+        monkeypatch.setattr(doing.DoDoer, "__init__", init)
+    elif site == "owned_noter":
+        real = create.owned_noter
+
+        def late(owned, *a, **k):
+            real(owned, *a, **k)
+            raise RuntimeError("late constructor")
+        monkeypatch.setattr(create, "owned_noter", late)
+    else:
+        monkeypatch.setattr(module, site, boom)
+    rc, out, err = cli("--timeout", "5", *join_argv("--auto"))
+    assert rc == 1 and "late constructor" not in err
+    assert join_stores_reopenable()
+
+
+def propose_rotate(*, by=2, signed):
+    from keri.app.grouping import multisigRotateExn
+    from keri.kering import Vrsn_1_0
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        exn, ims = multisigRotateExn(ghab, smids=ghab.smids, rmids=ghab.rmids, rot=signed, version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(ims), exn.said
+    finally:
+        hby.close()
+
+
+def resign_rotation(signed, *, by=2, index, ondex):
+    """Member ``by``'s signature on the same rotation body, at the given
+    index and ondex (to test the exact-position rule)."""
+    from keri.core import eventing, serdering
+    serder = serdering.SerderKERI(raw=bytes(signed))
+    hby = open_store(by)
+    try:
+        hab = hby.habByName(f"{PREFIX}_{by}")
+        sigers = hby.mgr.sign(ser=serder.raw, pubs=[hab.kever.verfers[0].qb64], indexed=True, indices=[index],
+                              ondices=[ondex])
+        return bytes(eventing.messagize(serder=serder, sigers=sigers, framed=True))
+    finally:
+        hby.close()
+
+
+def rotation_ready():
+    group = build_group()
+    rotate_members()
+    signed = others_rotate(group)
+    return group, signed
+
+
+def test_join_rotation_auto_signs_the_exact_proposal_and_completes(cli, scratch, jpost, no_input):
+    group, signed = rotation_ready()
+    msg, said = propose_rotate(signed=signed[0])
+    deliver_proposal(msg)
+    receive(signed)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 0, err
+    assert "Group Multisig Rotation" in out and notes() == []
+    from keri.core import serdering
+    rot = serdering.SerderKERI(raw=signed[0])
+    assert db_read(lambda db: db.kels.getLast(keys=group.pre, on=1)) == rot.said
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("ondex-missing", 5, "SENDER_NOT_AUTHORIZED"),
+    ("ondex-wrong", 5, "SENDER_NOT_AUTHORIZED"),
+    ("index-other", 9, "INVALID_SIGNATURE"),
+    ("unsigned-by-sender", 9, "INVALID_SIGNATURE"),
+])
+def test_join_rotation_sender_must_hold_the_exact_prior_next_position(cli, scratch, jpost, no_input, case, rc_,
+                                                                     code_):
+    """Architect #2943: the sender's signature on the exact rotation must be
+    at its contributed index AND its own ondex must expose the matching
+    prior next commitment; a match elsewhere is not enough."""
+    group, signed = rotation_ready()
+    if case == "ondex-missing":
+        evidence = resign_rotation(signed[0], index=1, ondex=None)
+    elif case == "ondex-wrong":
+        evidence = resign_rotation(signed[0], index=1, ondex=0)
+    elif case == "index-other":
+        evidence = resign_rotation(signed[0], index=2, ondex=2)
+    else:
+        evidence = signed[1]                                     # member 3's signature only
+    msg, said = propose_rotate(signed=evidence)
+    deliver_proposal(msg)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == rc_ and err_code(err) == code_, err
+    assert mutated() == before and notes() == [("/multisig/rot", said)]
+
+
+def test_join_rotation_into_a_group_not_held_needs_explicit_approval(cli, scratch, jpost, no_input):
+    """J-D4-A: a rotation into a group this keystore does not hold (a new
+    membership) is not joined under --auto (8); no group record is written
+    (legacy wrote it before the rotation could fail, F-52/J12)."""
+    group, signed = rotation_ready()
+    msg, said = propose_rotate(signed=signed[0])
+    deliver_proposal(msg)
+    db_read(lambda db: db.habs.rem(keys=group.pre))
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 8 and err_code(err) == "APPROVAL_REQUIRED", err
+    assert mutated() == before and notes() == [("/multisig/rot", said)]
+
+
+def test_join_rotation_unknown_group_kel_is_not_found(cli, scratch, jpost, no_input):
+    group, signed = rotation_ready()
+    msg, said = propose_rotate(signed=signed[0])
+    deliver_proposal(msg)
+
+    def forget(db):
+        db.habs.rem(keys=group.pre)
+        db.states.rem(keys=group.pre)
+        db.kels.rem(keys=group.pre, on=0)
+        db.pses.rem(keys=group.pre, on=0)              # its inception would be accepted again from escrow
+    db_read(forget)
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 3 and err_code(err) == "GROUP_NOT_FOUND", err
+    assert notes() == [("/multisig/rot", said)]
+
+
+# ---------------------------------------------------------------------------
+# /multisig/icp
+
+def inception_ready():
+    mids = build_members()
+    opts = options(mids)
+    signed = others_incept(mids, opts)
+    from keri.app.grouping import multisigInceptExn
+    from keri.kering import Vrsn_1_0
+    hby = open_store(2)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group2")
+        exn, ims = multisigInceptExn(ghab.mhab, smids=ghab.smids, rmids=ghab.rmids, icp=signed[0], version=Vrsn_1_0)
+        msg, said, pre = bytes(exn.raw) + bytes(ims), exn.said, ghab.pre
+    finally:
+        hby.close()
+    deliver_proposal(msg)
+    return mids, signed, said, pre
+
+
+def test_join_inception_auto_needs_explicit_approval_and_writes_nothing(cli, scratch, jpost, no_input):
+    """J-D4-A: an inception has no group KEL to prove the sender's authority,
+    so --auto does not join it (8); legacy auto-joined proposals from any
+    sender. No group record, no signature."""
+    mids, signed, said, pre = inception_ready()
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 8 and err_code(err) == "APPROVAL_REQUIRED", err
+    assert mutated() == before and notes() == [("/multisig/icp", said)]
+
+
+def test_join_inception_interactive_joins_the_exact_group(cli, scratch, jpost, monkeypatch, no_input):
+    """At a terminal the inception is shown with sender, group and local
+    signer, approved, named (a taken name is asked again), and completed."""
+    module = join_module()
+    mids, signed, said, pre = inception_ready()
+    receive(signed)
+    answers = iter(["y", MEMBER, "fresh"])                  # the member's own alias is taken
+    monkeypatch.setattr(module, "interactive", lambda: True)
+    monkeypatch.setattr(module, "ask", lambda prompt: next(answers))
+    rc, out, err = cli("--timeout", "20", *join_argv())
+    assert rc == 0, err
+    assert f"Group: {pre}" in out and "already in use" in out
+    assert group_pre("fresh") == pre and notes() == []
+
+
+def test_join_inception_with_different_member_state_is_a_mismatch(cli, scratch, jpost, monkeypatch, no_input):
+    """J9: legacy signed an inception built from its own view of the members'
+    keys (another prefix) and reported success. Now the dry-built event must
+    be the proposal: PROPOSAL_MISMATCH (5), nothing written."""
+    module = join_module()
+    mids, signed, said, pre = inception_ready()
+    member_event(3, lambda hab: hab.rotate(framed=True))         # member 3's keys moved on since the proposal
+    monkeypatch.setattr(module, "interactive", lambda: True)
+    monkeypatch.setattr(module, "ask", lambda prompt: "n")
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv())
+    assert rc == 5 and err_code(err) == "PROPOSAL_MISMATCH", err
+    assert mutated() == before and notes() == [("/multisig/icp", said)]
+
+
+def test_join_inception_taken_alias_and_existing_group_are_conflicts(cli, scratch, jpost, monkeypatch, no_input):
+    """J6/J7: the group is never written under a taken alias (F-52), nor a
+    second time (F-53). A second member's notice for a group joined and
+    completed in the same pass is complete; a group joined but not complete
+    is GROUP_EXISTS (5), not joined again."""
+    from keri.app.grouping import multisigInceptExn
+    from keri.kering import Vrsn_1_0
+    module = join_module()
+    mids, signed, said, pre = inception_ready()
+    monkeypatch.setattr(module.JoinDoer, "explicit_approval", lambda self, what: None)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto", "--group", MEMBER))
+    assert rc == 5 and err_code(err) == "ALIAS_TAKEN" and mutated() == before
+
+    rc, out, err = cli("--timeout", "4", *join_argv("--auto", "--group", "fresh"))
+    assert rc == 7 and group_pre("fresh") == pre                # joined; the others have not signed yet
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto", "--group", "again"))
+    assert rc == 5 and err_code(err) == "GROUP_EXISTS" and group_pre("again") is None
+    assert notes() == [("/multisig/icp", said)]
+
+
+def test_join_inception_second_notice_for_a_group_completed_in_the_pass(cli, scratch, jpost, monkeypatch, no_input):
+    """Two members' notices for one inception: the first is joined and
+    completed, the second is complete (removed) and joins nothing again."""
+    from keri.app.grouping import multisigInceptExn
+    from keri.kering import Vrsn_1_0
+    module = join_module()
+    mids, signed, said, pre = inception_ready()
+    hby = open_store(3)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group3")
+        exn, ims = multisigInceptExn(ghab.mhab, smids=ghab.smids, rmids=ghab.rmids, icp=signed[1], version=Vrsn_1_0)
+    finally:
+        hby.close()
+    assert len(deliver_proposal(bytes(exn.raw) + bytes(ims))) == 2
+    receive(signed)
+    monkeypatch.setattr(module.JoinDoer, "explicit_approval", lambda self, what: None)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto", "--group", "fresh"))
+    assert rc == 0, err
+    assert "already complete" in out and notes() == [] and group_pre("fresh") == pre
+
+
+def test_join_local_signer_must_be_unique():
+    """J-D3-A: two local identifiers contributing to the proposed group is
+    refused rather than letting the remote member order pick the signer."""
+    import types
+    module = join_module()
+    doer = object.__new__(module.JoinDoer)
+
+    def hab(pre, contributes=True):
+        kever = types.SimpleNamespace(fetchLatestContribTo=lambda verfers: (0, 0, None) if contributes else None)
+        return types.SimpleNamespace(pre=pre, kever=kever)
+    doer.hby = types.SimpleNamespace(habs={"A": hab("A"), "B": hab("B"), "C": hab("C", contributes=False)})
+    with pytest.raises(module.Refusal) as caught:
+        doer.local_signer(["A", "B"], keys=[])
+    assert caught.value.error.code == "MULTIPLE_LOCAL_MEMBERS"
+    assert doer.local_signer(["A", "C"], keys=[]).pre == "A"
+    with pytest.raises(module.Refusal) as caught:
+        doer.local_signer(["C", "X"], keys=[])
+    assert caught.value.error.code == "NOT_A_MEMBER"
+
+
+# ---------------------------------------------------------------------------
+# /multisig/vcp, /multisig/iss, /multisig/rev: the group's TEL, KERI 1.0
+# anchors (a registry inception cannot follow a 2.0 event, H-8). Each stage
+# is joined by the member keystore through the command itself; the group's
+# accepted anchor is then given to the other members so they can propose the
+# next one.
+
+class Tel:
+    group = schema = vcp = creder = iss = None
+
+
+def members_anchor(seal):
+    """Members 2 and 3 sign the group's next interaction sealing ``seal``."""
+    from keri.kering import Vrsn_1_0
+    msgs = []
+    for i in (2, 3):
+        hby = open_store(i)
+        try:
+            ghab = hby.habByName(f"{PREFIX}_group{i}")
+            msgs.append(bytes(ghab.interact(data=[seal], framed=True, version=Vrsn_1_0)))
+        finally:
+            hby.close()
+    return msgs
+
+
+def share_accepted(group, sn):
+    """The member keystore's accepted, fully signed group event at ``sn`` is
+    given to the other members (their own copy is escrowed partially
+    signed)."""
+    from keri.app import habbing
+    hby = habbing.Habery(name=MEMBER, temp=False)
+    try:
+        msg = bytes(hby.habByName(GROUP).msgOwnEvent(sn=sn, framed=True))
+    finally:
+        hby.close()
+    from keri.core import eventing, parsing
+    from keri.db.basing import Baser
+    for i in (2, 3):
+        db = Baser(name=f"{PREFIX}_{i}", temp=False, reopen=True)
+        try:
+            kvy = eventing.Kevery(db=db, lax=False, local=False)
+            parsing.Parser().parse(ims=bytearray(msg), kvy=kvy)
+            kvy.processEscrows()                    # merges with the member's own escrowed signature
+            assert db.kels.getLast(keys=group.pre, on=sn) is not None
+        finally:
+            db.close()
+
+
+def tel_group():
+    from keri.core import Schemer
+    from keri.kering import Vrsn_1_0
+    from tests.cli.commands.test_tier2_credentials import credential_schema
+    out = Tel()
+    out.group = build_group(version=Vrsn_1_0)
+    raw, out.schema = credential_schema()
+    for name in (MEMBER, f"{PREFIX}_2", f"{PREFIX}_3"):
+        db_read(lambda db: db.schema.pin(keys=(out.schema,), val=Schemer(raw=raw)), name)
+    return out
+
+
+def propose_registry(tel, *, by=2, anchor=None):
+    """Member ``by`` proposes the group registry: the vcp and its own signed
+    anchoring interaction (``anchor`` overrides it)."""
+    from keri.app.grouping import multisigRegistryInceptExn
+    from keri.core import Salter
+    from keri.kering import Kinds, TraitDex, Vrsn_1_0
+    from keri.vdr import eventing as tel_eventing
+    if tel.vcp is None:
+        tel.vcp = tel_eventing.incept(tel.group.pre, baks=[], cnfg=[TraitDex.NoBackers],
+                                      nonce=Salter(raw=b"w54registry00000").qb64, version=Vrsn_1_0, kind=Kinds.json)
+        tel.signed = members_anchor(dict(i=tel.vcp.pre, s="0", d=tel.vcp.said))
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        exn, atc = multisigRegistryInceptExn(ghab=ghab, vcp=tel.vcp.raw, anc=anchor or tel.signed[by - 2],
+                                             usage="w54 registry", version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(atc), exn.said
+    finally:
+        hby.close()
+
+
+def propose_issue(tel, *, by=2):
+    from keri.app.grouping import multisigIssueExn
+    from keri.core import Saider
+    from keri.core.coring import MtrDex, Saids
+    from keri.kering import Kinds, Vrsn_1_0
+    from keri.vc import credential as acdc
+    from keri.vdr import eventing as tel_eventing
+    if tel.creder is None:
+        subject = dict(d="", dt="2026-12-21T00:00:00.000000+00:00", n="w54")
+        _, subject = Saider.saidify(sad=subject, code=MtrDex.Blake3_256, label=Saids.d)
+        tel.creder = acdc(issuer=tel.group.pre, schema=tel.schema, data=subject, status=tel.vcp.pre,
+                          version=Vrsn_1_0, kind=Kinds.json)
+        tel.iss = tel_eventing.issue(vcdig=tel.creder.said, regk=tel.vcp.pre, version=Vrsn_1_0,
+                                     dt="2026-12-21T00:00:00.000000+00:00")
+        tel.signed = members_anchor(dict(i=tel.iss.pre, s=tel.iss.snh, d=tel.iss.said))
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        exn, atc = multisigIssueExn(ghab=ghab, acdc=bytes(tel.creder.raw), iss=tel.iss.raw,
+                                    anc=tel.signed[by - 2], version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(atc), exn.said
+    finally:
+        hby.close()
+
+
+def propose_revoke(tel, *, by=2):
+    from keri.app.grouping import multisigRevokeExn
+    from keri.kering import Vrsn_1_0
+    from keri.vdr import eventing as tel_eventing
+    rev = tel_eventing.revoke(vcdig=tel.creder.said, regk=tel.vcp.pre, dig=tel.iss.said, version=Vrsn_1_0,
+                              dt="2026-12-21T00:00:01.000000+00:00")
+    tel.signed = members_anchor(dict(i=rev.pre, s=rev.snh, d=rev.said))
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        exn, atc = multisigRevokeExn(ghab=ghab, said=tel.creder.said, rev=rev.raw, anc=tel.signed[by - 2],
+                                     version=Vrsn_1_0)
+        return bytes(exn.raw) + bytes(atc), exn.said, rev
+    finally:
+        hby.close()
+
+
+def at_terminal(monkeypatch, *answers):
+    module = join_module()
+    queue = iter(answers)
+    monkeypatch.setattr(module, "interactive", lambda: True)
+    monkeypatch.setattr(module, "ask", lambda prompt: next(queue, None))
+
+
+F66 = ("F-66: keripy Tevery.processEscrowAnchorless drops a TEL event from the anchorless escrow (bytes() of a "
+       "str digest) before the group's anchor is recorded, so a group vcp/iss/rev never completes. Library item "
+       "outside W-54 (architect #3072/#3083: no CLI replay).")
+
+
+def anchor_said(tel):
+    from keri.core import serdering
+    return serdering.SerderKERI(raw=tel.signed[0]).said
+
+
+def anchor_sigs(tel):
+    """Indices of the signatures the member keystore holds on the anchor."""
+    from keri.core import serdering
+    from keri.db.dbing import dgKey
+    anchor = serdering.SerderKERI(raw=tel.signed[0])
+    return db_read(lambda db: {s.index for s in db.sigs.get(keys=dgKey(anchor.preb, anchor.saidb))})
+
+
+def tel_state(fn):
+    from keri.vdr.eventing import Reger
+    reger = Reger(name=MEMBER, temp=False, reopen=True)
+    try:
+        return fn(reger)
+    finally:
+        reger.close()
+
+
+def join_tel(cli, monkeypatch, msg, answers, *more, timeout="6"):
+    """The member joins a delivered TEL proposal at a terminal. Under F-66
+    the signed anchor is accepted and the TEL event never completes: 7."""
+    deliver_proposal(msg)
+    at_terminal(monkeypatch, *answers)
+    return cli("--timeout", timeout, *join_argv(*more))
+
+
+def fixture_accept_tel(tel, serder, sn, *, credential=False):
+    """TEST PRECONDITION ONLY (not completion evidence, #3072): accept a TEL
+    event in the member keystore against its accepted group anchor at
+    ``sn``, as the library escrow would without F-66, so a later route can
+    be reached. Then give the anchor to the other members."""
+    from keri.app import habbing
+    from keri.core import Diger, Number, Seqner
+    from keri.vdr import Regery
+    hby = habbing.Habery(name=MEMBER, temp=False)
+    try:
+        rgy = Regery(hby=hby, name=MEMBER)
+        try:
+            said = hby.db.kels.getLast(keys=tel.group.pre, on=sn)
+            rgy.tvy.processEvent(serder=serder, seqner=Seqner(sn=sn), saider=Diger(qb64=said))
+            if credential:
+                rgy.reger.logCred(tel.creder, hby.habByName(GROUP).kever.prefixer, Number(num=sn),
+                                  Diger(qb64=serder.said))
+        finally:
+            rgy.reger.close()
+    finally:
+        hby.close()
+    share_accepted(tel.group, sn)
+
+
+def drop_notes(name=MEMBER):
+    """TEST PRECONDITION ONLY: the notices of an earlier stage are removed."""
+    from keri.app.notifying import Noter
+    noter = Noter(name=name, temp=False, reopen=True)
+    try:
+        for keys, _ in list(noter.notes.getTopItemIter()):
+            noter.notes.rem(keys=keys)
+    finally:
+        noter.close()
+
+
+def registry_precondition(cli, monkeypatch, tel, *more):
+    msg, said = propose_registry(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"), *more)
+    assert rc == 7, err
+    fixture_accept_tel(tel, tel.vcp, 1)
+    drop_notes()
+
+
+def test_join_registry_under_auto_needs_a_name_and_writes_nothing(cli, scratch, jpost, no_input):
+    """J-D1-A: a group registry needs a name that --auto cannot supply: 8
+    before any write (legacy prompted with input() inside --auto)."""
+    tel = tel_group()
+    msg, said = propose_registry(tel)
+    deliver_proposal(msg)
+    receive(tel.signed)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 8 and err_code(err) == "REGISTRY_NAME_REQUIRED", err
+    assert mutated() == before and notes() == [("/multisig/vcp", said)]
+    assert tel_state(lambda reger: reger.regs.get(keys=("reg",))) is None
+
+
+def test_join_registry_signs_the_exact_anchor_and_reports_the_deadline(cli, scratch, jpost, monkeypatch, no_input):
+    """At a terminal the vcp proposal is approved and named; the member's
+    own signature on the anchor is stored with the others' (legacy parsed it
+    as a remote source, and the Kevery dropped it), so the group's anchor is
+    accepted. The registry itself does not complete (F-66): the deadline is
+    reported as 7 with what is stored, and the notice is kept."""
+    tel = tel_group()
+    msg, said = propose_registry(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"))
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "registry" in err, err
+    assert anchor_sigs(tel) == {0, 1, 2}
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=1)) == anchor_said(tel)
+    assert tel_state(lambda reger: reger.regs.get(keys=("reg",))) is not None
+    assert notes() == [("/multisig/vcp", said)] and join_stores_reopenable()
+
+
+@pytest.mark.xfail(strict=True, reason=F66)
+def test_join_registry_completes_once_the_library_escrow_keeps_the_vcp(cli, scratch, jpost, monkeypatch, no_input):
+    tel = tel_group()
+    msg, said = propose_registry(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"), timeout="10")
+    assert rc == 0, err
+    assert f"Registry {tel.vcp.pre} created." in out and notes() == []
+    from keri.core import Seqner
+    assert tel_state(lambda reger: reger.ctel.get(keys=(tel.vcp.pre, Seqner(sn=0).qb64))).qb64 == anchor_said(tel)
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("outsider-anchor", 5, "SENDER_NOT_AUTHORIZED"),
+    ("anchor-without-seal", 5, "PROPOSAL_MISMATCH"),
+    ("unsigned-anchor", 9, "INVALID_SIGNATURE"),
+])
+def test_join_registry_anchor_must_seal_the_vcp_and_be_signed_by_its_sender(cli, scratch, jpost, monkeypatch,
+                                                                          no_input, case, rc_, code_):
+    """K7/G2: the anchoring event must be the group's next interaction,
+    sealing exactly the proposed vcp, signed by the exn's sender."""
+    tel = tel_group()
+    propose_registry(tel)                                        # makes the vcp and the members' anchors
+    if case == "outsider-anchor":
+        import types
+        from keri.app import habbing
+        from keri.app.grouping import multisigRegistryInceptExn
+        from keri.kering import Vrsn_1_0
+        name = outsider()
+        hby = habbing.Habery(name=name, temp=False)
+        try:
+            fake = types.SimpleNamespace(pre=tel.group.pre, mhab=hby.habByName(name))
+            exn, atc = multisigRegistryInceptExn(ghab=fake, vcp=tel.vcp.raw, anc=tel.signed[0], usage="x",
+                                                 version=Vrsn_1_0)
+            msg, said = bytes(exn.raw) + bytes(atc), exn.said
+        finally:
+            hby.close()
+    elif case == "anchor-without-seal":
+        other = members_anchor(dict(i=tel.group.pre, s="0", d=tel.group.pre))   # sn 1 anchors something else
+        msg, said = propose_registry(tel, anchor=other[0])
+    else:
+        msg, said = propose_registry(tel, anchor=tel.signed[1])             # member 3's signature only
+    deliver_proposal(msg)
+    at_terminal(monkeypatch, "n")                                # refused before approval; keep the notice
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv())
+    assert rc == rc_ and err_code(err) == code_, err
+    assert mutated() == before and ("/multisig/vcp", said) in notes()
+    assert tel_state(lambda reger: reger.regs.get(keys=("reg",))) is None
+
+
+@pytest.mark.parametrize("version", [None, "1.0"])
+def test_join_issuance_ingests_the_anchor_signatures(cli, scratch, jpost, monkeypatch, no_input, version):
+    """#2960: the iss proposal's pathed anchor signatures (v2-genus under a
+    v1 body, F-58) are ingested with the member's own, under the default and
+    under an explicit --version 1.0, and the group's anchor is accepted.
+    Completion is F-66 (7). The registry precondition is fixture-accepted."""
+    more = () if version is None else ("--version", version)
+    tel = tel_group()
+    registry_precondition(cli, monkeypatch, tel, *more)
+    msg, said = propose_issue(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "credential issuance" in err, err
+    assert anchor_sigs(tel) == {0, 1, 2}
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=2)) == anchor_said(tel)
+    assert ("/multisig/iss", said) in notes()
+
+
+@pytest.mark.parametrize("version", [None, "1.0"])
+def test_join_revocation_ingests_the_anchor_signatures(cli, scratch, jpost, monkeypatch, no_input, version):
+    more = () if version is None else ("--version", version)
+    tel = tel_group()
+    registry_precondition(cli, monkeypatch, tel, *more)
+    msg, said = propose_issue(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
+    assert rc == 7, err
+    fixture_accept_tel(tel, tel.iss, 2, credential=True)
+    drop_notes()
+    msg, said, rev = propose_revoke(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "revocation" in err, err
+    assert anchor_sigs(tel) == {0, 1, 2}
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=3)) == anchor_said(tel)
+    assert ("/multisig/rev", said) in notes()
+
+
+def test_join_issuance_unknown_schema_signs_nothing(cli, scratch, jpost, monkeypatch, no_input):
+    tel = tel_group()
+    registry_precondition(cli, monkeypatch, tel)
+    msg, said = propose_issue(tel)
+    db_read(lambda db: db.schema.rem(keys=(tel.schema,)))
+    before = mutated()
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("n",), timeout="10")
+    assert rc == 3 and err_code(err) == "SCHEMA_NOT_FOUND" and mutated() == before
+    assert ("/multisig/iss", said) in notes()
+
+
+def test_join_revocation_of_an_unknown_credential_signs_nothing(cli, scratch, jpost, monkeypatch, no_input):
+    tel = tel_group()
+    registry_precondition(cli, monkeypatch, tel)
+    propose_issue(tel)                                           # the credential exists only at member 2
+    msg, said, rev = propose_revoke(tel)
+    before = mutated()
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("n",), timeout="10")
+    assert rc == 3 and err_code(err) == "CREDENTIAL_NOT_FOUND" and mutated() == before
+    assert ("/multisig/rev", said) in notes()
+
+
+# ---------------------------------------------------------------------------
+# /multisig/rpy: an endpoint role authorization for the group
+
+ROLE_EID = "BBilc4-L3tFUnfM_wJr4S4OJanAv_VmF_dJNN6vkf2Ha"
+
+
+def members_reply(group, *, route="/end/role/add", cid=None, role="mailbox"):
+    """Members 2 and 3 sign the same group reply (same, current stamp: an
+    escrowed reply older than the escrow timeout is dropped as stale)."""
+    from keri.help import helping
+    stamp = helping.nowIso8601()
+    msgs = []
+    for i in (2, 3):
+        hby = open_store(i)
+        try:
+            ghab = hby.habByName(f"{PREFIX}_group{i}")
+            msgs.append(bytes(ghab.reply(route=route, data=dict(cid=cid or group.pre, role=role, eid=ROLE_EID),
+                                         stamp=stamp)))
+        finally:
+            hby.close()
+    return msgs
+
+
+def propose_reply(group, signed, *, by=2):
+    from keri.app.grouping import multisigRpyExn
+    from keri.kering import Kinds, Vrsn_1_0
+    hby = open_store(by)
+    try:
+        ghab = hby.habByName(f"{PREFIX}_group{by}")
+        exn, atc = multisigRpyExn(ghab=ghab, rpy=signed[by - 2], version=Vrsn_1_0, kind=Kinds.json)
+        return bytes(exn.raw) + bytes(atc), exn.said
+    finally:
+        hby.close()
+
+
+def receive_replies(msgs, name=MEMBER):
+    from keri.core import eventing, parsing, routing
+    from keri.db.basing import Baser
+    db = Baser(name=name, temp=False, reopen=True)
+    try:
+        rvy = routing.Revery(db=db, lax=True)
+        kvy = eventing.Kevery(db=db, lax=False, local=False, rvy=rvy)
+        kvy.registerReplyRoutes(router=rvy.rtr)
+        for msg in msgs:
+            parsing.Parser().parse(ims=bytearray(msg), kvy=kvy, rvy=rvy)
+    finally:
+        db.close()
+
+
+def role_state(group, name=MEMBER):
+    from keri.kering import Roles  # noqa: F401
+    def read(db):
+        end = db.ends.get(keys=(group.pre, "mailbox", ROLE_EID))
+        ean = db.eans.get(keys=(group.pre, "mailbox", ROLE_EID))
+        return (end.allowed if end else None), (ean.qb64 if ean else None)
+    return db_read(read, name)
+
+
+def test_join_reply_auto_signs_and_completes_the_role(cli, scratch, jpost, no_input):
+    group = build_group()
+    signed = members_reply(group)
+    msg, said = propose_reply(group, signed)
+    assert deliver_proposal(msg) == [("/multisig/rpy", said)]
+    receive_replies(signed)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 0, err
+    assert "End role authorization added for role mailbox" in out and notes() == []
+    allowed, ean = role_state(group)
+    assert allowed is True and ean is not None
+
+
+@pytest.mark.parametrize("case,rc_,code_", [
+    ("other-route", 2, "UNSUPPORTED_REPLY"),
+    ("other-controller", 5, "PROPOSAL_MISMATCH"),
+    ("outsider", 5, "SENDER_NOT_AUTHORIZED"),
+])
+def test_join_reply_refusals_sign_nothing(cli, scratch, jpost, no_input, case, rc_, code_):
+    """Only an /end/role/add for this group, sent by a current signer, is
+    joined (legacy signed any reply route for any cid)."""
+    group = build_group()
+    if case == "other-route":
+        signed = members_reply(group, route="/end/role/cut")
+        msg, said = propose_reply(group, signed)
+    elif case == "other-controller":
+        signed = members_reply(group, cid=group.others[0])
+        msg, said = propose_reply(group, signed)
+    else:
+        import types
+        from keri.app import habbing
+        from keri.app.grouping import multisigRpyExn
+        from keri.kering import Kinds, Vrsn_1_0
+        signed = members_reply(group)
+        name = outsider()
+        hby = habbing.Habery(name=name, temp=False)
+        try:
+            fake = types.SimpleNamespace(pre=group.pre, mhab=hby.habByName(name))
+            exn, atc = multisigRpyExn(ghab=fake, rpy=signed[0], version=Vrsn_1_0, kind=Kinds.json)
+            msg, said = bytes(exn.raw) + bytes(atc), exn.said
+        finally:
+            hby.close()
+    deliver_proposal(msg)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == rc_ and err_code(err) == code_, err
+    assert mutated() == before and notes() == [("/multisig/rpy", said)]
+    assert role_state(group) == (None, None)
+
+
+def test_join_interrupted_while_waiting_closes_every_store(cli, scratch, jpost, monkeypatch, no_input):
+    """J-D2-A: cancellation stops the pass (130) with the notice kept and
+    the Habery, Reger and Noter closed."""
+    import importlib
+    from keri.cli.common import errors
+    update = importlib.import_module("keri.cli.commands.multisig.update")
+    group, signed, said = interaction_ready(receive_others=False)
+
+    def cancelled(self):
+        raise errors.interrupted_error()
+    monkeypatch.setattr(update.Waiter, "expired", cancelled)
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 130, err
+    assert notes() == [("/multisig/ixn", said)] and join_stores_reopenable()
+
+
+def test_s3_join_stays_legacy_without_sidecar_and_discloses_its_limits():
+    from keri.cli.common import catalog
+    module = join_module()
+    root = os.path.dirname(module.__file__)
+    assert catalog.describe(JOIN)["status"] == "legacy"
+    assert not os.path.exists(os.path.join(root, "join.spec.json"))
+    assert set(module.ROUTES) == {"/multisig/icp", "/multisig/ixn", "/multisig/rot", "/multisig/rpy",
+                                  "/multisig/vcp", "/multisig/iss", "/multisig/rev"}
+    doc = " ".join(module.__doc__.split())
+    for disclosed in ("--auto never prompts", "refused under --auto (8)", "with no terminal the command refuses (8)",
+                      "the Multiplexor never checks that a proposal's sender belongs to the group",
+                      "what is signed is what is shown", "the pass goes on", "a deadline is 7 and cancellation 130",
+                      "ingested as a local source", "Known limit (F-66"):
+        assert disclosed in doc, disclosed
+
+
+def test_s3_join_source_has_no_unbounded_prompt_or_exit():
+    import inspect
+    import re
+    source = inspect.getsource(join_module()).split('"""', 2)[2]
+    assert "input(" not in source and "getpass(" not in source and "sys.exit" not in source
+    assert not re.search(r"print\([^)]*\)\s*\n\s*(self\.remove\([^)]*\)\s*\n\s*)?return\s+(-1|False)\b", source)
+    assert "while True:\n            yield" not in source
+
+
+def test_join_reply_signed_under_the_previous_group_keys_is_stale(cli, scratch, jpost, no_input):
+    """#2960: the reply's group signature must name the group's current
+    establishment event (sn and digest); a reply signed before a group
+    rotation is PROPOSAL_STALE (5), nothing signed."""
+    group = build_group()
+    signed = members_reply(group)                                # under the inception's keys
+    rotate_members()
+    rot = others_rotate(group)
+    msg, _ = propose_rotate(signed=rot[0])
+    deliver_proposal(msg)
+    receive(rot)
+    rc, out, err = cli("--timeout", "20", *join_argv("--auto"))
+    assert rc == 0, err
+    msg, said = propose_reply(group, signed)
+    deliver_proposal(msg)
+    before = mutated()
+    rc, out, err = cli("--timeout", "10", *join_argv("--auto"))
+    assert rc == 5 and err_code(err) == "PROPOSAL_STALE", err
+    assert mutated() == before and notes() == [("/multisig/rpy", said)]
