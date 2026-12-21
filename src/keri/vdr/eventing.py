@@ -2188,7 +2188,7 @@ class Tevery:
                 traw = self.reger.tvts.get(keys=dgkey)
                 if traw is None:
                     # no event so raise ValidationError which unescrows below
-                    msg = f"OOO Missing escrowed event at dig = {bytes(digb).decode()}"
+                    msg = f"OOO Missing escrowed event at dig = {digb}"
                     logger.info("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
 
@@ -2198,7 +2198,7 @@ class Tevery:
 
                 couple = self.reger.ancs.get(keys=dgkey)
                 if couple is None:
-                    msg = f"OOO Missing escrowed anchor at dig = {bytes(digb).decode()}"
+                    msg = f"OOO Missing escrowed anchor at dig = {digb}"
                     logger.info("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
                 number, diger = couple
@@ -2213,8 +2213,8 @@ class Tevery:
                     logger.exception("Tevery OOO unescrow failed: %s\n", ex.args[0])
 
             except Exception as ex:  # log diagnostics errors etc
-                # error other than out of order so remove from OO escrow
-                self.reger.oots.rem(keys=pre, on=sn)  # removes one escrow at key val
+                # error other than out of order so remove this digest from OO escrow
+                self.reger.oots.rem(keys=pre, on=sn, val=digb)  # removes only this digest at pre, sn
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.exception("Tevery OOO unescrowed: %s", ex.args[0])
                 else:
@@ -2224,7 +2224,7 @@ class Tevery:
                 # We don't remove all escrows at pre,sn because some might be
                 # duplicitous so we process remaining escrows in spite of found
                 # valid event escrow.
-                self.reger.oots.rem(keys=pre, on=sn)  # removes from escrow
+                self.reger.oots.rem(keys=pre, on=sn, val=digb)  # removes only this digest at pre, sn
                 logger.info("Tevery OOO unescrow succeeded in valid event: said=%s", tserder.said)
                 logger.debug("Event=\n%s\n", tserder.pretty())
 
@@ -2237,7 +2237,7 @@ class Tevery:
            3. load backer signatures out of tibs
            4. read anchor information out of ancs
            5. perform process event
-           6. Remove event digest from oots if processed successfully or a non-anchorless event occurs."""
+           6. Remove event digest from taes if processed successfully or a non-anchorless event occurs."""
         for pre, sn, digb in self.reger.taes.getAllItemIter():
             pre = pre[0]
             try:
@@ -2245,7 +2245,7 @@ class Tevery:
                 traw = self.reger.tvts.get(keys=dgkey)
                 if traw is None:
                     # no event so raise ValidationError which unescrows below
-                    msg = f"ANC Missing escrowed event at dig = {bytes(digb).decode()}"
+                    msg = f"ANC Missing escrowed event at dig = {digb}"
                     logger.trace("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
 
@@ -2255,7 +2255,7 @@ class Tevery:
 
                 couple = self.reger.ancs.get(keys=dgkey)
                 if couple is None:
-                    msg = f"ANC Missing escrowed anchor at dig = {bytes(digb).decode()}"
+                    msg = f"ANC Missing escrowed anchor at dig = {digb}"
                     logger.trace("Tevery unescrow error: %s", msg)
                     raise MissingAnchorError(msg)
                 number, diger = couple
@@ -2271,8 +2271,8 @@ class Tevery:
                     logger.error("Tevery ANC unescrow failed: %s", ex.args[0])
 
             except Exception as ex:  # log diagnostics errors etc
-                # error other than out of order so remove from OO escrow
-                self.reger.taes.rem(keys=pre, on=sn)  # removes one escrow at key val
+                # error other than missing anchor so remove this digest from anchorless escrow
+                self.reger.taes.rem(keys=pre, on=sn, val=digb)  # removes only this digest at pre, sn
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.exception("Tevery ANC unescrowed: %s", ex.args[0])
                 else:
@@ -2282,7 +2282,7 @@ class Tevery:
                 # We don't remove all escrows at pre,sn because some might be
                 # duplicitous so we process remaining escrows in spite of found
                 # valid event escrow.
-                self.reger.taes.rem(keys=pre, on=sn)  # removes from escrow
+                self.reger.taes.rem(keys=pre, on=sn, val=digb)  # removes only this digest at pre, sn
                 logger.info("Tevery ANC unescrow succeeded in valid event: said=%s", tserder.said)
                 logger.debug("event=\n%s\n", tserder.pretty())
 

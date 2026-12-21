@@ -57,10 +57,10 @@ B: no sidecar, human output only), with in-place safety fixes under human
   so --version 1.0 no longer drops them silently. The member's own
   signature is ingested as a local source (legacy parsed it as a remote one,
   which the Kevery drops), and the signatures are checked to be stored.
-* Known limit (F-66, a keripy library item): the TEL escrow drops a group
-  vcp/iss/rev event that waits for its anchor, so those routes sign and
-  accept the group's anchor but do not complete; the deadline is reported
-  (7) with the notice kept. join does not replay the escrow.
+* TEL completion (F-66, fixed in the keripy library): a group vcp/iss/rev
+  event waits in the library's anchorless escrow until the group's anchor is
+  recorded, then completes through normal group processing; a deadline is
+  still 7 with the notice kept. join does not replay the escrow.
 """
 import argparse
 import importlib

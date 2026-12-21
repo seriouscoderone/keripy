@@ -2302,11 +2302,6 @@ def at_terminal(monkeypatch, *answers):
     monkeypatch.setattr(module, "ask", lambda prompt: next(queue, None))
 
 
-F66 = ("F-66: keripy Tevery.processEscrowAnchorless drops a TEL event from the anchorless escrow (bytes() of a "
-       "str digest) before the group's anchor is recorded, so a group vcp/iss/rev never completes. Library item "
-       "outside W-54 (architect #3072/#3083: no CLI replay).")
-
-
 def anchor_said(tel):
     from keri.core import serdering
     return serdering.SerderKERI(raw=tel.signed[0]).said
@@ -2330,55 +2325,45 @@ def tel_state(fn):
 
 
 def join_tel(cli, monkeypatch, msg, answers, *more, timeout="6"):
-    """The member joins a delivered TEL proposal at a terminal. Under F-66
-    the signed anchor is accepted and the TEL event never completes: 7."""
+    """The member joins a delivered TEL proposal at a terminal."""
     deliver_proposal(msg)
     at_terminal(monkeypatch, *answers)
     return cli("--timeout", timeout, *join_argv(*more))
 
 
-def fixture_accept_tel(tel, serder, sn, *, credential=False):
-    """TEST PRECONDITION ONLY (not completion evidence, #3072): accept a TEL
-    event in the member keystore against its accepted group anchor at
-    ``sn``, as the library escrow would without F-66, so a later route can
-    be reached. Then give the anchor to the other members."""
-    from keri.app import habbing
-    from keri.core import Diger, Number, Seqner
-    from keri.vdr import Regery
-    hby = habbing.Habery(name=MEMBER, temp=False)
-    try:
-        rgy = Regery(hby=hby, name=MEMBER)
-        try:
-            said = hby.db.kels.getLast(keys=tel.group.pre, on=sn)
-            rgy.tvy.processEvent(serder=serder, seqner=Seqner(sn=sn), saider=Diger(qb64=said))
-            if credential:
-                rgy.reger.logCred(tel.creder, hby.habByName(GROUP).kever.prefixer, Number(num=sn),
-                                  Diger(qb64=serder.said))
-        finally:
-            rgy.reger.close()
-    finally:
-        hby.close()
-    share_accepted(tel.group, sn)
+def spy_credentialer(monkeypatch):
+    """Record each Credentialer.complete(said) answer."""
+    from keri.vdr import credentialing
+    calls, original = [], credentialing.Credentialer.complete
 
-
-def drop_notes(name=MEMBER):
-    """TEST PRECONDITION ONLY: the notices of an earlier stage are removed."""
-    from keri.app.notifying import Noter
-    noter = Noter(name=name, temp=False, reopen=True)
-    try:
-        for keys, _ in list(noter.notes.getTopItemIter()):
-            noter.notes.rem(keys=keys)
-    finally:
-        noter.close()
+    def complete(self, said):
+        result = original(self, said=said)
+        calls.append((said, result))
+        return result
+    monkeypatch.setattr(credentialing.Credentialer, "complete", complete)
+    return calls
 
 
 def registry_precondition(cli, monkeypatch, tel, *more):
+    """The group registry is created through normal group processing (0),
+    and the accepted anchor is given to the other members."""
     msg, said = propose_registry(tel)
     receive(tel.signed)
-    rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"), *more)
-    assert rc == 7, err
-    fixture_accept_tel(tel, tel.vcp, 1)
-    drop_notes()
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"), *more, timeout="10")
+    assert rc == 0, err
+    assert group_tel_state(tel, tel.vcp)["tels"] == [(0, tel.vcp.said)] and notes() == []
+    share_accepted(tel.group, 1)
+
+
+def issuance_precondition(cli, monkeypatch, tel, *more):
+    """The credential is issued through normal group processing (0), and the
+    accepted anchor is given to the other members."""
+    msg, said = propose_issue(tel)
+    receive(tel.signed)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more, timeout="10")
+    assert rc == 0, err
+    assert group_tel_state(tel, tel.iss)["tels"] == [(0, tel.iss.said)] and notes() == []
+    share_accepted(tel.group, 2)
 
 
 def test_join_registry_under_auto_needs_a_name_and_writes_nothing(cli, scratch, jpost, no_input):
@@ -2397,31 +2382,81 @@ def test_join_registry_under_auto_needs_a_name_and_writes_nothing(cli, scratch, 
 
 def test_join_registry_signs_the_exact_anchor_and_reports_the_deadline(cli, scratch, jpost, monkeypatch, no_input):
     """At a terminal the vcp proposal is approved and named; the member's
-    own signature on the anchor is stored with the others' (legacy parsed it
-    as a remote source, and the Kevery dropped it), so the group's anchor is
-    accepted. The registry itself does not complete (F-66): the deadline is
-    reported as 7 with what is stored, and the notice is kept."""
+    own signature on the anchor is stored with the others' it holds (legacy
+    parsed it as a remote source, and the Kevery dropped it). Member 3's
+    signature is withheld, so the 3-of-3 anchor stays partially signed and
+    the registry cannot complete: the deadline is 7 with what is stored, the
+    vcp kept pending in the library escrow, and the notice kept."""
     tel = tel_group()
     msg, said = propose_registry(tel)
-    receive(tel.signed)
+    receive(tel.signed[:1])                                      # member 3's signature withheld
     rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"))
     assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "registry" in err, err
-    assert anchor_sigs(tel) == {0, 1, 2}
-    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=1)) == anchor_said(tel)
+    assert anchor_sigs(tel) == {0, 1}
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=1)) is None
+    assert group_tel_state(tel, tel.vcp) == dict(ancs=None, tels=[], ctel=None, pending=[tel.vcp.said])
     assert tel_state(lambda reger: reger.regs.get(keys=("reg",))) is not None
     assert notes() == [("/multisig/vcp", said)] and join_stores_reopenable()
 
 
-@pytest.mark.xfail(strict=True, reason=F66)
+def spy_registrar(monkeypatch):
+    """Record each Registrar.complete(pre, sn) answer with the Registrar's
+    own publication cue (witPub.sent) at that moment."""
+    from keri.vdr import credentialing
+    calls, original = [], credentialing.Registrar.complete
+
+    def complete(self, pre, sn=0):
+        result = original(self, pre, sn=sn)
+        calls.append((pre, sn, result, bool(self.witPub.sent(said=pre))))
+        return result
+    monkeypatch.setattr(credentialing.Registrar, "complete", complete)
+    return calls
+
+
+def group_tel_state(tel, serder):
+    """Accepted TEL state for ``serder`` in the member keystore."""
+    from keri.core import Seqner
+    from keri.db.dbing import dgKey
+
+    def read(reger):
+        couple = reger.ancs.get(keys=dgKey(serder.pre, serder.said))
+        ctel = reger.ctel.get(keys=(serder.pre, Seqner(sn=serder.sn).qb64))
+        return dict(ancs=None if couple is None else (couple[0].num, couple[1].qb64),
+                    tels=[(on, v) for (_,), on, v in reger.tels.getAllItemIter(keys=serder.pre)],
+                    ctel=None if ctel is None else ctel.qb64,
+                    pending=[v for (pre,), _, v in reger.taes.getAllItemIter() if pre == serder.pre]
+                    + [v for (pre,), _, v in reger.oots.getAllItemIter() if pre == serder.pre])
+    return tel_state(read)
+
+
+def group_anchor_completed(tel, sn):
+    """The group's anchor at ``sn`` is the member's accepted KEL event and its
+    completion digest (cgms) is recorded, as for any joined group event."""
+    from keri.core import Number
+    said = anchor_said(tel)
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=sn)) == said
+    assert db_read(lambda db: db.cgms.get(keys=(tel.group.pre, Number(sn=sn).qb64))).qb64 == said
+    return said
+
+
 def test_join_registry_completes_once_the_library_escrow_keeps_the_vcp(cli, scratch, jpost, monkeypatch, no_input):
+    """W-59 (H-23): the vcp waits in the library's anchorless escrow until
+    the Registrar records the group's anchor after the Counselor completes;
+    normal group processing then accepts it and the registry completes: 0."""
     tel = tel_group()
     msg, said = propose_registry(tel)
     receive(tel.signed)
+    calls = spy_registrar(monkeypatch)
     rc, out, err = join_tel(cli, monkeypatch, msg, ("y", "reg"), timeout="10")
     assert rc == 0, err
-    assert f"Registry {tel.vcp.pre} created." in out and notes() == []
-    from keri.core import Seqner
-    assert tel_state(lambda reger: reger.ctel.get(keys=(tel.vcp.pre, Seqner(sn=0).qb64))).qb64 == anchor_said(tel)
+    assert out.splitlines()[-1] == f"Registry {tel.vcp.pre} created." and out.count("created") == 1
+    assert calls and calls[-1] == (tel.vcp.pre, 0, True, True)
+    assert anchor_sigs(tel) == {0, 1, 2}                              # three members' signatures
+    anchor = group_anchor_completed(tel, 1)
+    state = group_tel_state(tel, tel.vcp)
+    assert state == dict(ancs=(1, anchor), tels=[(0, tel.vcp.said)], ctel=anchor, pending=[])
+    assert tel_state(lambda reger: reger.regs.get(keys=("reg",)).registryKey) == tel.vcp.pre
+    assert notes() == [] and join_stores_reopenable()
 
 
 @pytest.mark.parametrize("case,rc_,code_", [
@@ -2467,38 +2502,79 @@ def test_join_registry_anchor_must_seal_the_vcp_and_be_signed_by_its_sender(cli,
 def test_join_issuance_ingests_the_anchor_signatures(cli, scratch, jpost, monkeypatch, no_input, version):
     """#2960: the iss proposal's pathed anchor signatures (v2-genus under a
     v1 body, F-58) are ingested with the member's own, under the default and
-    under an explicit --version 1.0, and the group's anchor is accepted.
-    Completion is F-66 (7). The registry precondition is fixture-accepted."""
+    under an explicit --version 1.0, the group's anchor is accepted, and the
+    issuance completes through normal group processing (W-59): 0."""
     more = () if version is None else ("--version", version)
     tel = tel_group()
     registry_precondition(cli, monkeypatch, tel, *more)
     msg, said = propose_issue(tel)
     receive(tel.signed)
-    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
-    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "credential issuance" in err, err
+    calls = spy_credentialer(monkeypatch)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more, timeout="10")
+    assert rc == 0, err
+    assert out.splitlines()[-1] == f"Credential {tel.creder.said} complete."
+    assert calls and calls[-1] == (tel.creder.said, True)
     assert anchor_sigs(tel) == {0, 1, 2}
-    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=2)) == anchor_said(tel)
-    assert ("/multisig/iss", said) in notes()
+    anchor = group_anchor_completed(tel, 2)
+    assert group_tel_state(tel, tel.iss) == dict(ancs=(2, anchor), tels=[(0, tel.iss.said)], ctel=anchor, pending=[])
+
+    def saved(reger):
+        said_ = tel.creder.said
+        return (reger.creds.get(keys=(said_,)).said, reger.saved.get(keys=(said_,)).qb64,
+                reger.ccrd.get(keys=(said_,)).said)
+    assert tel_state(saved) == (tel.creder.said,) * 3
+    assert notes() == [] and join_stores_reopenable()
 
 
 @pytest.mark.parametrize("version", [None, "1.0"])
 def test_join_revocation_ingests_the_anchor_signatures(cli, scratch, jpost, monkeypatch, no_input, version):
+    """The rev proposal's anchor signatures are ingested with the member's
+    own; the revocation completes through normal group processing: 0."""
     more = () if version is None else ("--version", version)
     tel = tel_group()
     registry_precondition(cli, monkeypatch, tel, *more)
-    msg, said = propose_issue(tel)
-    receive(tel.signed)
-    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
-    assert rc == 7, err
-    fixture_accept_tel(tel, tel.iss, 2, credential=True)
-    drop_notes()
+    issuance_precondition(cli, monkeypatch, tel, *more)
     msg, said, rev = propose_revoke(tel)
     receive(tel.signed)
-    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more)
-    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and "revocation" in err, err
+    calls = spy_registrar(monkeypatch)
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",), *more, timeout="10")
+    assert rc == 0, err
+    assert f"Credential {tel.creder.said} revoked." in out.splitlines()
+    assert calls and calls[-1] == (tel.creder.said, 1, True, True)
     assert anchor_sigs(tel) == {0, 1, 2}
-    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=3)) == anchor_said(tel)
-    assert ("/multisig/rev", said) in notes()
+    anchor = group_anchor_completed(tel, 3)
+    assert group_tel_state(tel, rev) == dict(ancs=(3, anchor), tels=[(0, tel.iss.said), (1, rev.said)],
+                                             ctel=anchor, pending=[])
+    assert notes() == [] and join_stores_reopenable()
+
+
+@pytest.mark.parametrize("route", ["iss", "rev"])
+def test_join_credential_event_reports_the_deadline_while_a_signature_is_withheld(cli, scratch, jpost, monkeypatch,
+                                                                               no_input, route):
+    """Member 3's signature on the anchor is withheld, so the 3-of-3 anchor
+    stays partially signed: 7, the member's and member 2's signatures
+    stored, the TEL event kept pending in the library escrow, nothing
+    accepted or completed, and the notice kept."""
+    tel = tel_group()
+    registry_precondition(cli, monkeypatch, tel)
+    if route == "iss":
+        msg, said = propose_issue(tel)
+        serder, sn, phrase = tel.iss, 2, "credential issuance"
+    else:
+        issuance_precondition(cli, monkeypatch, tel)
+        msg, said, serder = propose_revoke(tel)
+        sn, phrase = 3, "revocation"
+    receive(tel.signed[:1])                                      # member 3's signature withheld
+    rc, out, err = join_tel(cli, monkeypatch, msg, ("y",))
+    assert rc == 7 and err_code(err) == "OPERATION_TIMEOUT" and phrase in err, err
+    assert anchor_sigs(tel) == {0, 1}
+    assert db_read(lambda db: db.kels.getLast(keys=tel.group.pre, on=sn)) is None
+    state = group_tel_state(tel, serder)
+    assert state["ancs"] is None and state["ctel"] is None and state["pending"] == [serder.said]
+    assert serder.said not in [v for _, v in state["tels"]]
+    if route == "iss":
+        assert tel_state(lambda reger: reger.ccrd.get(keys=(tel.creder.said,))) is None
+    assert (f"/multisig/{route}", said) in notes() and join_stores_reopenable()
 
 
 def test_join_issuance_unknown_schema_signs_nothing(cli, scratch, jpost, monkeypatch, no_input):
@@ -2659,7 +2735,8 @@ def test_s3_join_stays_legacy_without_sidecar_and_discloses_its_limits():
     for disclosed in ("--auto never prompts", "refused under --auto (8)", "with no terminal the command refuses (8)",
                       "the Multiplexor never checks that a proposal's sender belongs to the group",
                       "what is signed is what is shown", "the pass goes on", "a deadline is 7 and cancellation 130",
-                      "ingested as a local source", "Known limit (F-66"):
+                      "ingested as a local source", "join does not replay the escrow.",
+                      "waits in the library's anchorless escrow until the group's anchor is recorded"):
         assert disclosed in doc, disclosed
 
 

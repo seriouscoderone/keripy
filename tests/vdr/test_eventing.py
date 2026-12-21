@@ -1164,6 +1164,274 @@ def test_w50_cached_restored_and_shared_tevers_stay_independent(monkeypatch, cap
         assert val not in repr(sink.calls) and deb not in repr(sink.calls)
 
 
+# ---------------------------------------------------------------------------
+# W-59 (H-23, W-58): the anchorless (taes) and out-of-order (oots) escrows
+# keep a pending TEL candidate (F-66) and remove only the digest that was
+# decided (F-67). Real Reger/Baser stores; the escrow loops' own log records
+# give each decision's exception class independently of the deletion.
+
+import logging
+from contextlib import contextmanager
+
+from keri import OutOfOrderError
+from keri.core import Number
+
+W59_DT = "2026-12-21T00:00:0{}.000000+00:00"
+W59_VCDIG = "EEBp64Aw2rsjdJpAR0e2qCq3jX7q7gLld3LjAwZgaLXU"
+W59_OTHER = "ECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+
+class W59Records(logging.Handler):
+    def __init__(self):
+        super().__init__(level=1)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@contextmanager
+def w59_log(monkeypatch):
+    """Swap the escrow module's shared logger for a private DEBUG one (the
+    shared logger also writes to syslog); yield the captured records."""
+    handler = W59Records()
+    private = logging.Logger("w59.capture", level=logging.DEBUG)
+    private.propagate = False
+    private.addHandler(handler)
+    with monkeypatch.context() as m:
+        m.setattr(w50ev, "logger", private)
+        yield handler.records
+
+
+def w59_decisions(records, tag):
+    """(outcome, exception class, message) of each escrow decision logged
+    for queue ``tag`` ("ANC" or "OOO")."""
+    out = []
+    for r in records:
+        if not isinstance(r.msg, str) or not r.msg.startswith(f"Tevery {tag} unescrow"):
+            continue
+        outcome = ("kept" if "unescrow failed" in r.msg else
+                   "removed" if "unescrowed" in r.msg else "accepted")
+        if outcome == "accepted":
+            continue
+        out.append((outcome, r.exc_info[0] if r.exc_info else None, str(r.args[0]) if r.args else ""))
+    return out
+
+
+def w59_queue(sub):
+    return [(keys[0], on, val) for keys, on, val in sub.getAllItemIter()]
+
+
+def w59_tels(reg, pre):
+    return [(on, val) for (_,), on, val in reg.tels.getAllItemIter(keys=pre)]
+
+
+@contextmanager
+def w59_stores():
+    with openDB() as db, openKS() as kpr, openReger(db=db) as reg:
+        hby, hab = buildHab(db, kpr, version=Vrsn_1_0, kind=Kinds.json)
+        yield db, hab, reg, Tevery(reger=reg, db=db)
+
+
+def w59_vcp(hab):
+    return incept(hab.pre, baks=[], toad=0, cnfg=[TraitDex.NoBackers], code=MtrDex.Blake3_256,
+                  version=Vrsn_1_0, kind=Kinds.json)
+
+
+def w59_record_anchor(reg, serder, seqner, saider):
+    """The anchor couple, written exactly as the group Registrar does once
+    the Counselor completes (credentialing.Registrar.processMultisigEscrow)."""
+    reg.ancs.put(keys=dgKey(serder.pre, serder.said), val=(Number(num=seqner.sn), Diger(qb64=saider.qb64)))
+
+
+def w59_pending_vcp(hab, reg, tvy):
+    """A valid vcp received before its group anchor exists: escrowed
+    anchorless with its raw event, and no anchor couple."""
+    vcp = w59_vcp(hab)
+    with pytest.raises(MissingAnchorError):
+        tvy.processEvent(serder=vcp)
+    assert w59_queue(reg.taes) == [(vcp.pre, 0, vcp.said)]
+    assert reg.tvts.get(keys=dgKey(vcp.pre, vcp.said)) is not None
+    assert reg.ancs.get(keys=dgKey(vcp.pre, vcp.said)) is None
+    return vcp
+
+
+def w59_not_accepted(reg, tvy, vcp):
+    assert w59_tels(reg, vcp.pre) == []
+    assert vcp.pre not in dict.keys(reg.tevers) and reg.states.get(keys=vcp.pre) is None
+
+
+def test_w59_f66_unanchored_vcp_stays_pending_until_its_anchor_arrives(monkeypatch):
+    with w59_stores() as (db, hab, reg, tvy):
+        vcp = w59_pending_vcp(hab, reg, tvy)
+        raw = reg.tvts.get(keys=dgKey(vcp.pre, vcp.said))
+        with w59_log(monkeypatch) as records:
+            for n in (1, 2, 3):                                   # repeated unanchored passes
+                tvy.processEscrowAnchorless()
+                assert w59_queue(reg.taes) == [(vcp.pre, 0, vcp.said)], n
+                assert reg.tvts.get(keys=dgKey(vcp.pre, vcp.said)) == raw
+                w59_not_accepted(reg, tvy, vcp)
+        msg = f"ANC Missing escrowed anchor at dig = {vcp.said}"
+        assert w59_decisions(records, "ANC") == [("kept", MissingAnchorError, msg)] * 3
+
+        seqner, saider = _w50_anchor(hab, vcp)                    # the group's anchor, through the KEL
+        w59_record_anchor(reg, vcp, seqner, saider)
+        with w59_log(monkeypatch) as records:
+            tvy.processEscrowAnchorless()
+        assert w59_decisions(records, "ANC") == []
+        assert w59_queue(reg.taes) == []
+        assert w59_tels(reg, vcp.pre) == [(0, vcp.said)]          # accepted exactly once
+        assert tvy.tevers[vcp.pre].sn == 0 and reg.states.get(keys=vcp.pre) is not None
+        number, diger = reg.ancs.get(keys=dgKey(vcp.pre, vcp.said))
+        assert (number.num, diger.qb64) == (seqner.sn, saider.qb64)   # (ctel is the Registrar's: CLI test)
+
+        before = _w50_tel(reg, vcp.pre)
+        with w59_log(monkeypatch) as records:
+            tvy.processEscrowAnchorless()                         # idempotent
+            tvy.processEscrows()
+        assert _w50_tel(reg, vcp.pre) == before and w59_decisions(records, "ANC") == []
+
+
+def test_w59_anchor_recorded_before_the_first_pass_is_accepted_on_it():
+    """Control: the same path with the anchor in place before any pass."""
+    with w59_stores() as (db, hab, reg, tvy):
+        vcp = w59_pending_vcp(hab, reg, tvy)
+        seqner, saider = _w50_anchor(hab, vcp)
+        w59_record_anchor(reg, vcp, seqner, saider)
+        tvy.processEscrowAnchorless()
+        assert w59_queue(reg.taes) == [] and w59_tels(reg, vcp.pre) == [(0, vcp.said)]
+        assert tvy.tevers[vcp.pre].sn == 0
+
+
+def test_w59_an_anchor_that_does_not_seal_the_event_keeps_it_pending(monkeypatch):
+    """Negative: the recorded anchor is a real KEL event that seals something
+    else, so the event is not accepted and stays pending (MissingAnchorError)."""
+    with w59_stores() as (db, hab, reg, tvy):
+        vcp = w59_pending_vcp(hab, reg, tvy)
+        seal = SealEvent(i=vcp.pre, s="0", d=W59_OTHER)
+        rot = SerderKERI(raw=hab.rotate(data=[seal._asdict()], framed=True, gvrsn=Vrsn_1_0, version=Vrsn_1_0,
+                                        kind=Kinds.json))
+        w59_record_anchor(reg, vcp, Seqner(sn=int(rot.ked["s"], 16)), Diger(qb64=rot.said))
+        with w59_log(monkeypatch) as records:
+            for _ in range(2):
+                tvy.processEscrowAnchorless()
+                assert w59_queue(reg.taes) == [(vcp.pre, 0, vcp.said)]
+                w59_not_accepted(reg, tvy, vcp)
+        assert [(o, e) for o, e, _ in w59_decisions(records, "ANC")] == [("kept", MissingAnchorError)] * 2
+
+
+@pytest.mark.parametrize("queue,tag", [("taes", "ANC"), ("oots", "OOO")])
+def test_w59_missing_raw_event_is_a_validation_error_removing_only_that_digest(monkeypatch, queue, tag):
+    with w59_stores() as (db, hab, reg, tvy):
+        sub = getattr(reg, queue)
+        sub.add(keys=W59_VCDIG, on=0, val=W59_OTHER)              # no tvts row for this digest
+        keep = issue(vcdig=W59_VCDIG, regk=w59_vcp(hab).pre, version=Vrsn_1_0, dt=W59_DT.format(1))
+        sub.add(keys=W59_VCDIG, on=0, val=keep.said)              # a sibling waiting for its anchor
+        reg.tvts.put(keys=dgKey(keep.pre, keep.said), val=keep.raw)
+        if queue == "oots":
+            reg.ancs.put(keys=dgKey(keep.pre, keep.said), val=(Number(num=1), Diger(qb64=W59_OTHER)))
+        with w59_log(monkeypatch) as records:
+            getattr(tvy, "processEscrowAnchorless" if queue == "taes" else "processEscrowOutOfOrders")()
+        removed = [d for d in w59_decisions(records, tag) if d[0] == "removed"]
+        assert removed == [("removed", ValidationError, f"{tag} Missing escrowed event at dig = {W59_OTHER}")]
+        assert w59_queue(sub) == [(W59_VCDIG, 0, keep.said)]
+
+
+def test_w59_oots_missing_anchor_is_still_a_validation_error_and_removed(monkeypatch):
+    """Out-of-order escrow without an anchor couple stays distinct from the
+    anchorless queue: ValidationError, and only that digest is removed."""
+    with w59_stores() as (db, hab, reg, tvy):
+        regk = w59_vcp(hab).pre
+        gone, keep = (issue(vcdig=W59_VCDIG, regk=regk, version=Vrsn_1_0, dt=W59_DT.format(i)) for i in (1, 2))
+        for serder in (gone, keep):
+            reg.tvts.put(keys=dgKey(serder.pre, serder.said), val=serder.raw)
+            reg.oots.add(keys=serder.pre, on=0, val=serder.said)
+        reg.ancs.put(keys=dgKey(keep.pre, keep.said), val=(Number(num=1), Diger(qb64=W59_OTHER)))
+        with w59_log(monkeypatch) as records:
+            tvy.processEscrowOutOfOrders()
+        removed = [d for d in w59_decisions(records, "OOO") if d[1] is ValidationError]
+        assert removed[0] == ("removed", ValidationError, f"OOO Missing escrowed anchor at dig = {gone.said}")
+        assert gone.said not in [v for *_, v in w59_queue(reg.oots)]
+        assert reg.tvts.get(keys=dgKey(gone.pre, gone.said)) is not None        # escrow row only
+
+
+def test_w59_out_of_order_revocation_waits_for_its_issuance(monkeypatch):
+    """A real out-of-order predecessor wait: the revocation is kept while the
+    issuance is missing and accepted once the issuance is."""
+    with w59_stores() as (db, hab, reg, tvy):
+        vcp = w59_vcp(hab)
+        tvy.processEvent(serder=vcp, **dict(zip(("seqner", "saider"), _w50_anchor(hab, vcp))))
+        iss = issue(vcdig=W59_VCDIG, regk=vcp.pre, version=Vrsn_1_0, dt=W59_DT.format(1))
+        rev = revoke(vcdig=W59_VCDIG, regk=vcp.pre, dig=iss.said, version=Vrsn_1_0, dt=W59_DT.format(2))
+        iss_anchor, rev_anchor = _w50_anchor(hab, iss), _w50_anchor(hab, rev)
+        with pytest.raises(OutOfOrderError):
+            tvy.processEvent(serder=rev, seqner=rev_anchor[0], saider=rev_anchor[1])
+        with w59_log(monkeypatch) as records:
+            for _ in range(2):
+                tvy.processEscrowOutOfOrders()
+                # distinct digests: re-escrow at sn > 0 can repeat a row (dbing.putOnIoDupVals
+                # checks duplicates at on=0 only; outside W-59, see evidence residuals)
+                assert {(k, on, v) for k, on, v in w59_queue(reg.oots)} == {(rev.pre, 1, rev.said)}
+        assert w59_decisions(records, "OOO") == []
+        tvy.processEvent(serder=iss, seqner=iss_anchor[0], saider=iss_anchor[1])
+        tvy.processEscrowOutOfOrders()
+        assert w59_queue(reg.oots) == []
+        assert w59_tels(reg, W59_VCDIG) == [(0, iss.said), (1, rev.said)]
+        assert tvy.tevers[vcp.pre].vcSn(W59_VCDIG) == 1
+
+
+W59_PENDING = {"taes": MissingAnchorError, "oots": OutOfOrderError}
+
+
+@pytest.mark.parametrize("queue", ["taes", "oots"])
+@pytest.mark.parametrize("branch", ["success", "error", "both"])
+@pytest.mark.parametrize("first", ["decided", "sibling"])
+def test_w59_f67_a_decision_removes_only_its_own_digest(monkeypatch, queue, branch, first):
+    """Two digests at one prefix and ordinal: one is decided (accepted, or
+    rejected by the generic path) while its sibling stays pending for the
+    queue's own reason, or is separately rejected ("both"). An adjacent
+    ordinal and another prefix stay pending. Real iteration and removal;
+    only processEvent's outcome is controlled."""
+    with w59_stores() as (db, hab, reg, tvy):
+        sub = getattr(reg, queue)
+        regk = w59_vcp(hab).pre
+        decided, sibling = (issue(vcdig=W59_VCDIG, regk=regk, version=Vrsn_1_0, dt=W59_DT.format(i)) for i in (1, 2))
+        adjacent = revoke(vcdig=W59_VCDIG, regk=regk, dig=decided.said, version=Vrsn_1_0, dt=W59_DT.format(3))
+        other = issue(vcdig=W59_OTHER, regk=regk, version=Vrsn_1_0, dt=W59_DT.format(4))
+        order = [decided, sibling] if first == "decided" else [sibling, decided]
+        for serder in (*order, adjacent, other):
+            reg.tvts.put(keys=dgKey(serder.pre, serder.said), val=serder.raw)
+            reg.ancs.put(keys=dgKey(serder.pre, serder.said), val=(Number(num=1), Diger(qb64=W59_OTHER)))
+            sub.add(keys=serder.pre, on=serder.sn, val=serder.said)
+        assert [v for k, on, v in w59_queue(sub) if (k, on) == (W59_VCDIG, 0)] == [s.said for s in order]
+
+        visits = []
+
+        def controlled(serder, seqner=None, saider=None, wigers=None, **kwa):
+            visits.append(serder.said)
+            if serder.said == decided.said:
+                if branch == "success":
+                    return None
+                raise ValidationError("rejected")
+            if serder.said == sibling.said and branch == "both":
+                raise ValidationError("rejected")
+            raise W59_PENDING[queue]("still pending")
+
+        monkeypatch.setattr(tvy, "processEvent", controlled)
+        run = tvy.processEscrowAnchorless if queue == "taes" else tvy.processEscrowOutOfOrders
+        run()
+        assert sorted(visits) == sorted(s.said for s in (decided, sibling, adjacent, other))   # no cursor skip
+        survivors = [s for s in (sibling, adjacent, other) if not (s is sibling and branch == "both")]
+        assert sorted(v for *_, v in w59_queue(sub)) == sorted(s.said for s in survivors)
+        for s in (decided, sibling, adjacent, other):
+            assert reg.tvts.get(keys=dgKey(s.pre, s.said)) is not None      # escrow rows only
+        visits.clear()
+        run()
+        assert sorted(visits) == sorted(s.said for s in survivors)
+        assert sorted(v for *_, v in w59_queue(sub)) == sorted(s.said for s in survivors)
+
+
+
 if __name__ == "__main__":
     #test_tever_escrow()
     #test_tevery_process_escrow()
