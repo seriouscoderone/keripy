@@ -96,14 +96,13 @@ class RevokeDoer(doing.DoDoer):
 
             mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/credential"],
                                   verifier=self.verifier, exc=exc)
-        except BaseException:
+            doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.postman]
+            self.toRemove = list(doers)
+            doers.extend([doing.doify(self.revokeDo)])
+            super(RevokeDoer, self).__init__(doers=doers, **kwa)
+        except BaseException:                         # anywhere in the constructor (W-51 M1)
             create.close_owned(owned)
             raise
-
-        doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.postman]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.revokeDo)])
-        super(RevokeDoer, self).__init__(doers=doers, **kwa)
 
     def revokeDo(self, tymth, tock=0.0, **kwa):
         """  Revoke Credential doer method

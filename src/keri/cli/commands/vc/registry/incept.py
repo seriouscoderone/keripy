@@ -175,15 +175,15 @@ class RegistryInceptor(doing.DoDoer):
             loadHandlers(exc, mux)
 
             mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"], exc=exc, kind=Kinds.json)
-        except BaseException:
+            self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=counselor)
+            doers = [self.hbyDoer, counselor, self.registrar, self.postman, mbx]
+            self.toRemove = list(doers)
+
+            doers.extend([doing.doify(self.inceptDo, **kwa)])
+            super(RegistryInceptor, self).__init__(doers=doers)
+        except BaseException:                         # anywhere in the constructor (W-51 M1)
             create.close_owned(owned)
             raise
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=counselor)
-        doers = [self.hbyDoer, counselor, self.registrar, self.postman, mbx]
-        self.toRemove = list(doers)
-
-        doers.extend([doing.doify(self.inceptDo, **kwa)])
-        super(RegistryInceptor, self).__init__(doers=doers)
 
     def inceptDo(self, tymth, tock=0.0, **kwa):
         """ Process incoming messages to incept a credential registry

@@ -459,6 +459,17 @@ def err_code(err):
     return found.group(1) if found else None
 
 
+def own_base_fails(klass, original, boom):
+    """DoDoer.__init__ that fails only for the command's own doer (its
+    super().__init__, the last step of the constructor); Counselor and the
+    other DoDoers it builds first still initialise."""
+    def init(self, *a, **k):
+        if type(self) is klass:
+            return boom()
+        return original(self, *a, **k)
+    return init
+
+
 # ---------------------------------------------------------------------------
 # vc registry incept
 # ---------------------------------------------------------------------------
@@ -515,13 +526,21 @@ def test_incept_group_issuer_without_usage_needs_input_before_effects(cli, scrat
     assert all_stores(scratch, "grp") == before
 
 
-def test_incept_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+@pytest.mark.parametrize("site", ["Regery", "Counselor", "Notifier", "MailboxDirector", "Registrar", "DoDoer"])
+def test_incept_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input, site):
+    """D-VC-CREATE-HANDLE on registry incept: a failure at any constructor
+    after the Habery opened, including Registrar and the DoDoer base (W-51
+    review M1), closes every store it opened."""
+    from hio.base import doing
     from keri.cli.commands.vc.registry import incept
 
     def boom(*a, **k):
         raise RuntimeError("late constructor")
     v1_issuer(registry=False)
-    monkeypatch.setattr(incept, "MailboxDirector", boom)
+    if site == "DoDoer":
+        monkeypatch.setattr(doing.DoDoer, "__init__", own_base_fails(incept.RegistryInceptor, doing.DoDoer.__init__, boom))
+    else:
+        monkeypatch.setattr(incept, site, boom)
     rc, out, err = cli(*INCEPT, "--name", V1, "--alias", "iss", "--registry-name", "reg")
     assert rc == 1 and "late constructor" not in out + err
     assert reopenable()
@@ -585,17 +604,22 @@ def test_create_prechecks_refuse_before_writable_setup(cli, scratch, monkeypatch
     assert all_stores(scratch) == before
 
 
-@pytest.mark.parametrize("site", ["Regery", "Notifier", "MailboxDirector", "Credentialer"])
+@pytest.mark.parametrize("site", ["Regery", "Counselor", "Registrar", "Notifier", "MailboxDirector",
+                                  "Credentialer", "DoDoer"])
 def test_create_handle_every_owner_closes_on_a_constructor_failure(cli, scratch, monkeypatch, no_input, site):
     """D-VC-CREATE-HANDLE: a failure at any constructor after the Habery
     opened closes the Habery, the Reger and the Noter (whichever opened),
     and keeps the primary failure."""
+    from hio.base import doing
     from keri.cli.commands.vc import create
     made = v1_issuer()
 
     def boom(*a, **k):
         raise RuntimeError("constructor " + site)
-    monkeypatch.setattr(create, site, boom)
+    if site == "DoDoer":
+        monkeypatch.setattr(doing.DoDoer, "__init__", own_base_fails(create.CredentialIssuer, doing.DoDoer.__init__, boom))
+    else:
+        monkeypatch.setattr(create, site, boom)
     rc, out, err = cli(*create_argv(made, "--data", json.dumps({"n": "x"})))
     assert rc == 1 and out == "" and err_code(err) == "INTERNAL_ERROR"
     assert reopenable()
@@ -665,10 +689,18 @@ def test_revoke_an_already_revoked_credential_is_refused_before_effects(cli, scr
     assert all_stores(scratch) == before and tel_state(made) == "rev"
 
 
-def test_revoke_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+@pytest.mark.parametrize("site", ["Regery", "Counselor", "Registrar", "Notifier", "MailboxDirector", "DoDoer"])
+def test_revoke_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input, site):
+    from hio.base import doing
     from keri.cli.commands.vc import revoke
     made = v1_issuer(credential=True)
-    monkeypatch.setattr(revoke, "MailboxDirector", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("late")))
+
+    def boom(*a, **k):
+        raise RuntimeError("late")
+    if site == "DoDoer":
+        monkeypatch.setattr(doing.DoDoer, "__init__", own_base_fails(revoke.RevokeDoer, doing.DoDoer.__init__, boom))
+    else:
+        monkeypatch.setattr(revoke, site, boom)
     sn = kel_sn(made)
     rc, out, err = cli(*revoke_argv(made))
     assert rc == 1 and err_code(err) == "INTERNAL_ERROR"

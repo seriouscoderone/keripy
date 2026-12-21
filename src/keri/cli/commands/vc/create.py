@@ -402,15 +402,14 @@ class CredentialIssuer(doing.DoDoer):
             except ConfigurationError:
                 # the legacy command printed the library text and returned a half-built doer
                 raise _credential_invalid() from None
-        except BaseException:
+            doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.credentialer, self.postman]
+            self.toRemove = list(doers)
+
+            doers.extend([doing.doify(self.createDo)])
+            super(CredentialIssuer, self).__init__(doers=doers)
+        except BaseException:                         # anywhere in the constructor (W-51 M1)
             close_owned(owned)
             raise
-
-        doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.credentialer, self.postman]
-        self.toRemove = list(doers)
-
-        doers.extend([doing.doify(self.createDo)])
-        super(CredentialIssuer, self).__init__(doers=doers)
 
     def createDo(self, tymth, tock=0.0, **kwa):
         """  Issue Credential doer method
