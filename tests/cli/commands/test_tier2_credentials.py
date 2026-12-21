@@ -778,3 +778,369 @@ def test_s2_sources_have_no_unguarded_input_or_print_and_return():
         assert not re.search(r"(?<![\w.])input\(", code), path
         assert not re.search(r"print\([^)]*\)\s*\n\s*return\b", source), path
         assert "return -1" not in source, path
+
+
+# ===========================================================================
+# W-52 / P3-T2-credentials S3, Path 1: vc import_ stays a legacy leaf (no
+# sidecar, human output only) with in-place safety fixes (F-44, F-45).
+# ===========================================================================
+
+VCIMPORT = ("vc", "import_")
+HOLDER = "w52h"
+
+
+def holder(schema=True):
+    """A separate keystore with no identifiers and no registry store,
+    optionally holding the credential-shaped schema."""
+    from keri.app import habbing
+    from keri.core import Salter, Schemer
+    hby = habbing.Habery(name=HOLDER, temp=False, salt=Salter(raw=b"w52holder0000000").qb64, free=True)
+    try:
+        if schema:
+            raw, said = credential_schema()
+            hby.db.schema.pin(keys=(said,), val=Schemer(raw=raw))
+    finally:
+        hby.close()
+
+
+def issuer_stream(made, *parts, name=V1):
+    """The issuer's material for ``made.said`` as a CESR stream, in the
+    order given: "kel", "tel" (registry then credential) and "acdc" (the
+    credential with its anchor attachment, as kli vc export writes it)."""
+    from keri.app import serialize
+    from keri.db import basing
+    from keri.vdr.eventing import Reger
+    parts = parts or ("kel", "tel", "acdc")
+    db = basing.Baser(name=name, temp=False, reopen=True)
+    reger = Reger(name=name, temp=False, reopen=True, db=db)
+    out = bytearray()
+    try:
+        creder, *_ = reger.cloneCred(said=made.said)
+        for part in parts:
+            if part == "kel":
+                for msg in db.clonePreIter(pre=creder.israid):
+                    out.extend(msg)
+            elif part == "tel":
+                for pre in (creder.regid, creder.said):
+                    for msg in reger.clonePreIter(pre=pre):
+                        out.extend(msg)
+            else:
+                prefixer, number, diger = reger.cancs.get(keys=(creder.said,))
+                out.extend(serialize(creder, prefixer, number, diger))
+    finally:
+        reger.close()
+        db.close()
+    return bytes(out)
+
+
+def stream_file(tmp_path, data, fn="cred.cesr"):
+    path = tmp_path / fn
+    path.write_bytes(data)
+    return str(path)
+
+
+def holder_state(said):
+    """(saved, creds row, escrows holding it, TEL ilk) in the holder."""
+    from keri.cli.commands.vc import import_
+    from keri.db.basing import Baser
+    from keri.vdr.eventing import Reger
+    db = Baser(name=HOLDER, temp=False, reopen=True)
+    reger = Reger(name=HOLDER, temp=False, reopen=True, db=db)
+    try:
+        saved, pending, tel = import_.markers(reger, said)
+        return saved, reger.creds.get(keys=(said,)) is not None, pending, tel
+    finally:
+        reger.close()
+        db.close()
+
+
+def import_argv(path, *more):
+    return (*VCIMPORT, "--name", HOLDER, "--file", path, *more)
+
+
+def count_passes(monkeypatch):
+    from keri.cli.commands.vc import import_
+    calls = []
+    original = import_.ImportDoer.escrows
+
+    def escrows(self):
+        calls.append(1)
+        return original(self)
+    monkeypatch.setattr(import_.ImportDoer, "escrows", escrows)
+    return calls
+
+
+def test_import_said_full_stream_is_accepted_and_every_store_closes(cli, scratch, tmp_path, monkeypatch, no_input):
+    """The success goal is saved plus a recorded TEL state. A keystore with
+    no registry store still gets one (legacy kept). The Reger is closed: the
+    legacy command left it open."""
+    made = v1_issuer(credential=True)
+    holder()
+    reg = os.path.join(scratch.primary, "keri", "reg", HOLDER)
+    assert not os.path.exists(reg)
+    passes = count_passes(monkeypatch)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made)), "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n"
+    assert "every pending (escrowed) event in this keystore" in err and "already accepted" not in err
+    assert holder_state(made.said) == (True, True, (), "iss")
+    assert os.path.exists(reg) and reopenable(HOLDER)
+    assert 1 <= len(passes) <= 7 + 2
+
+
+def test_import_said_escrowed_credential_is_not_reported_imported(cli, scratch, tmp_path, monkeypatch, no_input):
+    """F-44: the credential alone (no KEL, no TEL) is escrowed for its
+    registry, and the Verifier still writes its creds row. The legacy
+    command printed "Credential successfully imported." for it; now it is
+    IMPORT_INCOMPLETE (5), says what it waits for, and stops after a pass
+    that changes nothing (bounded, no wait for ever)."""
+    made = v1_issuer(credential=True)
+    holder()
+    passes = count_passes(monkeypatch)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made, "acdc")), "--said", made.said))
+    assert rc == 5 and out == "" and err_code(err) == "IMPORT_INCOMPLETE" and "registry state" in err
+    assert holder_state(made.said) == (False, True, ("mre",), None)
+    assert len(passes) == 2 and reopenable(HOLDER)
+
+
+def test_import_said_missing_schema_is_pending_not_imported(cli, scratch, tmp_path, no_input):
+    made = v1_issuer(credential=True)
+    holder(schema=False)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made)), "--said", made.said))
+    assert rc == 5 and out == "" and err_code(err) == "IMPORT_INCOMPLETE" and "schema" in err
+    saved, creds, pending, _ = holder_state(made.said)
+    assert (saved, creds, pending) == (False, True, ("mse",))
+
+
+def test_import_said_out_of_order_stream_resolves_within_the_cap(cli, scratch, tmp_path, monkeypatch, no_input):
+    """The credential first, then its TEL, then the KEL: escrow passes make
+    progress and the credential is accepted within (messages + 2) passes."""
+    from keri.cli.commands.vc import import_
+    made = v1_issuer(credential=True)
+    holder()
+    data = issuer_stream(made, "acdc", "tel", "kel")
+    passes = count_passes(monkeypatch)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, data), "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n"
+    assert holder_state(made.said)[0] is True
+    assert len(passes) <= len(import_.stream_messages(data)) + 2
+
+
+def test_import_said_passes_stop_at_messages_plus_two(cli, scratch, tmp_path, monkeypatch, no_input):
+    """When every pass appears to change something, the cap still bounds
+    the passes: one normal pass plus extra passes up to messages + 2."""
+    from keri.cli.commands.vc import import_
+    made = v1_issuer(credential=True)
+    holder()
+    data = issuer_stream(made, "acdc")
+    ticks = iter(range(1000))
+    monkeypatch.setattr(import_, "fingerprint", lambda *a: next(ticks))
+    passes = count_passes(monkeypatch)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, data), "--said", made.said))
+    assert rc == 5 and err_code(err) == "IMPORT_INCOMPLETE"
+    assert len(import_.stream_messages(data)) == 1 and len(passes) == 1 + 2
+
+
+@pytest.mark.parametrize("outcome,rc_,code_", [("deadline", 7, "OPERATION_TIMEOUT"), ("cancel", 130, None)])
+def test_import_said_budget_is_checked_between_passes(cli, scratch, tmp_path, monkeypatch, no_input,
+                                                     outcome, rc_, code_):
+    from keri.cli.commands.vc import import_
+    from keri.cli.common import errors
+    made = v1_issuer(credential=True)
+    holder()
+
+    def expired(self):
+        if outcome == "cancel":
+            raise errors.interrupted_error()
+        return True
+    monkeypatch.setattr(import_.Budget, "expired", expired)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made, "acdc")), "--said", made.said))
+    assert rc == rc_ and out == ""
+    if code_:
+        assert err_code(err) == code_ and "registry state" in err
+    assert reopenable(HOLDER)
+
+
+def test_import_said_absent_from_the_stream_is_refused_before_any_store(cli, scratch, tmp_path, monkeypatch, no_input):
+    """The legacy command applied the stream, then waited for ever for a
+    SAID the file did not hold. Now an effect-free enumeration refuses it
+    before any store opens, and no registry store is created."""
+    from keri.cli.commands.vc import import_
+    made = v1_issuer(credential=True)
+    holder()
+    before = all_stores(scratch, HOLDER)
+    monkeypatch.setattr(import_, "setupHby", lambda *a, **k: (_ for _ in ()).throw(AssertionError("writable")))
+    path = stream_file(tmp_path, issuer_stream(made, "kel", "tel"))
+    for said in (made.said, made.regk, "E" + "A" * 43):
+        rc, out, err = cli(*import_argv(path, "--said", said))
+        assert rc == 3 and out == "" and err_code(err) == "CREDENTIAL_NOT_IN_STREAM"
+    assert all_stores(scratch, HOLDER) == before
+
+
+@pytest.mark.parametrize("kind,rc_,code_", [("missing", 3, "INPUT_FILE_NOT_FOUND"), ("directory", 2, "INVALID_ARGUMENT")])
+def test_import_unreadable_file_is_typed_before_any_store(cli, scratch, tmp_path, monkeypatch, no_input,
+                                                         kind, rc_, code_):
+    """The legacy command opened the keystore, then crashed on open()."""
+    from keri.cli.commands.vc import import_
+    holder()
+    before = all_stores(scratch, HOLDER)
+    monkeypatch.setattr(import_, "setupHby", lambda *a, **k: (_ for _ in ()).throw(AssertionError("writable")))
+    path = str(tmp_path / "absent.cesr") if kind == "missing" else str(tmp_path)
+    rc, out, err = cli(*import_argv(path))
+    assert rc == rc_ and out == "" and err_code(err) == code_ and "--file" in err
+    assert all_stores(scratch, HOLDER) == before
+
+
+def test_import_reads_the_file_once_and_parses_those_bytes(cli, scratch, tmp_path, monkeypatch, no_input):
+    """Frozen input: one open of --file, before any store; the bytes
+    enumerated are the bytes applied, even if the file changes after."""
+    from keri.cli.commands.vc import import_
+    made = v1_issuer(credential=True)
+    holder()
+    path = stream_file(tmp_path, issuer_stream(made))
+    opened = []
+    real_open = builtins.open
+
+    def spy(file, *a, **k):
+        if str(file) == path:
+            opened.append(1)
+        return real_open(file, *a, **k)
+    real_setup = import_.setupHby
+
+    def setup(*a, **k):
+        with real_open(path, "wb") as f:        # the file changes once the stores begin to open
+            f.write(b"not a stream")
+        return real_setup(*a, **k)
+    monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(import_, "setupHby", setup)
+    rc, out, err = cli(*import_argv(path, "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n" and opened == [1]
+
+
+def test_import_without_said_keeps_the_legacy_single_pass_and_silence(cli, scratch, tmp_path, monkeypatch, no_input):
+    made = v1_issuer(credential=True)
+    holder()
+    passes = count_passes(monkeypatch)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made))))
+    assert rc == 0 and out == "" and "every pending (escrowed) event" in err
+    assert len(passes) == 1 and holder_state(made.said)[0] is True and reopenable(HOLDER)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made, "acdc"), "only.cesr")))
+    assert rc == 0 and out == ""                 # no claim is made without --said, as before
+
+
+def test_import_malformed_tail_keeps_the_legacy_partial_apply(cli, scratch, tmp_path, no_input):
+    """Path 1 keeps the library's behaviour: the messages before a malformed
+    tail are applied. The enumeration falls back to that same extractable
+    prefix, so --said finds the credential when it precedes a truncated
+    trailing message, and is refused before any store when the bytes after
+    it make it unextractable (the processing parse drops it too)."""
+    from keri.cli.commands.vc import import_
+    from keri.core import Parser
+    made = v1_issuer(credential=True)
+    holder()
+    full = issuer_stream(made)
+    truncated = full + issuer_stream(made, "kel")[:40]
+    assert Parser().parse(ims=bytes(truncated), processive=False) is None
+    assert [d.serder.said for d in import_.stream_messages(truncated)][-1] == made.said
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, truncated), "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n"
+
+    garbled = full + b"#garbage#" * 4
+    assert made.said not in [d.serder.said for d in import_.stream_messages(garbled)]
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, garbled, "garbled.cesr"), "--said", made.said))
+    assert rc == 3 and err_code(err) == "CREDENTIAL_NOT_IN_STREAM"
+
+
+def test_import_again_and_revoked_are_noted_on_stderr(cli, scratch, tmp_path, no_input):
+    """Saved is not "valid": a revoked credential is saved too, so its TEL
+    state is reported. A re-import keeps the legacy line and notes that the
+    credential was already accepted."""
+    made = v1_issuer(credential=True, revoked=True)
+    holder()
+    path = stream_file(tmp_path, issuer_stream(made))
+    rc, out, err = cli(*import_argv(path, "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n"
+    assert "is revoked in its registry" in err and "already accepted" not in err
+    assert holder_state(made.said)[3] == "rev"
+    rc, out, err = cli(*import_argv(path, "--said", made.said))
+    assert rc == 0 and out == "Credential successfully imported.\n" and "already accepted" in err
+
+
+@pytest.mark.parametrize("site", ["Regery", "owned_reger", "Tevery", "Verifier", "uninited", "DoDoer"])
+def test_import_constructor_failure_closes_every_store(cli, scratch, tmp_path, monkeypatch, no_input, site):
+    """F-45 and D-VC-CREATE-HANDLE: a Verifier that is not set up is refused
+    (it would drop credentials silently), and a failure anywhere in the
+    constructor closes the Habery and the Reger."""
+    import types
+    from hio.base import doing
+    from keri.cli.commands.vc import create, import_
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    made = v1_issuer(credential=True)
+    holder()
+    if site == "DoDoer":
+        monkeypatch.setattr(doing.DoDoer, "__init__", own_base_fails(import_.ImportDoer, doing.DoDoer.__init__, boom))
+    elif site == "uninited":
+        monkeypatch.setattr(import_, "Verifier", lambda **k: types.SimpleNamespace(inited=False))
+    elif site == "owned_reger":
+        real = create.owned_reger
+
+        def late(owned, *a, **k):
+            real(owned, *a, **k)
+            raise RuntimeError("late constructor")
+        monkeypatch.setattr(create, "owned_reger", late)
+    else:
+        monkeypatch.setattr(import_, site, boom)
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made)), "--said", made.said))
+    assert rc == 1 and out == "" and "late constructor" not in err
+    if site == "uninited":
+        assert err_code(err) == "INTERNAL_ERROR"
+    assert reopenable(HOLDER)
+
+
+def test_import_runtime_failure_closes_every_store(cli, scratch, tmp_path, monkeypatch, no_input):
+    from keri.cli.commands.vc import import_
+    made = v1_issuer(credential=True)
+    holder()
+    monkeypatch.setattr(import_.ImportDoer, "escrows", lambda self: (_ for _ in ()).throw(RuntimeError("pass")))
+    rc, out, err = cli(*import_argv(stream_file(tmp_path, issuer_stream(made)), "--said", made.said))
+    assert rc == 1 and out == "" and reopenable(HOLDER)
+
+
+def test_import_stays_a_human_only_legacy_leaf_and_discloses_the_escrow_pass(cli):
+    import inspect
+    from keri.cli.common import catalog
+    from keri.cli.commands.vc import import_
+    assert catalog.describe(VCIMPORT)["status"] == "legacy"
+    assert catalog.describe(VCIMPORT)["formats"] == ["human"]
+    side = os.path.join(os.path.dirname(catalog.__file__), "..", "commands", "vc", "import_.spec.json")
+    assert not os.path.exists(side)
+    rc, out, err = cli("--output", "json", *VCIMPORT, "--name", HOLDER, "--file", "x")
+    assert rc == 2 and "UNSUPPORTED_CAPABILITY" in out + err
+    rc, out, _ = cli(*VCIMPORT, "--help")
+    assert rc == 0 and "every pending event" in " ".join(out.split())
+    source = inspect.getsource(import_)
+    code = source.split('"""', 2)[-1]
+    assert "creds.get(" not in code and "while " not in code.replace("while not accepted(", "").replace("while ims", "")
+    assert code.index("setupHby(name") < code.index("Verifier(hby")
+
+
+def test_import_doer_direct_construction_runs_the_same_checks(scratch, tmp_path, no_input):
+    """The vc package exports ImportDoer; a direct caller gets the same
+    pre-store membership check and the (messages + 2) cap."""
+    from keri.cli.commands.vc import import_
+    from keri.cli.common import errors
+    made = v1_issuer(credential=True)
+    holder()
+    before = all_stores(scratch, HOLDER)
+    with pytest.raises(errors.KliError) as caught:
+        import_.ImportDoer(name=HOLDER, base="", bran=None, file=stream_file(tmp_path, issuer_stream(made, "kel")),
+                           said=made.said)
+    assert caught.value.code == "CREDENTIAL_NOT_IN_STREAM" and all_stores(scratch, HOLDER) == before
+    data = issuer_stream(made)
+    doer = import_.ImportDoer(name=HOLDER, base="", bran=None, file=stream_file(tmp_path, data), said=made.said)
+    try:
+        assert doer.msgs == len(import_.stream_messages(data)) == 6 and doer.vry.inited
+    finally:
+        doer.exit()
+    assert reopenable(HOLDER)
