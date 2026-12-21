@@ -315,3 +315,434 @@ def test_legacy_entries_use_the_typed_paths(scratch, capsys, tmp_path, no_input)
     _drive([doer])
     assert capsys.readouterr().out == f"Schema successfully imported with SAID: {said}\n"
     assert stored_schema(said) == raw
+
+
+# ===========================================================================
+# W-51 / P3-T2-credentials S2, Option B: vc registry incept, vc create and
+# vc revoke stay legacy leaves (no sidecars; notifier sites the W-36 seam
+# does not delegate) with in-place safety fixes.
+# ===========================================================================
+
+INCEPT = ("vc", "registry", "incept")
+CREATE = ("vc", "create")
+REVOKE = ("vc", "revoke")
+S2 = (INCEPT, CREATE, REVOKE)
+V1 = "w51"
+
+
+def credential_schema():
+    """A credential-shaped schema: the attributes block ``a`` is an object."""
+    from keri.core import Saider
+    from keri.core.coring import Saids
+    sad = {"$id": "", "$schema": "http://json-schema.org/draft-07/schema#", "title": "w51", "type": "object",
+           "properties": {"a": {"type": "object", "properties": {"n": {"type": "string"}}}}}
+    _, sad = Saider.saidify(sad=sad, label=Saids.dollar)
+    return json.dumps(sad).encode("utf-8"), sad["$id"]
+
+
+class Made:
+    issuer = regk = said = schema = None
+
+
+def v1_issuer(name=V1, *, registry=True, credential=False, revoked=False, head="1.0"):
+    """A persistent keystore whose issuer ``iss`` is KERI 1.0 throughout
+    (inception, every anchor), with optionally the registry ``reg``, the
+    credential-shaped schema, and one issued (optionally revoked)
+    credential. ``head="2.0"`` leaves one default-version interaction last."""
+    from keri.app import habbing
+    from keri.core import Diger, Saider, Schemer, Seqner
+    from keri.core.coring import MtrDex, Saids
+    from keri.core.eventing import SealEvent
+    from keri.help import helping
+    from keri.kering import Kinds, Vrsn_1_0
+    from keri.vc import credential as acdc
+    from keri.vdr import Regery
+    from tests.cli.services.test_identifiers_read import SALT
+    out = Made()
+    raw, out.schema = credential_schema()
+    hby = habbing.Habery(name=name, temp=False, salt=SALT, free=True)
+    try:
+        hab = hby.makeHab(name="iss", transferable=True, version=Vrsn_1_0)
+        out.issuer = hab.pre
+        hby.db.schema.pin(keys=(out.schema,), val=Schemer(raw=raw))
+        if registry:
+            rgy = Regery(hby=hby, name=name)
+            try:
+                reg = rgy.makeRegistry(prefix=hab.pre, name="reg", version=Vrsn_1_0, kind=Kinds.json)
+                out.regk = reg.regk
+
+                def anchor(pre, sn, said):
+                    hab.interact(data=[SealEvent(pre, sn, said)._asdict()], framed=True, version=Vrsn_1_0)
+                    reg.anchorMsg(pre=pre, regd=said, seqner=Seqner(sn=hab.kever.sn),
+                                  saider=Diger(qb64=hab.kever.serder.said))
+                    rgy.processEscrows()
+
+                anchor(reg.regk, "0", reg.regd)
+                if credential:
+                    subject = dict(d="", dt=helping.nowIso8601(), n="x")
+                    _, subject = Saider.saidify(sad=subject, code=MtrDex.Blake3_256, label=Saids.d)
+                    creder = acdc(issuer=hab.pre, schema=out.schema, data=subject, status=reg.regk,
+                                  version=Vrsn_1_0, kind=Kinds.json)
+                    iss = reg.issue(said=creder.said)
+                    anchor(iss.pre, iss.snh, iss.said)
+                    from keri.core import Number
+                    rgy.reger.logCred(creder, hab.kever.prefixer, Number(num=hab.kever.sn), Diger(qb64=iss.said))
+                    out.said = creder.said
+                    if revoked:
+                        rev = reg.revoke(said=creder.said)
+                        anchor(rev.pre, rev.snh, rev.said)
+            finally:
+                rgy.reger.close()
+        if head == "2.0":
+            hab.interact()                                   # the library default version
+    finally:
+        hby.close()
+    return out
+
+
+def all_stores(scratch, name=V1):
+    """Every store directory of the keystore (Keeper, Baser, Reger, Noter,
+    Configer) with the sha256 of each data.mdb."""
+    import hashlib
+    out = {}
+    root = os.path.join(scratch.primary, "keri")
+    for kind in ("ks", "db", "reg", "not", "cf"):
+        top = os.path.join(root, kind, name)
+        for dirpath, _, filenames in os.walk(top):
+            for fn in filenames:
+                path = os.path.join(dirpath, fn)
+                digest = None
+                if fn == "data.mdb":
+                    with open(path, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                out[os.path.relpath(path, root)] = digest
+    return out
+
+
+def reopenable(name=V1):
+    """Every store a legacy constructor opens can be opened again in this
+    process: an LMDB environment left open makes this raise."""
+    from keri.app.notifying import Noter
+    from keri.db.basing import Baser
+    from keri.app.keeping import Keeper
+    from keri.vdr.eventing import Reger
+    for klas in (Keeper, Baser, Reger, Noter):
+        store = klas(name=name, temp=False, reopen=True)
+        store.close()
+    return True
+
+
+def tel_state(made, name=V1):
+    from keri.db.basing import Baser
+    from keri.vdr.eventing import Reger
+    db = Baser(name=name, temp=False, reopen=True)
+    reger = Reger(name=name, temp=False, reopen=True, db=db)
+    try:
+        return reger.tevers[made.regk].vcState(made.said).et
+    finally:
+        reger.close()
+        db.close()
+
+
+def kel_sn(made, name=V1):
+    from keri.db.basing import Baser
+    db = Baser(name=name, temp=False, reopen=True)
+    try:
+        return int(db.states.get(keys=made.issuer).s, 16)
+    finally:
+        db.close()
+
+
+def err_code(err):
+    import re
+    found = re.search(r"\[([A-Z_]+)\]", err)
+    return found.group(1) if found else None
+
+
+# ---------------------------------------------------------------------------
+# vc registry incept
+# ---------------------------------------------------------------------------
+
+def test_incept_backers_conflict_is_typed_before_any_store(cli, scratch, no_input):
+    v1_issuer(registry=False)
+    before = all_stores(scratch)
+    rc, out, err = cli(*INCEPT, "--name", V1, "--alias", "iss", "--backers", "B" + "A" * 43)
+    assert rc == 2 and out == "" and err_code(err) == "INVALID_ARGUMENT"      # legacy printed and returned -1
+    assert all_stores(scratch) == before
+
+
+def test_incept_h8_v2_head_is_refused_before_writable_setup(cli, scratch, monkeypatch, no_input):
+    """H-8 (advisor W-51/A5): a registry inception event cannot be built
+    after a KERI 2.0 key event; the legacy command failed only after its
+    writable setup. Now it is refused readonly, before any store opens for
+    writing, and no registry store is created."""
+    from keri.cli.common import existing
+    v1_issuer(registry=False, head="2.0")
+    before = all_stores(scratch)
+
+    def poisoned(*a, **k):
+        raise AssertionError("writable setup before the H-8 check")
+    monkeypatch.setattr(existing, "setupHby", poisoned)
+    monkeypatch.setattr("keri.cli.commands.vc.registry.incept.setupHby", poisoned)
+    rc, out, err = cli(*INCEPT, "--name", V1, "--alias", "iss", "--registry-name", "reg")
+    assert rc == 5 and out == "" and err_code(err) == "REGISTRY_VERSION_UNSUPPORTED"
+    assert all_stores(scratch) == before and not os.path.exists(os.path.join(scratch.primary, "keri", "reg", V1))
+
+
+@pytest.mark.parametrize("argv,rc_,code_", [
+    (("--alias", "nobody"), 3, "ALIAS_NOT_FOUND"),
+    (("--alias", "iss", "--registry-name", "reg"), 5, "REGISTRY_EXISTS"),
+])
+def test_incept_prechecks(cli, scratch, monkeypatch, no_input, argv, rc_, code_):
+    from keri.cli.commands.vc.registry import incept
+    v1_issuer()
+    before = all_stores(scratch)
+    monkeypatch.setattr(incept, "setupHby", lambda *a, **k: (_ for _ in ()).throw(AssertionError("writable")))
+    rc, out, err = cli(*INCEPT, "--name", V1, *argv)
+    assert rc == rc_ and out == "" and err_code(err) == code_
+    assert all_stores(scratch) == before
+
+
+def test_incept_group_issuer_without_usage_needs_input_before_effects(cli, scratch, no_input):
+    """The legacy command called input() for a group issuer's --usage after
+    the anchor was written; now it is asked first, bounded, and without a
+    terminal it is INPUT_REQUIRED (8) with nothing changed."""
+    from tests.cli.services.test_identifiers_read import build
+    build("grp", aliases=("m1",), group=True, version=__import__("keri.kering", fromlist=["Vrsn_1_0"]).Vrsn_1_0)
+    before = all_stores(scratch, "grp")
+    rc, out, err = cli(*INCEPT, "--name", "grp", "--alias", "grp", "--registry-name", "r")
+    assert rc == 8 and out == "" and err_code(err) == "INPUT_REQUIRED" and "--usage" in err
+    assert all_stores(scratch, "grp") == before
+
+
+def test_incept_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+    from keri.cli.commands.vc.registry import incept
+
+    def boom(*a, **k):
+        raise RuntimeError("late constructor")
+    v1_issuer(registry=False)
+    monkeypatch.setattr(incept, "MailboxDirector", boom)
+    rc, out, err = cli(*INCEPT, "--name", V1, "--alias", "iss", "--registry-name", "reg")
+    assert rc == 1 and "late constructor" not in out + err
+    assert reopenable()
+
+
+# ---------------------------------------------------------------------------
+# vc create
+# ---------------------------------------------------------------------------
+
+def create_argv(made, *more):
+    return (*CREATE, "--name", V1, "--alias", "iss", "--registry-name", "reg", "--schema", made.schema, *more)
+
+
+@pytest.mark.parametrize("kind", ["bad-json", "missing-file", "nothing"])
+def test_create_inputs_are_read_once_and_typed(cli, scratch, tmp_path, monkeypatch, no_input, kind):
+    """B10: --data/--edges/--rules/--credential files are read once through a
+    closed handle; a decode failure or a missing file is typed, before any
+    store opens."""
+    import builtins
+    made = v1_issuer()
+    before = all_stores(scratch)
+    bad = tmp_path / "data.json"
+    bad.write_text("{not json")
+    opened = []
+    real_open = builtins.open
+
+    def tracking(path, *a, **k):
+        f = real_open(path, *a, **k)
+        if str(path) == str(bad):
+            opened.append(f)
+        return f
+    monkeypatch.setattr(builtins, "open", tracking)
+    argv = {"bad-json": ("--data", f"@{bad}"), "missing-file": ("--data", f"@{tmp_path / 'none.json'}"),
+            "nothing": ()}[kind]
+    rc, out, err = cli(*create_argv(made, *argv))
+    expected = {"bad-json": (2, "INVALID_ARGUMENT"), "missing-file": (3, "INPUT_FILE_NOT_FOUND"),
+                "nothing": (2, "MISSING_ARGUMENT")}[kind]
+    assert (rc, err_code(err)) == expected and out == ""
+    assert all(f.closed for f in opened) and len(opened) == (1 if kind == "bad-json" else 0)
+    assert all_stores(scratch) == before
+
+
+@pytest.mark.parametrize("change,rc_,code_", [
+    ({"registry": "nope"}, 3, "REGISTRY_NOT_FOUND"),
+    ({"schema": "E" + "Q" * 43}, 3, "SCHEMA_NOT_FOUND"),
+    ({"recipient": "nobody"}, 3, "RECIPIENT_NOT_FOUND"),
+    ({"alias": "nobody"}, 3, "ALIAS_NOT_FOUND"),
+])
+def test_create_prechecks_refuse_before_writable_setup(cli, scratch, monkeypatch, no_input, change, rc_, code_):
+    from keri.cli.commands.vc import create
+    made = v1_issuer()
+    before = all_stores(scratch)
+    monkeypatch.setattr(create.existing, "setupHby", lambda *a, **k: (_ for _ in ()).throw(AssertionError("writable")))
+    argv = [*CREATE, "--name", V1, "--alias", change.get("alias", "iss"),
+            "--registry-name", change.get("registry", "reg"), "--schema", change.get("schema", made.schema),
+            "--data", json.dumps({"n": "x"})]
+    if "recipient" in change:
+        argv += ["--recipient", change["recipient"]]
+    rc, out, err = cli(*argv)
+    assert rc == rc_ and out == "" and err_code(err) == code_
+    assert all_stores(scratch) == before
+
+
+@pytest.mark.parametrize("site", ["Regery", "Notifier", "MailboxDirector", "Credentialer"])
+def test_create_handle_every_owner_closes_on_a_constructor_failure(cli, scratch, monkeypatch, no_input, site):
+    """D-VC-CREATE-HANDLE: a failure at any constructor after the Habery
+    opened closes the Habery, the Reger and the Noter (whichever opened),
+    and keeps the primary failure."""
+    from keri.cli.commands.vc import create
+    made = v1_issuer()
+
+    def boom(*a, **k):
+        raise RuntimeError("constructor " + site)
+    monkeypatch.setattr(create, site, boom)
+    rc, out, err = cli(*create_argv(made, "--data", json.dumps({"n": "x"})))
+    assert rc == 1 and out == "" and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable()
+
+
+def test_create_invalid_credential_is_typed_and_closes_every_owner(cli, scratch, no_input):
+    """The legacy command printed the library text and handed a half-built
+    doer to hio; now it is CREDENTIAL_INVALID (2) and every store closes."""
+    made = v1_issuer()
+    rc, out, err = cli(*create_argv(made, "--data", json.dumps({"n": 5})))
+    assert rc == 2 and out == "" and err_code(err) == "CREDENTIAL_INVALID"
+    assert "is not of type" not in err
+    assert reopenable()
+
+
+def test_create_handle_regery_setup_failure_closes_its_reger(cli, scratch, monkeypatch, no_input):
+    """The Reger is registered before Regery.setup runs, so a failure inside
+    Regery still closes it (it was the open store D-VC-CREATE-HANDLE lost)."""
+    from keri.vdr import credentialing
+    made = v1_issuer()
+
+    def boom(self):
+        raise RuntimeError("Regery.setup")
+    monkeypatch.setattr(credentialing.Regery, "setup", boom)
+    rc, out, err = cli(*create_argv(made, "--data", json.dumps({"n": "x"})))
+    assert rc == 1 and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable()
+
+
+# ---------------------------------------------------------------------------
+# vc revoke
+# ---------------------------------------------------------------------------
+
+def revoke_argv(made, *more):
+    return (*REVOKE, "--name", V1, "--alias", "iss", "--registry-name", "reg", "--said", made.said, *more)
+
+
+def test_revoke_prechecks_refuse_before_writable_setup(cli, scratch, monkeypatch, no_input):
+    from keri.cli.commands.vc import revoke
+    made = v1_issuer(credential=True)
+    before = all_stores(scratch)
+    monkeypatch.setattr(revoke, "setupHby", lambda *a, **k: (_ for _ in ()).throw(AssertionError("writable")))
+    cases = [
+        ((*REVOKE, "--name", V1, "--alias", "iss", "--registry-name", "reg"), 2, "MISSING_ARGUMENT"),
+        ((*REVOKE, "--name", V1, "--alias", "iss", "--registry-name", "nope", "--said", made.said), 3,
+         "REGISTRY_NOT_FOUND"),                                     # legacy printed it and exited 0
+        ((*REVOKE, "--name", V1, "--alias", "iss", "--registry-name", "reg", "--said", "E" + "Q" * 43), 3,
+         "CREDENTIAL_NOT_FOUND"),                                   # legacy printed it and exited 0
+        ((*REVOKE, "--name", V1, "--alias", "nobody", "--registry-name", "reg", "--said", made.said), 3,
+         "ALIAS_NOT_FOUND"),
+        (revoke_argv(made, "--send", "nobody"), 3, "RECIPIENT_NOT_FOUND"),   # legacy: after the revocation
+    ]
+    for argv, rc_, code_ in cases:
+        rc, out, err = cli(*argv)
+        assert (rc, err_code(err), out) == (rc_, code_, ""), argv
+    assert all_stores(scratch) == before and tel_state(made) == "iss"
+
+
+def test_revoke_an_already_revoked_credential_is_refused_before_effects(cli, scratch, no_input):
+    """The legacy state check let a revoked credential through, and the
+    library then failed with a duplicitous-event error after writable
+    setup; now it is CREDENTIAL_NOT_REVOCABLE (5) and nothing changes."""
+    made = v1_issuer(credential=True, revoked=True)
+    before = all_stores(scratch)
+    rc, out, err = cli(*revoke_argv(made))
+    assert rc == 5 and out == "" and err_code(err) == "CREDENTIAL_NOT_REVOCABLE"
+    assert all_stores(scratch) == before and tel_state(made) == "rev"
+
+
+def test_revoke_constructor_failure_closes_every_store(cli, scratch, monkeypatch, no_input):
+    from keri.cli.commands.vc import revoke
+    made = v1_issuer(credential=True)
+    monkeypatch.setattr(revoke, "MailboxDirector", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("late")))
+    sn = kel_sn(made)
+    rc, out, err = cli(*revoke_argv(made))
+    assert rc == 1 and err_code(err) == "INTERNAL_ERROR"
+    assert reopenable() and tel_state(made) == "iss" and kel_sn(made) == sn
+
+
+# ---------------------------------------------------------------------------
+# end to end, one process per invocation (legacy leaves hold their stores
+# until the process exits)
+# ---------------------------------------------------------------------------
+
+def run_kli(tmp_path, *argv):
+    import subprocess
+    import sys
+    import pysodium
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_")}
+    env.update(HOME=str(tmp_path), NO_COLOR="1",
+               DYLD_FALLBACK_LIBRARY_PATH=os.path.dirname(os.path.realpath(pysodium.sodium._name)))
+    proc = subprocess.run([sys.executable, "-m", "keri.cli.kli", *argv], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=120)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def test_end_to_end_witnessless_v1_issuer_keeps_the_legacy_goals(tmp_path):
+    """Registry inception, two issuances, revocation and the refusals, each
+    in its own process: the legacy success lines and Registrar/Credentialer
+    completion goals are unchanged (advisor W-51/A1: a second legacy
+    issuance on the registry completes). The second registry inception is
+    refused before writable setup: the first registry's anchor was written
+    with the library's default KERI 2.0 version (advisor W-51/A5, H-8)."""
+    K = ("--name", "e2e")
+    assert run_kli(tmp_path, "init", *K, "--nopasscode", "--salt", "0ACDEyMzQ1Njc4OWxtbm9aBc")[0] == 0
+    rc, out, err = run_kli(tmp_path, "incept", *K, "--alias", "iss", "--transferable", "--isith", "1", "--icount",
+                           "1", "--nsith", "1", "--ncount", "1", "--toad", "0", "--version", "1.0")
+    assert rc == 0, err
+    rc, out, err = run_kli(tmp_path, *INCEPT, *K, "--alias", "iss", "--registry-name", "reg")
+    assert rc == 0 and "Registry:  reg(" in out and "created for Identifier Prefix:" in out, err
+    raw, said = credential_schema()
+    (tmp_path / "schema.json").write_bytes(raw)
+    assert run_kli(tmp_path, "vc", "schema", "import_", *K, "--schema", "schema.json")[0] == 0
+    (tmp_path / "data.json").write_text(json.dumps({"n": "x"}))
+    created = []
+    for _ in range(2):
+        rc, out, err = run_kli(tmp_path, *CREATE, *K, "--alias", "iss", "--registry-name", "reg", "--schema", said,
+                               "--data", "@data.json")
+        assert rc == 0 and out.strip().endswith("has been created."), err
+        created.append(out.strip().splitlines()[-1].split()[0])
+    rc, out, err = run_kli(tmp_path, *REVOKE, *K, "--alias", "iss", "--registry-name", "reg", "--said", created[0])
+    assert rc == 0, err
+    rc, out, err = run_kli(tmp_path, *REVOKE, *K, "--alias", "iss", "--registry-name", "reg", "--said", created[0])
+    assert rc == 5 and err_code(err) == "CREDENTIAL_NOT_REVOCABLE"
+    rc, out, err = run_kli(tmp_path, *INCEPT, *K, "--alias", "iss", "--registry-name", "second")
+    assert rc == 5 and err_code(err) == "REGISTRY_VERSION_UNSUPPORTED" and out == ""
+
+
+# ---------------------------------------------------------------------------
+# catalog and sources
+# ---------------------------------------------------------------------------
+
+def test_s2_leaves_stay_legacy_without_sidecars():
+    from keri.cli.common import catalog
+    for path in S2:
+        assert catalog.describe(path)["status"] == "legacy", path
+        side = os.path.join(os.path.dirname(catalog.__file__), "..", "commands", *path[:-1], f"{path[-1]}.spec.json")
+        assert not os.path.exists(side), path
+
+
+def test_s2_sources_have_no_unguarded_input_or_print_and_return():
+    import inspect
+    import re
+    for path in S2:
+        source = inspect.getsource(importlib.import_module("keri.cli.commands." + ".".join(path)))
+        code = "\n".join(line.split("#", 1)[0] for line in source.split('"""')[-1].splitlines()
+                         if not line.lstrip().startswith("#"))
+        assert not re.search(r"(?<![\w.])input\(", code), path
+        assert not re.search(r"print\([^)]*\)\s*\n\s*return\b", source), path
+        assert "return -1" not in source, path
