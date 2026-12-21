@@ -1,6 +1,6 @@
 {
   "contract_version": "1",
-  "status": "proposed",
+  "status": "accepted",
   "work_item": "W-3",
   "baseline": {
     "keripy": "c8c1870c60744d505eba82602c83cb4796085f31",
@@ -111,8 +111,37 @@
   ],
   "runtime_changes": false,
   "approval": {
-    "reviewer": null,
-    "human": null
+    "record": "../APPROVAL-2026-12-17.md",
+    "approved_content_sha": "22abf8471ecda2bc6dc2de41c6aed933263cb374",
+    "reviewer": {
+      "member": "reviewer-adversarial",
+      "content_reviews": [
+        {
+          "work_item": "W-2",
+          "content_sha": "53626c8e6f2039e85ff6d48dca30be299f9e80da",
+          "board_post": 102
+        },
+        {
+          "work_item": "W-3",
+          "content_sha": "22abf8471ecda2bc6dc2de41c6aed933263cb374",
+          "board_post": 207
+        }
+      ],
+      "metadata_commit_review": "separate exact-SHA review required"
+    },
+    "human": {
+      "member": "human",
+      "board_post": 211,
+      "in_reply_to": 205,
+      "scope": "ADR-001..006 contract freeze and Phase1 CLI P1/P2/P3 packet scope",
+      "separately_gated": [
+        "library changes and repairs",
+        "registry/version-family changes",
+        "sensitive-input preview modes",
+        "rollback and separate packaging decisions"
+      ],
+      "implementation_requires": "supervisor-assigned native items, approved bases and independent implementation review"
+    }
   },
   "corrections": [
     {

@@ -1,10 +1,10 @@
 # ADR-001: Output envelope v1 and semantic exit codes
 
-- **Status:** Proposed; not frozen and not implementation approval
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md)
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial (pending exact-SHA review)
-- **Human Approval Required:** Yes: schema, exit table and compatibility decisions below
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; separately gated scope remains unchanged
 - **Related Work Item:** W-2; W-3 supplies the remaining safety/runtime contracts
 - **Advisory Memos Cited:** reviewed W-1 Q1, Q2, Q5, Q6, Q15, Q16; W-2/Q1 answered and source/repro checked
 

@@ -1,10 +1,10 @@
 # ADR-002: Runtime Schema and Capability Introspection
 
-- **Status:** Proposed; independent review and the Phase 0 human gate are pending.
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md)
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial
-- **Human Approval Required:** Yes: v1 public schemas and strictness changes.
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; separately gated scope remains unchanged
 - **Related Work Item:** W-2; successor implementation packets require Supervisor assignment.
 - **Advisory Memos Cited:** W-1 Q1, Q3, Q6, Q15 and its independent review, listed below.
 

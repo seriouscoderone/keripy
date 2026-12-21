@@ -1,11 +1,11 @@
 # ADR-004: Zero-mutation previews and confirmation of public intent
 
-- **Status:** Proposed; independent review and human Phase 0 approval pending
+- **Status:** Accepted for Phase 0 contracts and Phase 1 CLI packet scope; [approval provenance](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/APPROVAL-2026-12-17.md). W-39 records human2088's narrow §4a policy amendment; its text requires independent exact-SHA review.
 - **Date:** 2026-12-17
 - **Author:** architect
-- **Reviewer:** reviewer-adversarial
-- **Human Approval Required:** Yes: confirmation semantics, preview scope and safety gates
-- **Related Work Item:** W-3 (following reviewed W-2 at 53626c8e)
+- **Reviewer:** reviewer-adversarial; original content reviews at W-2/53626c8e and W-3/22abf847, recorded in the approval provenance
+- **Human Approval Required:** Granted for the approved CLI scope by human board211; human2088 selected Option A on board2077 for §4a. Separately gated scope remains unchanged.
+- **Related Work Item:** W-3 (following reviewed W-2 at 53626c8e); W-39 [decision and actual-entrypoint matrix](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-39-D1-human-confirmation-amendment.md)
 - **Advisory Memos Cited:** W-1 Q2/Q3/Q8/Q16; W-2/Q1; W-3/Q1 and Q2 answered; Q2a no-create correction incorporated
 
 ## Context
@@ -160,16 +160,19 @@ explicit human approval at the Phase 0 gate.
 2. For `--dry-run`, take only the read-only session needed for a coherent plan,
    return the preview and token, exit10 per proposed ADR-001. No confirmation is
    required, and no execution factory is called.
-3. Actual KEL/TEL/destructive mutations require either `--confirm-token <token>`
-   or `--yes`. They are mutually exclusive. Combining either with `--dry-run`
+3. Except for the narrow local human-mode policy in §4a, actual KEL/TEL/destructive
+   mutations require either `--confirm-token <token>` or `--yes`. They are mutually
+   exclusive. Combining either with `--dry-run`
    is usage2. `--yes` explicitly approves current validated intent; it does not
    bypass domain checks, writer locks, secret policy or receipt requirements.
-4. Non-TTY/`--non-interactive` without the needed confirmation fails8 before any
-   writable open. For interactive human use, show a safe plan and ask on stderr;
+4. Outside §4a, non-TTY/`--non-interactive` without the needed confirmation fails8
+   before any writable open. For applicable interactive human use, show a safe plan and ask on stderr;
    release shared locks while waiting. No prompt occurs inside a service.
 5. Acquire the exclusive writer lock **before** any writable open. Reopen only
    approved sessions and recompute the same public plan against fresh state.
-   Compare a supplied token, or the plan approved at the prompt. Mismatch is
+   Compare a supplied token, or the plan approved at the prompt. The §4a
+   current-intent policy retains the scoped contract's fresh-plan and frozen
+   resource/input-binding comparisons before the writable transition. Mismatch is
    `STALE_CONFIRMATION`/5, no writes by this invocation, and requires a fresh
    preview/approval. Do not silently refresh the token or ask for blanket consent.
 6. Only then execute the already-frozen request while holding the same lock
@@ -183,6 +186,40 @@ the state when transitioning using a human-approved no-side-effect lifecycle
 hook; a gap cannot be bridged by opening the legacy writable Habery first.
 The exclusive lock spans both phases. Any post-open failure is changed/unknown
 under ADR-001, even when no new KEL event was accepted.
+
+### 4a. Approved local human-mode exception (human2088, W-39)
+
+Human2088 accepted Option A on board2077, relayed by Supervisor2092 and allocated
+as W-39 in board2114. For **admitted typed local incept, rotate and interact only**,
+OutputMode.HUMAN approves the current validated intent implicitly when neither
+`--dry-run` nor `--confirm-token` is selected. Execution requires no confirmation
+prompt, including closed stdin, non-TTY and `--non-interactive` use. Explicit
+`--yes` remains valid. JSON/NDJSON require explicit `--yes` or `--confirm-token`;
+missing required approval fails8 without a confirmation prompt even on a TTY.
+Existing format/capability admission still applies; this amendment adds no format.
+
+Validate the **original** mutually exclusive controls first. `--dry-run` alone
+still previews without writes and exits10. A supplied token remains selected
+regardless of truthiness, is validated/compared through its normal path, and a
+stale token fails5 before any writable/creating open. Human mode cannot substitute
+implicit approval for that token. Output mode is independent of interactivity;
+TTY status does not select machine output or grant an exception to other leaves.
+
+The leaf adapter selects this policy after supported local-mode classification
+and passes operation-owned effective approval plus any original token to its
+service binding. Preserve the original parsed controls and invocation context;
+do not synthesize a global `yes=True`, alter shared RuntimeFlags/RunPolicy/execute
+interfaces, or make services inspect renderer, TTY or environment. Current-intent
+approval retains §1–§4 zero-write planning, complete claims, fresh readonly
+comparison, frozen inputs, H-10, authentication, cancellation and cleanup rules.
+It is not authorization to repair/init state or bypass a missing public hook.
+
+The [W-34 local transition contract](/Users/seriouscoderone/code/KERI/keripy-wt-arch/docs/decisions/advisories/W-34-BatchC-T1T5-contract.md)
+retains its v2 typed / explicit-v1 human legacy boundary. Gated or explicit-v1
+human delegation receives the original controls; `--yes`, `--confirm-token`,
+`--dry-run` and `--once` remain forbidden by the accepted handoff. All other
+commands keep their existing confirmation policy. This approval grants no new
+CLI/library file ownership, wire field, feature or protocol-version capability.
 
 ### 5. Rollback, credentials and coordination
 
@@ -217,7 +254,8 @@ automatically repeat inception, rotation, issuance or deletion.
   explicit human-reserved candidates, not permission to copy private internals.
 - **Layering/compatibility:** ADR-006's application services remain separate from
   parsing/rendering; existing signed events are never rewritten. Mandatory
-  confirmation on previously immediate mutations is a human-reserved UX change.
+  confirmation on previously immediate mutations is a human-reserved UX change;
+  human2088 selected only the §4a local human-mode exception.
 - **Doctrine:** bible `71fca938cd39c9af61bc3b0e51095351b85493ed`,
   [aliases](/Users/seriouscoderone/code/KERI/keri-bible/bible/07-shibboleths-and-anti-patterns.md:221)
   is unmarked practice supporting AID binding; [foundations](/Users/seriouscoderone/code/KERI/keri-bible/bible/01-foundations-and-worldview.md:36)
@@ -256,8 +294,11 @@ state remains known after cleanup failure; uncertainty elsewhere is explicit.
 3. Verify token determinism, domain separation, full public parameter binding,
    stale AID/KEL/TEL/key-index/contact/escrow anchors, alias remapping, and input
    file changes. Comparison precedes any writable lifecycle. Tampered plans fail5.
-4. Confirm mutually exclusive flags and closed-stdin refusal before any writes;
-   interactive approval is invalidated if state changes while the lock is released.
+4. Confirm mutually exclusive flags and missing-required-approval refusal before
+   writes. For §4a, test immediate HUMAN execution with closed stdin and
+   --non-interactive, machine missing-approval/8, readonly dry-run/10, explicit
+   token stale/5 and unchanged v1 human delegation. Interactive approval and all
+   scoped fresh-plan/resource bindings remain invalidated by relevant state drift.
 5. Verify accepted read-back state, receipt policy and partial effects after timeout,
    `--once` pending, failed rotation and SIGINT; no automatic retry or rollback.
 6. Apply T1-T9 to the exact commit. Documentation fixtures prove schema/digest
@@ -265,8 +306,8 @@ state remains known after cleanup failure; uncertainty elsewhere is explicit.
 
 ## Human-Reserved Decisions
 
-Approve the public, non-authenticating token semantics; mandatory confirmation
-scope; `--yes` behavior; exit10 choice inherited from ADR-001; zero-write treatment
-of coordination metadata; and each required library hook/rollback policy in
-ADR-006. No implementation is authorized until independent review and the Phase
-0 gate identify the exact approved scope and any remaining command gates.
+Human211 approved the Phase 0 public token/confirmation contract and CLI packet
+scope recorded in the approval provenance. Human2088 approved only the §4a
+exception; W-39 records it for independent review without seeking approval again.
+Separate library-hook/rollback and remaining command gates in ADR-006 still
+require their exact approved scope and native implementation/review allocation.

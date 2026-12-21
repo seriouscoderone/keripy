@@ -1,0 +1,27 @@
+{
+  "acquisition_guards": {
+    "filer_constructions": 0,
+    "lmdb_opens": 0,
+    "socket_operations": 0
+  },
+  "default_tier_equivalence_cases": 3,
+  "import_logging_stub": {
+    "messages_suppressed": 0,
+    "socket_initializers_suppressed": 3
+  },
+  "legacy_temp_string_false_is_truthy": true,
+  "library_output_seen": false,
+  "limits": "Primitive/source-branch validation only; not init/opening, CLI, store, lifecycle or runtime acceptance.",
+  "literal_aeid_equality_is_stricter_than_manager": true,
+  "matching_verifier_encoding_cases": 6,
+  "mismatch_cases_rejected_by_public_predicate": 3,
+  "ok": true,
+  "pin": "c8c1870c60744d505eba82602c83cb4796085f31",
+  "python": "3.14.7",
+  "source_sha256": {
+    "habbing.py": "0d21bf3d0176b9f3d9a918c08db1e9e08b6a995e0cdec124e095066db83ff2ab",
+    "signing.py": "6e53a27154b6554da541f566fafc6aaa550388a39cd006bfba82a69f21e30b26"
+  },
+  "supplied_aeid_cases_preserved_by_pinned_branch": 6,
+  "temp_changes_credential": true
+}
