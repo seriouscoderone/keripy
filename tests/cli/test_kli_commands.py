@@ -530,6 +530,7 @@ def test_delegate_request_passes_explicit_version_to_counselor_delegate_request_
 
 
 def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_query(monkeypatch):
+    from keri.peer import Exchanger
     captured = {}
 
     class FakeHab:
@@ -541,9 +542,11 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
         def __init__(self):
             self.hab = FakeHab()
             self.db = SimpleNamespace(
+                kevers={},
                 gdee=SimpleNamespace(get=lambda keys: [(SimpleNamespace(numh="7", qb64="7"),
                                                        SimpleNamespace(qb64="dig"))]),
-                cgms=SimpleNamespace(get=lambda keys: "complete"),
+                kels=SimpleNamespace(getLast=lambda keys, on: "dig" if (keys, on) == ("multisig-pre", 7) else None),
+                cgms=SimpleNamespace(get=lambda keys: SimpleNamespace(qb64="dig")),
             )
 
         def habByName(self, alias):
@@ -565,9 +568,17 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
 
     class FakeMailboxDirector:
         def __init__(self, hby, topics, **kwa):
+            captured["mailbox_hby"] = hby
             captured["mailbox_topics"] = topics
             captured["mailbox_kwargs"] = kwa
 
+    # W-56: the readonly precheck and the recheck under the lease return the
+    # frozen pending event (sn 7, SAID "dig") of this fake group; the fake
+    # member shares the group prefix so the query assertion below is unchanged.
+    plan = multisig_continue_command.Plan(pre="multisig-pre", member="multisig-pre", delpre="delegator-pre",
+                                          sn=7, said="dig")
+    monkeypatch.setattr(multisig_continue_command, "precheck", lambda **kwa: plan)
+    monkeypatch.setattr(multisig_continue_command, "plan_continue", lambda db, alias: plan)
     monkeypatch.setattr(multisig_continue_command, "setupHby", lambda **kwa: FakeHabery())
     monkeypatch.setattr(multisig_continue_command, "Counselor", FakeCounselor)
     monkeypatch.setattr(multisig_continue_command, "WitnessInquisitor", FakeWitnessInquisitor)
@@ -582,6 +593,7 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
     ])
     doer = multisig_continue_command.handler(args)[0]
     doer.remove = lambda doers: None
+    doer.extend = lambda doers: None
 
     dog = doer.recover(lambda: 0.0)
     next(dog)
@@ -590,6 +602,9 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
 
     assert captured["counselor_version"] == Vrsn_1_0
     assert captured["counselor_kind"] == Kinds.json
+    exc = captured["mailbox_kwargs"].pop("exc")         # human #2826: a handler-less Exchanger
+    assert isinstance(exc, Exchanger) and exc.hby is captured["mailbox_hby"] and exc.routes == {}
+    assert captured["mailbox_topics"] == ["/receipt", "/replay"]
     assert captured["mailbox_kwargs"] == dict(version=Vrsn_1_0, gvrsn=Vrsn_1_0, kind=Kinds.json)
     assert captured["query"] == dict(src="multisig-pre",
                                      pre="delegator-pre",

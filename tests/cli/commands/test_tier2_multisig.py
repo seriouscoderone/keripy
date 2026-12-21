@@ -1188,3 +1188,419 @@ def test_s4_shell_stays_legacy_without_sidecar():
     assert catalog.describe(("multisig", "shell"))["status"] == "legacy"
     assert catalog.describe(("multisig", "shell"))["formats"] == ["human"]
     assert not os.path.exists(os.path.join(root, "shell.spec.json"))
+
+
+# ---------------------------------------------------------------------------
+# W-56 / S1b: multisig continue (human #2826: narrowed mailbox topics plus a
+# handler-less Exchanger; advisor W-45/C8-C12)
+
+CONTINUE = ("multisig", "continue_")
+DELEGATOR = "dlg"
+
+
+def a_mailbox():
+    """The deterministic prefix of the group's mailbox (any non-transferable
+    identifier: the poll is answered by FakeMailbox)."""
+    from keri.core import Signer
+    return Signer(raw=b"m" * 32, transferable=False).verfer.qb64
+
+
+MAILBOX = a_mailbox()
+
+
+class DelegatedGroup:
+    pre = delegator = None
+    members = ()
+
+
+def build_delegated_group(version=None):
+    """ms_1..3 hold the accepted delegated three-of-three group (no
+    witnesses), its inception waiting for the delegator's approval exactly
+    as the Counselor leaves it after the signatures: ms_1 is elected (its
+    Anchorer stages are in memory only), ms_2 and ms_3 follow. The delegator
+    keystore DELEGATOR has not approved it. Every keystore uses ``version``
+    (the library default, 2.0, when None)."""
+    from keri.app import grouping, habbing
+    from keri.core import Diger, Number, eventing, parsing
+    from keri.kering import Vrsn_2_0
+    out = DelegatedGroup()
+    salt = b'0123456789abcdef'
+    kwa = {} if version is None else {"version": version}
+    version = version or Vrsn_2_0
+    with (habbing.openHab(name=DELEGATOR, salt=b'abcdef0123456789', transferable=True, temp=False, **kwa) as (_, dhab),
+          habbing.openHab(name=f"{PREFIX}_1", salt=salt, transferable=True, temp=False, **kwa) as (h1, a1),
+          habbing.openHab(name=f"{PREFIX}_2", salt=salt, transferable=True, temp=False, **kwa) as (h2, a2),
+          habbing.openHab(name=f"{PREFIX}_3", salt=salt, transferable=True, temp=False, **kwa) as (h3, a3)):
+        hbys, habs = [h1, h2, h3], [a1, a2, a3]
+        for src in habs + [dhab]:
+            icp = src.msgOwnEvent(sn=0, framed=True)
+            for dst in habs:
+                if dst is not src:
+                    parsing.Parser().parse(ims=bytearray(icp), kvy=eventing.Kevery(db=dst.db, lax=True, local=False))
+        smids = [a.pre for a in habs]
+        ghabs = [hby.makeGroupHab(group=f"{PREFIX}_group{i}", mhab=hab, smids=smids, toad=0, wits=[], isith='3',
+                                  nsith='3', delpre=dhab.pre, **kwa)
+                 for i, (hby, hab) in enumerate(zip(hbys, habs), 1)]
+        pre = ghabs[0].pre
+        key = (pre.encode(), pre.encode())
+        sigers = [siger for hab in habs for siger in hab.db.sigs.get(keys=key)]
+        evt = eventing.messagize(a1.db.evts.get(keys=key), sigers=sigers, framed=True)
+        for hab in habs:
+            parsing.Parser().parse(ims=bytearray(evt), kvy=eventing.Kevery(db=hab.db, lax=True, local=False),
+                                   local=True)
+        for hby, ghab in zip(hbys, ghabs):
+            counselor = grouping.Counselor(hby=hby, version=version)
+            counselor.start(ghab=ghab, prefixer=ghab.kever.prefixer, number=Number(sn=0), diger=Diger(qb64=pre))
+            counselor.processPartialSignedEscrow()
+            assert [d.qb64 for _, d in hby.db.gdee.get(keys=(pre,))] == [pre]
+        out.pre, out.delegator, out.members, out.version = pre, dhab.pre, smids, version
+        out.stray = stray_exn(ghabs[2], smids, version)
+    return out
+
+
+def stray_exn(ghab, smids, version):
+    """A signed /multisig/icp exchange message from member 3."""
+    from keri.app.grouping import multisigInceptExn
+    from keri.kering import Kinds
+    icp = ghab.msgOwnEvent(sn=0, allowPartiallySigned=True, framed=True)
+    exn, ims = multisigInceptExn(ghab.mhab, smids=smids, rmids=smids, icp=bytes(icp), version=version,
+                                 kind=Kinds.json)
+    return exn.said, bytes(exn.raw + ims)
+
+
+def approve(group):
+    """The delegator anchors the group inception; returns its signed
+    anchoring interaction event."""
+    from keri.app import habbing
+    hby = habbing.Habery(name=DELEGATOR, temp=False)
+    try:
+        hab = hby.habByName(DELEGATOR)
+        return bytes(hab.interact(data=[dict(i=group.pre, s="0", d=group.pre)], framed=True,
+                                  version=group.version, gvrsn=group.version))
+    finally:
+        hby.close()
+
+
+def with_db(name, fn):
+    from keri.db.basing import Baser
+    db = Baser(name=name, temp=False, reopen=True)
+    try:
+        return fn(db)
+    finally:
+        db.close()
+
+
+class FakeMailbox:
+    """A compliant mailbox: it answers each poll with the queued events of
+    the topics the poll asked for, nothing else. ``polls`` records the
+    requested topic cursors."""
+
+    def __init__(self, events):
+        self.events, self.polls = events, []
+
+    def install(self, monkeypatch):
+        from hio.base import doing
+        from keri.app import indirecting
+        from keri.core import serdering
+
+        class Client:
+            def __init__(self):
+                from collections import deque
+                self.requests, self.events = deque(), deque()
+
+        def client(hab, witness):
+            return Client(), doing.Doer()
+
+        def request(msg, client, dest):
+            topics = serdering.SerderKERI(raw=bytes(msg)).ked["q"]["topics"]
+            self.polls.append(dict(topics))
+            for evt in [e for e in self.events if e["name"] in topics]:
+                self.events.remove(evt)
+                client.events.append(evt)
+        monkeypatch.setattr(indirecting, "httpClient", client)
+        monkeypatch.setattr(indirecting, "createCESRRequest", request)
+
+
+def give_mailbox(name, pre, cursors):
+    from keri.kering import Roles
+    from keri.recording import EndpointRecord, TopicsRecord
+
+    def fn(db):
+        db.ends.pin(keys=(pre, Roles.mailbox, MAILBOX), val=EndpointRecord(allowed=True))
+        db.tops.pin(keys=(pre, MAILBOX), val=TopicsRecord(topics=dict(cursors)))
+    with_db(name, fn)
+
+
+def record_queries(monkeypatch):
+    """Every WitnessInquisitor query, as its keyword arguments."""
+    from keri.app import agenting
+    calls, real = [], agenting.WitnessInquisitor.query
+
+    def query(self, **kwa):
+        calls.append(kwa)
+        return real(self, **kwa)
+    monkeypatch.setattr(agenting.WitnessInquisitor, "query", query)
+    return calls
+
+
+Vrsn_1_0 = __import__("keri.kering", fromlist=["Vrsn_1_0"]).Vrsn_1_0
+
+
+@pytest.mark.parametrize("flag", ["1.0", "2.0"])
+def test_continue_follower_completes_from_the_mailbox_with_narrowed_topics(cli, scratch, monkeypatch, no_input,
+                                                                           flag):
+    """The follower's pending inception completes on the delegator's
+    approval arriving on /replay: the poll asks for /receipt and /replay
+    only, the cursors of every other topic are untouched, and a signed
+    exchange message arriving on a kept topic is saved without a notice.
+    Each --version is paired with keystores (and so a mailbox) of that
+    version (advisor W-56/Q2 Addendum A)."""
+    from keri.cli.common import parseVersion
+    vrsn = parseVersion(flag)
+    g = build_delegated_group(version=vrsn)
+    give_mailbox(f"{PREFIX}_2", g.pre, {"/multisig": 5, "/receipt": 2})
+    said, stray = g.stray
+    mailbox = FakeMailbox([dict(id="0", name="/replay", data=approve(g).decode()),
+                           dict(id="3", name="/receipt", data=stray.decode()),
+                           dict(id="6", name="/multisig", data=stray.decode())])
+    mailbox.install(monkeypatch)
+    queries = record_queries(monkeypatch)
+    rc, out, err = cli("--timeout", "30", *CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2",
+                       "--version", flag)
+    assert rc == 0, err
+    assert "Checking mailboxes" in out and g.pre in out
+    assert queries == [dict(src=g.members[1], pre=g.delegator, anchor=dict(i=g.pre, s="0", d=g.pre),
+                            version=vrsn, gvrsn=vrsn, kind="JSON")]      # one, for the frozen event
+    assert mailbox.polls[0] == {"/receipt": 3, "/replay": 0}
+    assert all(set(poll) == {"/receipt", "/replay"} for poll in mailbox.polls)
+
+    def state(db):
+        from keri.core import Number
+        tops = db.tops.get(keys=(g.pre, MAILBOX)).topics
+        return (tops, db.cgms.get(keys=(g.pre, Number(sn=0).qb64)).qb64, db.gdee.get(keys=(g.pre,)),
+                db.aess.get(keys=(g.pre, g.pre)) is not None, db.exns.get(keys=(said,)) is not None)
+    assert with_db(f"{PREFIX}_2", state) == ({"/multisig": 5, "/receipt": 3, "/replay": 0}, g.pre, [], True, True)
+    assert not os.path.exists(os.path.join(scratch.primary, "keri", "not", f"{PREFIX}_2"))   # no notice store
+    assert reopenable(f"{PREFIX}_2")
+
+
+def test_continue_elected_member_completes_only_on_a_recorded_delegation(cli, scratch, monkeypatch, no_input):
+    """The elected member completes through a delegation its earlier
+    process recorded; without one it is STALLED (5) before any effect."""
+    import importlib
+    from keri.core import Diger, Number
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    g = build_delegated_group()
+    before = stores(scratch)
+    with monkeypatch.context() as m:
+        poison_writable(m, module)
+        rc, out, err = cli(*CONTINUE, "--name", MEMBER, "--alias", GROUP)
+    assert (rc, err_code(err)) == (5, "STALLED"), err
+    assert "its delegation is waiting for witness receipts" in err
+    assert stores(scratch) == before
+
+    def recorded(db):                 # as the earlier process's Anchorer leaves it once published
+        db.dpwe.rem(keys=(g.pre, g.pre))
+        db.cdel.put(keys=g.pre, on=0, val=Diger(qb64=g.pre))
+    with_db(MEMBER, recorded)
+    queries = record_queries(monkeypatch)
+    rc, out, err = cli("--timeout", "30", *CONTINUE, "--name", MEMBER, "--alias", GROUP)
+    assert rc == 0, err
+    assert queries == []                 # the elected member needs no anchor query
+    assert with_db(MEMBER, lambda db: (db.cgms.get(keys=(g.pre, Number(sn=0).qb64)).qb64,
+                                       db.gdee.get(keys=(g.pre,)))) == (g.pre, [])
+    assert reopenable()
+
+
+def mutate(name, how):
+    from keri.core import Diger, Number
+    other = Diger(ser=b"another event").qb64
+
+    def fn(db, pre):
+        if how == "second":
+            db.gdee.add(keys=(pre,), val=(Number(sn=1), Diger(qb64=other)))
+        elif how == "kel":
+            db.gdee.rem(keys=(pre,))
+            db.gdee.add(keys=(pre,), val=(Number(sn=0), Diger(qb64=other)))
+        elif how == "cgms":
+            db.cgms.put(keys=(pre, Number(sn=0).qb64), val=Diger(qb64=other))
+        elif how == "delegator":
+            db.states.rem(keys=db.kevers[pre].delpre)
+        elif how == "cdel":
+            db.cdel.put(keys=pre, on=0, val=Diger(qb64=other))
+        elif how == "none":
+            db.gdee.rem(keys=(pre,))
+    return fn
+
+
+@pytest.mark.parametrize("name, alias, how, rc, code", [
+    (f"{PREFIX}_2", "nope", None, 3, "ALIAS_NOT_FOUND"),
+    (f"{PREFIX}_2", f"{PREFIX}_2", None, 2, "NOT_A_GROUP"),
+    (f"{PREFIX}_2", f"{PREFIX}_group2", "none", 3, "NO_PENDING_EVENT"),
+    (f"{PREFIX}_2", f"{PREFIX}_group2", "second", 5, "MULTIPLE_PENDING_EVENTS"),
+    (f"{PREFIX}_2", f"{PREFIX}_group2", "kel", 5, "KEL_CONFLICT"),
+    (f"{PREFIX}_2", f"{PREFIX}_group2", "cgms", 5, "COMPLETION_MISMATCH"),
+    (f"{PREFIX}_2", f"{PREFIX}_group2", "delegator", 3, "DELEGATOR_NOT_FOUND"),
+    (MEMBER, GROUP, "cdel", 5, "COMPLETION_MISMATCH"),
+])
+def test_continue_refuses_before_any_writable_open(cli, scratch, monkeypatch, no_input, name, alias, how, rc, code):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    g = build_delegated_group()
+    if how is not None:
+        with_db(name, lambda db: mutate(name, how)(db, g.pre))
+    before = stores(scratch, name)
+    poison_writable(monkeypatch, module)
+    got, out, err = cli(*CONTINUE, "--name", name, "--alias", alias)
+    assert (got, err_code(err)) == (rc, code), err
+    assert stores(scratch, name) == before
+
+
+def test_continue_refuses_a_single_sig_keystore_and_a_group_without_delegation(cli, scratch, monkeypatch, no_input):
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    build_group()
+    poison_writable(monkeypatch, module)
+    rc, out, err = cli(*CONTINUE, "--name", MEMBER, "--alias", MEMBER)
+    assert (rc, err_code(err)) == (2, "NOT_A_GROUP"), err
+    rc, out, err = cli(*CONTINUE, "--name", MEMBER, "--alias", GROUP)
+    assert (rc, err_code(err)) == (3, "NO_PENDING_EVENT"), err
+    rc, out, err = cli(*CONTINUE, "--name", "absent", "--alias", GROUP)
+    assert (rc, err_code(err)) == (3, "KEYSTORE_NOT_FOUND"), err
+
+
+def test_continue_times_out_reporting_what_is_observed(cli, scratch, monkeypatch, no_input):
+    import json
+    g = build_delegated_group()
+    give_mailbox(f"{PREFIX}_2", g.pre, {})
+    FakeMailbox([]).install(monkeypatch)
+    rc, out, err = cli("--timeout", "3", *CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2",
+                       "--version", "2.0")
+    assert (rc, err_code(err)) == (7, "OPERATION_TIMEOUT"), err
+    assert "the delegator's anchoring event was not observed after one query for it" in " ".join(err.split())
+    assert with_db(f"{PREFIX}_2", lambda db: [d.qb64 for _, d in db.gdee.get(keys=(g.pre,))]) == [g.pre]
+    assert reopenable(f"{PREFIX}_2")
+
+
+def test_continue_reports_a_recorded_completion_without_starting_anything(cli, scratch, monkeypatch, no_input):
+    import importlib
+    from keri.core import Diger, Number
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    g = build_delegated_group()
+    give_mailbox(f"{PREFIX}_2", g.pre, {})            # no --version is needed when nothing runs
+    with_db(f"{PREFIX}_2", lambda db: db.cgms.put(keys=(g.pre, Number(sn=0).qb64), val=Diger(qb64=g.pre)))
+    started = []
+    monkeypatch.setattr(module.ContinueDoer, "extend", lambda self, doers: started.append(doers))
+    queries = record_queries(monkeypatch)
+    rc, out, err = cli(*CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2")
+    assert rc == 0 and g.pre in out, err
+    assert started == [] and queries == []
+    assert with_db(f"{PREFIX}_2", lambda db: [d.qb64 for _, d in db.gdee.get(keys=(g.pre,))]) == [g.pre]
+
+
+def test_continue_refuses_a_group_whose_key_state_moved_past_the_pending_event(cli, scratch, monkeypatch,
+                                                                              no_input):
+    """The group signed a later interaction event while its inception was
+    pending: STATE_INVALID (5) before any writable open (advisor W-56/Q1 E2)."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    from keri.core import eventing
+    build_delegated_group()
+    hby = open_store(1)
+    try:
+        hby.habByName(GROUP).interact(data=[])
+    finally:
+        hby.close()
+    receive(others_sign([]))
+    with_db(MEMBER, lambda db: eventing.Kevery(db=db, lax=False, local=False).processEscrows())
+    poison_writable(monkeypatch, module)
+    rc, out, err = cli(*CONTINUE, "--name", MEMBER, "--alias", GROUP)
+    assert (rc, err_code(err)) == (5, "STATE_INVALID"), err
+
+
+@pytest.mark.parametrize("whose", ["group", "unrelated"])
+def test_continue_without_version_refuses_when_a_mailbox_would_be_polled(cli, scratch, monkeypatch, no_input,
+                                                                         whose):
+    """Without --version the poll cannot be built (F-64): refused (2) before
+    any effect when some accepted local identifier, the group or any other,
+    has an allowed mailbox endpoint (architect #3011/#3012)."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    g = build_delegated_group()
+    give_mailbox(f"{PREFIX}_2", g.pre if whose == "group" else g.members[1], {})
+    before = stores(scratch, f"{PREFIX}_2")
+    queries = record_queries(monkeypatch)
+    poison_writable(monkeypatch, module)
+    rc, out, err = cli(*CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2")
+    assert (rc, err_code(err)) == (2, "UNSUPPORTED_OPTION"), err
+    assert "--version matching your witness or mailbox protocol (1.0 or 2.0)" in err
+    assert stores(scratch, f"{PREFIX}_2") == before and queries == []
+
+
+def test_continue_interrupted_while_waiting_closes_the_keystore(cli, scratch, monkeypatch, no_input):
+    import importlib
+    from keri.cli.common import errors
+    update = importlib.import_module("keri.cli.commands.multisig.update")
+    build_delegated_group()
+
+    def cancelled(self):
+        raise errors.interrupted_error()
+    monkeypatch.setattr(update.Waiter, "expired", cancelled)
+    rc, out, err = cli(*CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2")
+    assert rc == 130, err
+    assert reopenable(f"{PREFIX}_2")
+
+
+def test_continue_rechecks_the_pending_event_after_the_writable_open(cli, scratch, monkeypatch, no_input):
+    """A pending event that changed between the readonly check and the
+    writable open is STATE_CHANGED (5) before any processing starts."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands.multisig.continue_")
+    g = build_delegated_group()
+    real = module.precheck
+
+    def stale(**kwa):
+        plan = real(**kwa)
+        plan.member = g.members[2]
+        return plan
+    monkeypatch.setattr(module, "precheck", stale)
+    started = []
+    monkeypatch.setattr(module.ContinueDoer, "extend", lambda self, doers: started.append(doers))
+    rc, out, err = cli(*CONTINUE, "--name", f"{PREFIX}_2", "--alias", f"{PREFIX}_group2")
+    assert (rc, err_code(err)) == (5, "STATE_CHANGED"), err
+    assert started == [] and reopenable(f"{PREFIX}_2")
+
+
+def test_continue_timeout_message_names_the_observed_stage():
+    from types import SimpleNamespace
+    from keri.cli.commands.multisig import continue_ as module
+    from keri.core import Diger, Number
+    pre = Diger(ser=b"group").qb64
+    plan = module.Plan(pre=pre, member="m", delpre="d", sn=0, said=pre)
+    entry = [(Number(sn=0), Diger(qb64=pre))]
+
+    def doer(gdee, gpwe, wigs):
+        db = SimpleNamespace(gdee=SimpleNamespace(get=lambda keys: gdee), gpwe=SimpleNamespace(get=lambda keys: gpwe),
+                             wigs=SimpleNamespace(get=lambda keys: wigs))
+        hab = SimpleNamespace(kever=SimpleNamespace(wits=["w1", "w2", "w3"]))
+        fake = module.ContinueDoer.__new__(module.ContinueDoer)
+        fake.hby = SimpleNamespace(db=db, habs={pre: hab})
+        return fake
+    number = Number(sn=0)
+    assert "anchoring event was not observed after one query" in doer(entry, [], [])._observed(plan, number)
+    assert "approval was observed and 2 of 3 witness receipts" in doer([], entry, ["a", "b"])._observed(plan, number)
+    assert "no longer pending here" in doer([], [], [])._observed(plan, number)
+
+
+def test_s1b_continue_stays_legacy_without_sidecar():
+    from keri.cli.common import catalog
+    from keri.cli.commands.multisig import continue_ as module
+    root = os.path.dirname(module.__file__)
+    assert catalog.describe(("multisig", "continue_"))["status"] == "legacy"
+    assert not os.path.exists(os.path.join(root, "continue_.spec.json"))
+    assert module.TOPICS == ("/receipt", "/replay")
+    doc = " ".join(module.__doc__.split())
+    for disclosed in ("cannot be recovered here (no cursor rewind)", "no notice is written for it",
+                      "every stored partially signed exchange message", "sends one query for the delegator's",
+                      "nothing is retried or re-sent", "a mismatch is not detected and ends in a timeout"):
+        assert disclosed in doc
