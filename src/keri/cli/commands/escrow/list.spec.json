@@ -1,0 +1,197 @@
+{
+  "contract_version": "1",
+  "command": "kli escrow list",
+  "path": [
+    "escrow",
+    "list"
+  ],
+  "status": "upgraded",
+  "summary": "List the key event and credential escrows of a keystore (readonly; an absent registry is reported, never created).",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "escrow": {
+        "type": "string",
+        "enum": [
+          "out-of-order-events",
+          "partially-witnessed-events",
+          "partially-signed-events",
+          "likely-duplicitous-events",
+          "partially-delegated-events",
+          "query-not-found",
+          "misfits",
+          "missing-registry-escrow",
+          "broken-chain-escrow",
+          "missing-schema-escrow",
+          "tel-partial-witness-escrow",
+          "group-partially-signed-events",
+          "group-delegated-events",
+          "group-partially-witnessed-events",
+          "escrowed-partially-signed-exchange",
+          "escrowed-exchange-datetime",
+          "delegated-partially-witnessed-events",
+          "delegated-unverified-events",
+          "delegated-partially-unduplicated-backer",
+          "reply-escrow",
+          "delegable-events",
+          "unverified-delegated-events",
+          "escrowed-oobi",
+          "unverified-receipt-escrow",
+          "unverified-witness-escrow",
+          "unverified-transferable-receipt-escrow"
+        ]
+      }
+    },
+    "required": []
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "escrow",
+      "flags": [
+        "--escrow",
+        "-e"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "escrows",
+      "registry",
+      "unreadable"
+    ],
+    "properties": {
+      "escrows": {
+        "type": "object",
+        "propertyNames": {
+          "enum": [
+            "out-of-order-events",
+            "partially-witnessed-events",
+            "partially-signed-events",
+            "likely-duplicitous-events",
+            "partially-delegated-events",
+            "query-not-found",
+            "misfits",
+            "missing-registry-escrow",
+            "broken-chain-escrow",
+            "missing-schema-escrow",
+            "tel-partial-witness-escrow",
+            "group-partially-signed-events",
+            "group-delegated-events",
+            "group-partially-witnessed-events",
+            "escrowed-partially-signed-exchange",
+            "escrowed-exchange-datetime",
+            "delegated-partially-witnessed-events",
+            "delegated-unverified-events",
+            "delegated-partially-unduplicated-backer",
+            "reply-escrow",
+            "delegable-events",
+            "unverified-delegated-events",
+            "escrowed-oobi",
+            "unverified-receipt-escrow",
+            "unverified-witness-escrow",
+            "unverified-transferable-receipt-escrow"
+          ]
+        }
+      },
+      "registry": {
+        "enum": [
+          "present",
+          "absent",
+          "not-read"
+        ]
+      },
+      "unreadable": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}

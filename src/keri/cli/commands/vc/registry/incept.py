@@ -1,3 +1,32 @@
+# -*- encoding: utf-8 -*-
+"""
+KERI
+keri.kli.commands.vc.registry.incept module
+
+``kli vc registry incept`` stays a legacy leaf (W-51 / P3-T2-credentials S2,
+Option B: no sidecar; it is a notifier site the W-36 seam does not
+delegate). In-place safety fixes:
+
+* --no-backers with --backers is a typed usage error (2) instead of a
+  printed line and -1; the value grammar of both flags is unchanged.
+* A readonly pre-check under the lease kli already holds, before any
+  writable store opens: the alias exists; the issuer's latest key event is
+  KERI 1.0 (H-8: a registry inception event cannot be built after a 2.0
+  event, and the legacy command failed only after its writable setup); the
+  registry name is not already used (the library would incept a second,
+  unnamed registry). Both checks run again under the lease right before the
+  registry is made.
+* A group issuer's --usage text is asked before any effect, through the
+  bounded terminal reader; without a terminal it is INPUT_REQUIRED (8). The
+  legacy command called input() after the anchor was written.
+* Every store the doer opens is registered as it opens and closed
+  independently when a later constructor fails (D-VC-CREATE-HANDLE).
+
+The success goal is unchanged: Registrar completion, then the legacy
+"Registry: ..." line. Anchors keep the library's default event version.
+"""
+import importlib
+
 import argparse
 
 from hio.base import doing
@@ -38,6 +67,35 @@ parser.add_argument('--usage', '-u', help='For multisig issuers, a message to ot
                     default=None)
 
 
+def _create():
+    return importlib.import_module("keri.cli.commands.vc.create")
+
+
+def ask_usage():
+    """The group issuer's registry description, asked once before any
+    effect through the bounded terminal reader (no unguarded input())."""
+    import threading
+    from ....common import errors, existing
+    budget = existing.get_invocation_budget()
+    if (threading.current_thread() is not threading.main_thread() or not existing._stdin_is_tty()
+            or budget is None):
+        raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                              "a group issuer needs a registry description and no terminal is available",
+                              argument="--usage", suggested_action="pass --usage TEXT")
+    try:
+        raw = existing._read_line_bytes("Please enter a description of the credential registry: ",
+                                        budget.deadline, cancel=budget.cancel, echo=True, limit=4096)
+    except TimeoutError:
+        raise errors.timeout_error() from None
+    except (KeyboardInterrupt, existing._Cancelled):
+        raise errors.interrupted_error() from None
+    if raw is None or len(raw) > 4096:
+        raise errors.KliError("INPUT_REQUIRED", errors.Category.INPUT_REQUIRED,
+                              "no registry description was entered", argument="--usage",
+                              suggested_action="pass --usage TEXT")
+    return raw.split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8", "replace")
+
+
 def registryIncept(args):
     name = args.name
     alias = args.alias
@@ -51,8 +109,13 @@ def registryIncept(args):
     usage = args.usage
 
     if noBackers and backers:
-        print("--no-backers and --backers can not both be provided")
-        return -1
+        from ....common import errors
+        raise errors.usage_error("INVALID_ARGUMENT", argument="--backers",
+                                 message="--no-backers and --backers can not both be provided")
+
+    facts = _create().readonly_precheck(name=name, base=base, alias=alias, new_registry=registryName, h8=True)
+    if facts["group"] and usage is None:
+        usage = ask_usage()
 
     icpDoer = RegistryInceptor(name=name, base=base, alias=alias, bran=bran, registryName=registryName,
                                nonce=nonce, estOnly=estOnly, noBackers=noBackers, baks=backers, usage=usage)
@@ -96,24 +159,31 @@ class RegistryInceptor(doing.DoDoer):
         self.usage = usage
         self.toad = toad
         self.vcp = vcp
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        counselor = Counselor(hby=self.hby)
-        self.postman = Poster(hby=self.hby)
+        create = _create()
+        owned = []                                   # D-VC-CREATE-HANDLE: each store as it opens
+        try:
+            self.hby = setupHby(name=name, base=base, bran=bran)
+            owned.append(self.hby)
+            self.rgy = Regery(hby=self.hby, name=name, base=base, reger=create.owned_reger(owned, self.hby, name, base))
+            self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
+            counselor = Counselor(hby=self.hby)
+            self.postman = Poster(hby=self.hby)
 
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(exc, mux)
+            notifier = Notifier(self.hby, noter=create.owned_noter(owned, self.hby))
+            mux = Multiplexor(self.hby, notifier=notifier)
+            exc = Exchanger(hby=self.hby, handlers=[])
+            loadHandlers(exc, mux)
 
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"], exc=exc, kind=Kinds.json)
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=counselor)
-        doers = [self.hbyDoer, counselor, self.registrar, self.postman, mbx]
-        self.toRemove = list(doers)
+            mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"], exc=exc, kind=Kinds.json)
+            self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=counselor)
+            doers = [self.hbyDoer, counselor, self.registrar, self.postman, mbx]
+            self.toRemove = list(doers)
 
-        doers.extend([doing.doify(self.inceptDo, **kwa)])
-        super(RegistryInceptor, self).__init__(doers=doers)
+            doers.extend([doing.doify(self.inceptDo, **kwa)])
+            super(RegistryInceptor, self).__init__(doers=doers)
+        except BaseException:                         # anywhere in the constructor (W-51 M1)
+            create.close_owned(owned)
+            raise
 
     def inceptDo(self, tymth, tock=0.0, **kwa):
         """ Process incoming messages to incept a credential registry
@@ -131,9 +201,19 @@ class RegistryInceptor(doing.DoDoer):
         self.tock = tock
         _ = (yield self.tock)
 
+        create = _create()
         hab = self.hby.habByName(self.alias)
         if hab is None:
-            raise ValueError(f"{self.alias} is not a valid AID alias")
+            raise create._alias_not_found()
+        # rechecked under the lease right before any effect (advisor W-51/A5)
+        if self.vcp is None and hab.kever.serder.pvrsn.major != 1:
+            raise create._precheck_error("REGISTRY_VERSION_UNSUPPORTED")
+        if self.rgy.reger.regs.get(keys=(self.registryName,)) is not None:
+            raise create._precheck_error("REGISTRY_EXISTS")
+        if isinstance(hab, GroupHab) and self.usage is None:
+            raise create._error("INPUT_REQUIRED", "INPUT_REQUIRED",
+                                "a group issuer needs a registry description; nothing was changed",
+                                "pass --usage TEXT", argument="--usage")
 
         registry_kwa = {
             'nonce': self.nonce,
@@ -157,8 +237,6 @@ class RegistryInceptor(doing.DoDoer):
 
         if isinstance(hab, GroupHab):
             usage = self.usage
-            if usage is None:
-                usage = input(f"Please enter a description of the credential registry: ")
 
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)

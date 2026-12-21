@@ -1,9 +1,24 @@
 # -*- encoding: utf-8 -*-
 """
-keri.kli.commands module
+keri.kli.commands.vc.revoke module
 
+``kli vc revoke`` stays a legacy leaf (W-51 / P3-T2-credentials S2, Option B:
+no sidecar; it is a notifier site the W-36 seam does not delegate). In-place
+safety fixes:
+
+* A readonly pre-check under the lease kli already holds, before any
+  writable store opens: the alias, the registry, the credential and its
+  issued state, and every --send recipient. The legacy command printed
+  "invalid registry name" / "invalid credential SAID" and exited 0, and
+  resolved --send contacts only after the revocation was anchored.
+* Every store the doer opens is registered as it opens and closed
+  independently when a later constructor fails (D-VC-CREATE-HANDLE).
+
+The success goal is unchanged: Registrar completion of the revocation,
+then the legacy delivery to the issuee and --send recipients.
 """
 import argparse
+import importlib
 
 from hio.base import doing
 
@@ -32,8 +47,18 @@ parser.add_argument('--send', help='alias of contact to send the revocation even
 parser.add_argument("--time", help="timestamp for the revocation", required=False, default=None)
 
 
+def _create():
+    return importlib.import_module("keri.cli.commands.vc.create")
+
+
 def revokeCredential(args):
     name = args.name
+    if args.said is None:
+        from ...common import errors
+        raise errors.usage_error("MISSING_ARGUMENT", argument="--said", message="--said is required")
+    _create().readonly_precheck(name=name, base=args.base, alias=args.alias, registry=args.registry_name,
+                                registry_required=True, said=args.said, recipients=tuple(args.send or ()),
+                                recipient_argument="--send")
 
     revokeDoer = RevokeDoer(name=name, alias=args.alias, said=args.said, base=args.base, bran=args.bran,
                             registryName=args.registry_name, timestamp=args.time, send=args.send)
@@ -49,27 +74,35 @@ class RevokeDoer(doing.DoDoer):
         self.send = send
         self.timestamp = timestamp
         self.registryName = registryName
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.org = Organizer(hby=self.hby)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.counselor = Counselor(hby=self.hby)
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
-        self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.postman = Poster(hby=self.hby)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(exc, mux)
+        create = _create()
+        owned = []                                   # D-VC-CREATE-HANDLE: each store as it opens
+        try:
+            self.hby = setupHby(name=name, base=base, bran=bran)
+            owned.append(self.hby)
+            self.hab = self.hby.habByName(alias)
+            if self.hab is None:
+                raise create._alias_not_found()
+            self.org = Organizer(hby=self.hby)
+            self.rgy = Regery(hby=self.hby, name=name, base=base, reger=create.owned_reger(owned, self.hby, name, base))
+            self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
+            self.counselor = Counselor(hby=self.hby)
+            self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
+            self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
+            self.postman = Poster(hby=self.hby)
+            notifier = Notifier(self.hby, noter=create.owned_noter(owned, self.hby))
+            mux = Multiplexor(self.hby, notifier=notifier)
+            exc = Exchanger(hby=self.hby, handlers=[])
+            loadHandlers(exc, mux)
 
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/credential"],
-                              verifier=self.verifier, exc=exc)
-
-        doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.postman]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.revokeDo)])
-        super(RevokeDoer, self).__init__(doers=doers, **kwa)
+            mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/credential"],
+                                  verifier=self.verifier, exc=exc)
+            doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.postman]
+            self.toRemove = list(doers)
+            doers.extend([doing.doify(self.revokeDo)])
+            super(RevokeDoer, self).__init__(doers=doers, **kwa)
+        except BaseException:                         # anywhere in the constructor (W-51 M1)
+            create.close_owned(owned)
+            raise
 
     def revokeDo(self, tymth, tock=0.0, **kwa):
         """  Revoke Credential doer method
@@ -85,16 +118,15 @@ class RevokeDoer(doing.DoDoer):
         self.tock = tock
         _ = (yield self.tock)
 
+        create = _create()
         registry = self.rgy.registryByName(self.registryName)
-        if registry is None:
-            print(f"invalid registry name {self.registryName}")
-            return
+        if registry is None:                 # rechecked under the lease; nothing has been written
+            raise create._precheck_error("REGISTRY_NOT_FOUND")
 
         try:
             creder = self.verifier.reger.creds.get(keys=(self.said,))
             if creder is None:
-                print(f"invalid credential SAID {self.said}")
-                return
+                raise create._precheck_error("CREDENTIAL_NOT_FOUND")
 
             kwargs = dict()
             if self.timestamp is not None:
@@ -104,8 +136,8 @@ class RevokeDoer(doing.DoDoer):
             hab = registry.hab
 
             state = registry.tever.vcState(vci=creder.said)
-            if state is None or state.et not in (Ilks.iss, Ilks.rev):
-                raise ValidationError(f"credential {creder.said} not is correct state for revocation")
+            if state is None or state.et != Ilks.iss:   # a revoked one failed later as duplicitous
+                raise create._precheck_error("CREDENTIAL_NOT_REVOCABLE")
 
             rserder = registry.revoke(said=creder.said, **kwargs)
 

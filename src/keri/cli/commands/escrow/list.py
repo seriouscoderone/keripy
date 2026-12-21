@@ -3,6 +3,14 @@
 KERI
 keri.kli.commands.escrow module
 
+``kli escrow list`` (W-42 / P3-T2-ops): ``run_cli`` is the upgraded adapter
+over the typed readonly service
+``keri.cli.services.operations.escrow_list_operation`` (shared claims,
+noncreating opens, no repair; an absent registry is reported, not created).
+``handler``/``escrows`` keep the legacy entry for direct callers with the
+accepted W-14 based-registry/independent-close repair, the corrected
+((pre,), on, dig) unpacking of the ordinal escrows and a typed
+KEYSTORE_NOT_FOUND instead of a silent exit 0.
 """
 
 import argparse
@@ -28,6 +36,54 @@ parser.set_defaults(handler=lambda args: handler(args))
 parser.add_argument(
     "--escrow", "-e", help="show values for one specific escrow", default=None
 )
+
+PATH = ("escrow", "list")
+
+_LEAF_TEMPLATES = {
+    "REGISTRY_UNREADABLE": ("the credential registry could not be read without writing; nothing was repaired",
+                            "inspect the registry with the previous kli"),
+    "STATE_INVALID": ("a stored escrow entry could not be decoded; nothing was repaired",
+                      "inspect the keystore with the previous kli"),
+    "STORE_PATH_CHANGED": ("the keystore location changed during the operation",
+                           "inspect the keystore before retrying"),
+}
+
+
+def _shared():
+    import importlib
+    return importlib.import_module("keri.cli.commands.verify")
+
+
+def _thaw(value):
+    from collections.abc import Mapping
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+def run_cli(parsed, *, flags, budget, renderer):
+    """Resolve input, run the typed readonly inspection once, render once.
+    Human output is the legacy JSON of the escrows; warnings go to stderr."""
+    from ...common import catalog
+    from ...services import operations
+    shared = _shared()
+    spec = catalog.describe(PATH)
+    values, selector, credential, warnings = shared.keystore_inputs(spec, dict(parsed), flags, budget, renderer)
+    request = operations.EscrowListRequest(keystore=selector, escrow=values.get("escrow"))
+    data, more, error = shared.run_typed(operations.escrow_list_operation, request, credential, path=PATH,
+                                         templates={**shared.KEYSTORE_TEMPLATES, **_LEAF_TEMPLATES},
+                                         flags=flags, budget=budget)
+    if error is not None:
+        return renderer.error(error)
+    if renderer.mode.machine:
+        return renderer.result(data, warnings=warnings + tuple(more))
+    for w in more:
+        renderer.diagnostic(f"kli: warning [{w['code']}]: {w['message']}")
+    renderer.stdout.write(json.dumps(_thaw(data["escrows"]), indent=2) + "\n")
+    renderer.stdout.flush()
+    return 0
 
 
 def handler(args):
@@ -57,7 +113,7 @@ def escrows(tymth, tock=0.0, **opts):
                     oots = list()
                     key = ekey = b""  # both start same. when not same means escrows found
                     while True:
-                        for pre, sn, edig in hby.db.ooes.getAllItemIter(keys=key):
+                        for (pre,), sn, edig in hby.db.ooes.getAllItemIter(keys=key):  # ((pre,), on, dig)
                             try:
                                 oots.append(loadEvent(hby.db, pre, edig))
                             except ValueError as e:
@@ -75,7 +131,7 @@ def escrows(tymth, tock=0.0, **opts):
                     pwes = list()
                     key = ekey = b""  # both start same. when not same means escrows found
                     while True:  # break when done
-                        for pre, sn, edig in hby.db.pwes.getAllItemIter(keys=key):
+                        for (pre,), sn, edig in hby.db.pwes.getAllItemIter(keys=key):  # ((pre,), on, dig)
                             try:
                                 pwes.append(loadEvent(hby.db, pre, edig))
                             except ValueError as e:
@@ -93,7 +149,7 @@ def escrows(tymth, tock=0.0, **opts):
                     pses = list()
                     key = ekey = b""  # both start same. when not same means escrows found
                     while True:  # break when done
-                        for pre, sn, edig in hby.db.pses.getAllItemIter(keys=key):
+                        for (pre,), sn, edig in hby.db.pses.getAllItemIter(keys=key):  # ((pre,), on, dig)
                             try:
                                 pses.append(loadEvent(hby.db, pre, edig))
                             except ValueError as e:
@@ -122,7 +178,7 @@ def escrows(tymth, tock=0.0, **opts):
 
                 if (not escrow) or escrow == "partially-delegated-events":
                     pdes = list()
-                    for pre, sn, edig in hby.db.pdes.getAllItemIter():
+                    for (pre,), sn, edig in hby.db.pdes.getAllItemIter():  # ((pre,), on, dig)
                         try:
                             pdes.append(loadEvent(hby.db, pre, edig))
                         except ValueError:
@@ -268,7 +324,8 @@ def escrows(tymth, tock=0.0, **opts):
                 reger.close()
 
     except ConfigurationError:
-        print(
-            f"identifier prefix for {name} does not exist, incept must be run first",
-        )
-        return -1
+        # D-ESCROW-FOLLOWUPS: a missing keystore is a typed not-found failure, never exit 0
+        from ...common import errors
+        raise errors.KliError("KEYSTORE_NOT_FOUND", errors.Category.NOT_FOUND, "the keystore does not exist",
+                              resource_type="keystore",
+                              suggested_action="run kli init first or check --name/--base") from None

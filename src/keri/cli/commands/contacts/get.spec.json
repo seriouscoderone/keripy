@@ -1,0 +1,159 @@
+{
+  "contract_version": "1",
+  "command": "kli contacts get",
+  "path": [
+    "contacts",
+    "get"
+  ],
+  "status": "upgraded",
+  "summary": "Show one contact (by --aid or exact --alias) from its verified signed record, with its accepted challenges and well-known authentications.",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "aid": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "alias": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      }
+    },
+    "required": []
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "aid",
+      "flags": [
+        "--aid",
+        "-a"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "contact"
+    ],
+    "properties": {
+      "contact": {
+        "type": "object",
+        "required": [
+          "id",
+          "challenges",
+          "wellKnowns"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "challenges": {
+            "type": "array"
+          },
+          "wellKnowns": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}

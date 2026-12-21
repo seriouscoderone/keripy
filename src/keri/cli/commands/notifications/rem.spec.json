@@ -1,0 +1,234 @@
+{
+  "contract_version": "1",
+  "command": "kli notifications rem",
+  "path": [
+    "notifications",
+    "rem"
+  ],
+  "status": "upgraded",
+  "summary": "Remove one notice (--rid) or every notice (--all) after verifying each; preview with --dry-run, approve with --confirm-token or --yes.",
+  "mutability": "local-write",
+  "effects": [
+    "read",
+    "local-write"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "alias": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "rid": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "all": {
+        "type": "boolean"
+      },
+      "dry_run": {
+        "type": "boolean"
+      },
+      "confirm_token": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      },
+      "yes": {
+        "type": "boolean"
+      }
+    },
+    "required": []
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias",
+        "-a"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "rid",
+      "flags": [
+        "--rid",
+        "-r"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "all",
+      "flags": [
+        "--all"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "dry_run",
+      "flags": [
+        "--dry-run"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "confirm_token",
+      "flags": [
+        "--confirm-token"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "yes",
+      "flags": [
+        "--yes"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "removed",
+          "count"
+        ],
+        "properties": {
+          "action": {
+            "const": "remove"
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "plan",
+          "display",
+          "confirm_token"
+        ],
+        "properties": {
+          "plan": {
+            "type": "object"
+          },
+          "display": {
+            "type": "object"
+          },
+          "confirm_token": {
+            "type": "string"
+          }
+        }
+      }
+    ]
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [
+    "--dry-run",
+    "--confirm-token",
+    "--yes"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}
