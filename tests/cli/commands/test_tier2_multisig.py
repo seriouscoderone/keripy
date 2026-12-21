@@ -1086,3 +1086,105 @@ def test_s2_sources_have_no_print_and_return_exit_or_prompt():
         assert not re.search(r"print\([^)]*\)\s*\n\s*(self\.remove\([^)]*\)\s*\n\s*)?return\b", source), leaf
         assert "sys.exit" not in source and "input(" not in source, leaf
         assert "ConfigurationError" not in source, leaf
+
+
+# ---------------------------------------------------------------------------
+# W-55 / S4: multisig shell (human editor only)
+
+class ShellHby:
+    """The keystore view MultiSigShell reads: local habs by prefix."""
+
+    def __init__(self, local):
+        self.habs = {local: type("Hab", (), {"pre": local, "name": "me"})()}
+
+
+def shell_ready(local, other, wit):
+    from keri.cli.commands.multisig.shell import MultiSigShell
+    sh = MultiSigShell(ShellHby(local), [], static=True)
+    sh.participants, sh.wits = [local, other], [wit]
+    return sh
+
+
+def a_prefix(seed):
+    from keri.core import Diger
+    return Diger(ser=seed).qb64
+
+
+def test_shell_save_writes_a_new_file_only(tmp_path, capsys):
+    import json
+    sh = shell_ready(a_prefix(b"a"), a_prefix(b"b"), a_witness())
+    path = tmp_path / "group.json"
+    sh.onecmd(f"save {path}")
+    assert json.loads(path.read_text()) == sh.incept
+    path.write_text("keep")
+    sh.onecmd(f"save {path}")
+    assert path.read_text() == "keep" and "exists, will not overwrite." in capsys.readouterr().out
+
+
+def test_shell_save_never_follows_or_clobbers_a_file_that_appears_after_the_check(tmp_path, monkeypatch, capsys):
+    """The legacy exists-then-write could overwrite a file, or write through a
+    link, created between its check and its open; creation is now exclusive."""
+    sh = shell_ready(a_prefix(b"a"), a_prefix(b"b"), a_witness())
+    target, link, late = tmp_path / "target", tmp_path / "link.json", tmp_path / "late.json"
+    link.symlink_to(target)                                # a dangling link planted at the name
+    late.write_text("someone else's")
+    for check in ("os.path.lexists", "os.path.exists"):       # the race: the first check saw nothing
+        monkeypatch.setattr(check, lambda p: False)
+    sh.onecmd(f"save {link}")
+    sh.onecmd(f"save {late}")
+    assert not target.exists() and late.read_text() == "someone else's"
+    assert capsys.readouterr().out.count("exists, will not overwrite.") == 2
+
+
+def test_shell_save_failures_leave_no_partial_file_and_keep_the_shell(tmp_path, monkeypatch, capsys):
+    import os as _os
+    sh = shell_ready(a_prefix(b"a"), a_prefix(b"b"), a_witness())
+    assert sh.onecmd(f"save {tmp_path / 'missing' / 'x.json'}") is None
+    assert "could not be created" in capsys.readouterr().out
+
+    class Broken:
+        def __init__(self, fd, *a, **k):
+            _os.close(fd)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+    monkeypatch.setattr("os.fdopen", Broken)
+    path = tmp_path / "full.json"
+    assert sh.onecmd(f"save {path}") is None
+    assert not path.exists() and "could not be written: No space left on device" in capsys.readouterr().out
+
+
+def test_shell_save_refusals_create_nothing(tmp_path, capsys):
+    sh = shell_ready(a_prefix(b"a"), a_prefix(b"b"), a_witness())
+    sh.onecmd("save")
+    sh.wits = []
+    sh.onecmd(f"save {tmp_path / 'bad.json'}")
+    out = capsys.readouterr().out
+    assert "file name is required" in out and "Invalid configuration: You need at least 1 witness" in out
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_shell_machine_mode_is_unsupported_and_non_tty_closes_the_keystore(cli, scratch, no_input):
+    import json
+    build_group()
+    before = stores(scratch)
+    rc, out, err = cli("--output", "json", "multisig", "shell", "--name", MEMBER)
+    assert rc == 2 and json.loads(out)["ok"] is False
+    assert stores(scratch) == before
+    rc, out, err = cli("multisig", "shell", "--name", MEMBER)      # human mode, stdin is not a terminal
+    assert (rc, err_code(err)) == (8, "INPUT_REQUIRED"), err
+    assert reopenable()
+
+
+def test_s4_shell_stays_legacy_without_sidecar():
+    from keri.cli.common import catalog
+    root = os.path.join(os.path.dirname(catalog.__file__), "..", "commands", "multisig")
+    assert catalog.describe(("multisig", "shell"))["status"] == "legacy"
+    assert catalog.describe(("multisig", "shell"))["formats"] == ["human"]
+    assert not os.path.exists(os.path.join(root, "shell.spec.json"))

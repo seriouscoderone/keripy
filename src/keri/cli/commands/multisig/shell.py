@@ -200,7 +200,7 @@ class MultiSigShell(cmd.Cmd):
             print("file name is required")
             return
 
-        if os.path.exists(arg):
+        if os.path.lexists(arg):
             print(f"{arg} exists, will not overwrite.")
             return
 
@@ -210,8 +210,7 @@ class MultiSigShell(cmd.Cmd):
             print(f"Invalid configuration: {e.args[0]}")
             return
 
-        with open(arg, 'w', encoding="utf-8") as f:
-            json.dump(self.incept, f, indent=2)
+        save_new(arg, json.dumps(self.incept, indent=2))
 
     def do_exit(self, _):
         """ Exit without saving """
@@ -281,6 +280,34 @@ class MultiSigShell(cmd.Cmd):
 
         if len(self.wits) < 1:
             raise ValueError("You need at least 1 witness")
+
+
+def save_new(path, text):
+    """Write ``text`` to a file that must not exist yet (W-55 / P3-T2-multisig
+    S4). The file is created exclusively, so a file or link that appears
+    after the shell's first check is never overwritten or followed; the
+    content is serialized before the file exists, and a failed write removes
+    the partial file this call created. Failures are reported and the shell
+    keeps running. Returns True when the file was written."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        print(f"{path} exists, will not overwrite.")
+        return False
+    except OSError as e:
+        print(f"{path} could not be created: {e.strerror}")
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as e:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        print(f"{path} could not be written: {e.strerror}")
+        return False
+    return True
 
 
 def parse(arg):
