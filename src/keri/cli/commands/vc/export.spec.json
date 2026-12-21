@@ -1,0 +1,304 @@
+{
+  "contract_version": "1",
+  "command": "kli vc export",
+  "path": [
+    "vc",
+    "export"
+  ],
+  "status": "upgraded",
+  "summary": "Export stored credentials with their anchors, and optionally their TELs, issuer KELs and chained credentials, as exact bytes (base64 in JSON) or as new files (--files) in the working directory; nothing is overwritten.",
+  "mutability": "local-write",
+  "effects": [
+    "read",
+    "local-write"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+      },
+      "passcode": {
+        "type": "string",
+        "writeOnly": true
+      },
+      "alias": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+      },
+      "said": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+$"
+      },
+      "tels": {
+        "type": "boolean"
+      },
+      "kels": {
+        "type": "boolean"
+      },
+      "chains": {
+        "type": "boolean"
+      },
+      "full": {
+        "type": "boolean"
+      },
+      "files": {
+        "type": "boolean"
+      },
+      "dry_run": {
+        "type": "boolean"
+      }
+    },
+    "required": []
+  },
+  "parameters": [
+    {
+      "name": "name",
+      "flags": [
+        "--name",
+        "-n"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_NAME"
+      ]
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base",
+        "-b"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_KEYSTORE_BASE"
+      ]
+    },
+    {
+      "name": "passcode",
+      "flags": [
+        "--passcode",
+        "-p"
+      ],
+      "arity": "1",
+      "secret": true,
+      "env": [
+        "KLI_KEYSTORE_PASSCODE"
+      ]
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias",
+        "-a"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "said",
+      "flags": [
+        "--said",
+        "-s"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "tels",
+      "flags": [
+        "--tels"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "kels",
+      "flags": [
+        "--kels"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "chains",
+      "flags": [
+        "--chains"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "full",
+      "flags": [
+        "--full"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "files",
+      "flags": [
+        "--files"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "dry_run",
+      "flags": [
+        "--dry-run"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifacts",
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "data"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "encoding",
+                "data"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "acdc",
+                    "tel",
+                    "kel"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "encoding": {
+                  "const": "base64"
+                },
+                "data": {
+                  "type": "string",
+                  "contentEncoding": "base64"
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "artifacts",
+          "output"
+        ],
+        "properties": {
+          "output": {
+            "const": "files"
+          },
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "id",
+                "file",
+                "size",
+                "sha256"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "acdc",
+                    "tel",
+                    "kel"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "file": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": []
+  }
+}
