@@ -201,6 +201,21 @@ def test_export_alias_is_required_by_the_parser_and_the_sidecar_alike(cli):
     assert rc == 2 and envelope(out, EXPORT)["error"]["category"] == "usage"
 
 
+def test_schema_import_without_schema_is_a_usage_error_not_a_crash(cli, scratch):
+    """W-61 (supervisor #3295): the sidecar publishes the --schema the
+    command needs, so leaving it out is usage (2) in both modes before any
+    store opens; it was INTERNAL_ERROR (1) from a KeyError in run_cli."""
+    from keri.cli.common import catalog
+    assert catalog.describe(IMPORT)["input_schema"]["required"] == ["schema"]
+    issued()
+    before = scratch.snapshot(NAME)
+    rc, out, _ = cli("--output", "json", *IMPORT, *K, "--yes")
+    assert rc == 2 and envelope(out, IMPORT)["error"]["category"] == "usage"
+    rc, out, err = cli(*IMPORT, *K, "--yes")
+    assert rc == 2 and out == "" and "INTERNAL_ERROR" not in err
+    assert scratch.snapshot(NAME) == before
+
+
 def test_export_proofless_credential_is_typed_not_a_crash(cli):
     made = issued(proofless=True)
     rc, out, err = cli(*EXPORT, *K, "--alias", "issuer", "--said", made.chained)

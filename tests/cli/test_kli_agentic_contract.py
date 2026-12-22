@@ -1,0 +1,899 @@
+# -*- encoding: utf-8 -*-
+"""
+tests.cli.test_kli_agentic_contract module
+
+The standalone T1-T9 agentic contract suite for ``kli`` (W-61, Phase 4).
+
+Every check drives the real entry point in a child process (``kli.main``
+behind a small bootstrap), against a disposable installation: both store
+heads (primary and alternate) of every store class, HOME and the lock root
+live under one temporary directory, and every file the child opens is
+recorded so a stray path outside it fails the test. Nothing here imports a
+fixture from another test module, so the suite can be run on its own:
+
+    pytest tests/cli/test_kli_agentic_contract.py
+
+The matrix it covers (docs/kli-agentic-contract.md):
+
+T1 one JSON document or NDJSON sequence on stdout, nothing else; the
+   envelope validates; meta.exit_code is the process exit code; no ANSI.
+T2 closed stdin never prompts: missing input is 8 before any effect, an
+   unsupported capability is 2.
+T3 bounded waits: --timeout ends a pending wait as 7, accepted state is
+   kept and not replayed; SIGINT is 130.
+T4 every --dry-run is 10 and leaves every store byte-identical.
+T5 secret sentinels never reach stdout or stderr.
+T6 a held keystore is 6 (retryable) within --lock-timeout, nothing changed.
+T7 --describe, kli schema and kli capabilities agree; published required
+   inputs agree with what the parser enforces (frozen exceptions only).
+T8 library modules never import keri.cli; held commands stay legacy.
+T9 results carry the accepted KEL: sn, SAID and keys equal the stored event.
+"""
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+BOOT = r"""
+import json, os, sys
+root = os.environ["KLI_CONTRACT_ROOT"]
+poison = os.environ.get("KLI_CONTRACT_POISON")
+if poison:
+    import builtins, getpass
+    def _poisoned(*a, **k):
+        with open(poison, "a") as f:
+            f.write("prompted\n")
+        raise EOFError("poisoned prompt")
+    getpass.getpass = _poisoned
+    builtins.input = _poisoned
+from hio.base import filing
+from keri.app import keeping, configing, notifying, storing
+from keri.db import basing
+from keri.vdr import eventing as veventing
+for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter, storing.Mailboxer):
+    klas.HeadDirPath = os.path.join(root, "primary")
+    klas.AltHeadDirPath = os.path.join(root, "alt")
+opened = []
+_reopen = filing.Filer.reopen
+def reopen(self, *a, **k):
+    try:
+        return _reopen(self, *a, **k)
+    finally:
+        if getattr(self, "path", None):
+            opened.append(self.path)
+filing.Filer.reopen = reopen
+from keri.cli import kli
+batch = os.environ.get("KLI_CONTRACT_BATCH")
+try:
+    if batch:
+        import contextlib, io
+        results = []
+        with open(batch) as f:
+            argvs = json.load(f)
+        for argv in argvs:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = kli.main(argv)
+            results.append([code, out.getvalue(), err.getvalue()])
+        with open(batch + ".out", "w") as f:
+            json.dump(results, f)
+        rc = 0
+    else:
+        rc = kli.main(sys.argv[1:])
+finally:
+    with open(os.environ["KLI_CONTRACT_TRACE"], "w") as f:
+        json.dump(opened, f)
+sys.exit(rc)
+"""
+
+SALT = "0ACDEyMzQ1Njc4OWxtbm9aBc"                  # a public test salt, not a secret
+NAME = "ks"
+ALIAS = "a"
+DT = "2026-01-01T00:00:00.000000+00:00"
+EXIT_TABLE = {0: "success", 1: "internal", 2: "usage", 3: "not-found", 4: "auth", 5: "conflict", 6: "lock",
+              7: "timeout", 8: "input-required", 9: "verification", 10: "dry-run-success", 130: "interrupted"}
+
+
+def _library_path():
+    import pysodium
+    return os.path.dirname(os.path.realpath(pysodium.sodium._name))
+
+
+class Install:
+    """A disposable kli installation: <root>/primary and <root>/alt are the
+    store heads, <root>/home is HOME, <root>/work the working directory."""
+
+    def __init__(self, root):
+        self.root = str(root)
+        self.primary = os.path.join(self.root, "primary")
+        self.alt = os.path.join(self.root, "alt")
+        self.home = os.path.join(self.root, "home")
+        self.work = os.path.join(self.root, "work")
+        self.trace = os.path.join(os.path.dirname(self.root), os.path.basename(self.root) + ".trace")
+        for d in (self.primary, self.alt, self.home, self.work, self.trace):
+            os.makedirs(d, exist_ok=True)
+        self.calls = 0
+
+    def env(self, **extra):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home, "LANG": "C.UTF-8",
+               "TMPDIR": os.environ.get("TMPDIR", "/tmp"), "DYLD_FALLBACK_LIBRARY_PATH": _library_path(),
+               "KLI_CONTRACT_ROOT": self.root, "PYTHONDONTWRITEBYTECODE": "1"}
+        env.update(extra)
+        return env
+
+    def popen(self, *argv, env=None, **kw):
+        self.calls += 1
+        trace = os.path.join(self.trace, f"{self.calls}.json")
+        return subprocess.Popen([sys.executable, "-c", BOOT, *argv], cwd=self.work,
+                                env=self.env(KLI_CONTRACT_TRACE=trace, **(env or {})),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw), trace
+
+    def run(self, *argv, env=None, stdin=subprocess.DEVNULL, timeout=120):
+        proc, trace = self.popen(*argv, env=env, stdin=stdin)
+        out, err = proc.communicate(timeout=timeout)
+        return Result(proc.returncode, out, err, trace, self)
+
+    def snapshot(self):
+        """Every store, configuration and HOME file and directory under both
+        heads, by content hash (LMDB lock.mdb by presence). kli's own lease
+        namespace (keri/locks) is not store state and is checked by leases()."""
+        found = {}
+        for top in (self.primary, self.alt, self.home):
+            for dirpath, dirs, files in os.walk(top):
+                rel = os.path.relpath(dirpath, self.root)
+                if os.path.basename(rel) == "locks" and os.path.basename(os.path.dirname(rel)) == "keri":
+                    dirs[:] = []
+                    continue
+                found[rel + "/"] = "dir"
+                for f in files:
+                    path = os.path.join(dirpath, f)
+                    if f == "lock.mdb":
+                        found[os.path.join(rel, f)] = "present"
+                    else:
+                        with open(path, "rb") as fh:
+                            found[os.path.join(rel, f)] = hashlib.sha256(fh.read()).hexdigest()
+        return found
+
+    def leases(self):
+        """The lease files: only <64 hex>.lock files, never anything else."""
+        found = set()
+        for top in (self.primary, self.alt):
+            locks = os.path.join(top, "keri", "locks")
+            if os.path.isdir(locks):
+                for f in os.listdir(locks):
+                    assert re.fullmatch(r"[0-9a-f]{64}\.lock", f), f"unexpected file in the lease namespace: {f}"
+                    found.add(f)
+        return found
+
+    def batch(self, argvs, *, env=None):
+        """Run several invocations through kli.main in one child process
+        (for agreement checks, not for process-boundary properties)."""
+        path = os.path.join(self.trace, f"batch-{self.calls}.json")
+        with open(path, "w") as f:
+            json.dump([list(a) for a in argvs], f)
+        res = self.run(env=dict(KLI_CONTRACT_BATCH=path, **(env or {})))
+        assert res.rc == 0, res.text
+        with open(path + ".out") as f:
+            return json.load(f)
+
+
+class Result:
+    def __init__(self, rc, out, err, trace, install):
+        self.rc, self.out, self.err = rc, out, err
+        self.opened = []
+        if os.path.exists(trace):
+            with open(trace) as f:
+                self.opened = json.load(f)
+        outside = [p for p in self.opened if not os.path.realpath(p).startswith(os.path.realpath(install.root))]
+        assert outside == [], f"a store opened outside the disposable installation: {outside}"
+
+    @property
+    def text(self):
+        return self.out.decode("utf-8") + self.err.decode("utf-8")
+
+    def envelope(self):
+        """T1: stdout is exactly one JSON document and a newline."""
+        text = self.out.decode("utf-8")
+        assert text.endswith("\n") and text.count("\n") == 1, f"not one JSON line: {text[:300]!r}"
+        return json.loads(text)
+
+
+def _validator(kind):
+    """A validator for a packaged contract schema, resolved through the
+    packaged registry (urn:keri:kli:<kind>:1; nothing is fetched)."""
+    import jsonschema
+    from keri.cli.common import catalog
+    return jsonschema.Draft202012Validator({"$ref": f"urn:keri:kli:{kind}:1"}, registry=catalog.registry())
+
+
+@pytest.fixture(scope="module")
+def envelope_schema():
+    return _validator("envelope")
+
+
+def make_template(root):
+    """init (human, fixed public salt), incept ``a``, then seed what the
+    previews need: a signed contact, an escrow row and a notice. A queued
+    OOBI is added only where a test needs one (queue_oobi): it makes local
+    changes refuse as MODE_NOT_LOCAL."""
+    ks = Install(root)
+    res = ks.run("init", "--name", NAME, "--nopasscode", "--salt", SALT)
+    assert res.rc == 0, res.text
+    res = ks.run("--output", "json", "incept", "--name", NAME, "--alias", ALIAS, *ICP, "--yes")
+    assert res.rc == 0, res.text
+    seed(ks)
+    return ks
+
+
+ICP = ("--transferable", "--icount", "1", "--isith", "1", "--ncount", "1", "--nsith", "1", "--toad", "0")
+
+
+class heads_at:
+    """In-process: point every store class at an installation's heads."""
+
+    def __init__(self, ks):
+        self.ks = ks
+
+    def __enter__(self):
+        from keri.app import configing, keeping, notifying, storing
+        from keri.db import basing
+        from keri.vdr import eventing as veventing
+        self.saved = []
+        for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+                     storing.Mailboxer):
+            self.saved.append((klas, klas.HeadDirPath, klas.AltHeadDirPath))
+            klas.HeadDirPath, klas.AltHeadDirPath = self.ks.primary, self.ks.alt
+        return self
+
+    def __exit__(self, *exc):
+        for klas, head, alt in self.saved:
+            klas.HeadDirPath, klas.AltHeadDirPath = head, alt
+
+
+def seed(ks):
+    from keri.app import habbing, notifying
+    from keri.app.organizing import Organizer
+    with heads_at(ks):
+        hby = habbing.Habery(name=NAME, temp=False, free=True)
+        try:
+            hab = hby.habByName(ALIAS)
+            friend = hby.makeHab(name="friend", transferable=True)
+            Organizer(hby=hby).update(friend.pre, {"alias": "pal"})
+            hby.db.ooes.add(keys=hab.pre, on=1, val=hab.kever.serder.said)
+            notifier = notifying.Notifier(hby=hby)
+            try:
+                assert notifier.add(dict(r="/w61/contract", n=1))
+            finally:
+                notifier.noter.close()
+            ks.aid, ks.friend = hab.pre, friend.pre
+        finally:
+            hby.close()
+
+
+QUEUED = "http://127.0.0.1:1/oobi/queued"
+
+
+def queue_oobi(ks):
+    from keri.app import habbing
+    from keri.recording import OobiRecord
+    with heads_at(ks):
+        hby = habbing.Habery(name=NAME, temp=False, free=True)
+        try:
+            hby.db.oobis.pin(keys=(QUEUED,), val=OobiRecord(date=DT, state="queued"))
+        finally:
+            hby.close()
+
+
+SCHEMA_TITLE = "w61-contract"
+
+
+def write_schema(ks):
+    from keri.core import Saider
+    from keri.core.coring import Saids
+    sad = {"$id": "", "$schema": "http://json-schema.org/draft-07/schema#", "title": SCHEMA_TITLE,
+           "type": "object", "properties": {"a": {"type": "string"}}}
+    _, sad = Saider.saidify(sad=sad, label=Saids.dollar)
+    with open(os.path.join(ks.work, "schema.json"), "w") as f:
+        json.dump(sad, f)
+    return sad["$id"]
+
+
+@pytest.fixture(scope="module")
+def template(tmp_path_factory):
+    return make_template(tmp_path_factory.mktemp("contract") / "template")
+
+
+@pytest.fixture
+def ks(template, tmp_path):
+    """A private copy of the seeded installation (LMDB files copy whole when
+    no process holds them)."""
+    import shutil
+    dest = tmp_path / "ks"
+    shutil.copytree(template.root, dest, symlinks=True)
+    copy = Install(dest)
+    copy.aid, copy.friend = template.aid, template.friend
+    return copy
+
+
+
+
+
+
+def capabilities(ks):
+    res = ks.run("--output", "json", "capabilities")
+    assert res.rc == 0, res.text
+    return res.envelope()["data"]
+
+
+def upgraded(caps):
+    return {tuple(c["path"]): c for c in caps["commands"] if c["status"] == "upgraded"}
+
+
+# ---------------------------------------------------------------------------
+# The invocations: one per upgraded command (T1), the approval commands (T2/T4)
+# ---------------------------------------------------------------------------
+
+K = ("--name", NAME)
+
+# path -> (argv builder, expected exit code). Reads succeed; changes preview
+# (10); verify is given a well-formed but wrong signature (9).
+T1_CASES = {
+    ("aid",): (lambda ks: ("aid", *K, "--alias", ALIAS), 0),
+    ("capabilities",): (lambda ks: ("capabilities",), 0),
+    ("contacts", "delete"): (lambda ks: ("contacts", "delete", *K, "--alias", "pal", "--dry-run"), 10),
+    ("contacts", "find"): (lambda ks: ("contacts", "find", *K, "--field", "alias", "--value", "pal"), 0),
+    ("contacts", "get"): (lambda ks: ("contacts", "get", *K, "--alias", "pal"), 0),
+    ("contacts", "list"): (lambda ks: ("contacts", "list", *K), 0),
+    ("contacts", "rename"): (lambda ks: ("contacts", "rename", *K, "--old-alias", "pal", "--alias", "buddy",
+                                         "--dry-run"), 10),
+    ("contacts", "replace"): (lambda ks: ("contacts", "replace", *K, "--prefix", ks.friend, "--alias", "chum",
+                                          "--dry-run"), 10),
+    ("escrow", "clear"): (lambda ks: ("escrow", "clear", *K, "--dry-run"), 10),
+    ("escrow", "list"): (lambda ks: ("escrow", "list", *K), 0),
+    ("event",): (lambda ks: ("event", *K, "--alias", ALIAS), 0),
+    ("incept",): (lambda ks: ("incept", *K, "--alias", "b", *ICP, "--dry-run"), 10),
+    ("init",): (lambda ks: ("init", "--name", "fresh", "--nopasscode", "--dry-run"), 10),
+    ("interact",): (lambda ks: ("interact", *K, "--alias", ALIAS, "--dry-run"), 10),
+    ("list",): (lambda ks: ("list", *K), 0),
+    ("notifications", "list"): (lambda ks: ("notifications", "list", *K, "--alias", ALIAS), 0),
+    ("notifications", "mark"): (lambda ks: ("notifications", "mark", *K, "--alias", ALIAS, "--all", "--dry-run"),
+                                10),
+    ("notifications", "rem"): (lambda ks: ("notifications", "rem", *K, "--alias", ALIAS, "--all", "--dry-run"), 10),
+    ("oobi", "clean"): (lambda ks: ("oobi", "clean", *K, "--oobi", QUEUED, "--dry-run"), 10),
+    ("oobi", "generate"): (lambda ks: ("oobi", "generate", *K, "--alias", ALIAS, "--role", "controller"), 0),
+    ("passcode", "generate"): (lambda ks: ("passcode", "generate", "--write-file", "pc.out"), 0),
+    ("rotate",): (lambda ks: ("rotate", *K, "--alias", ALIAS, "--dry-run"), 10),
+    ("salt",): (lambda ks: ("salt", "--write-file", "salt.out"), 0),
+    ("schema",): (lambda ks: ("schema",), 0),
+    ("sign",): (lambda ks: ("sign", *K, "--alias", ALIAS, "--text", "hello"), 0),
+    ("status",): (lambda ks: ("status", *K, "--alias", ALIAS), 0),
+    ("time",): (lambda ks: ("time",), 0),
+    ("vc", "export"): (lambda ks: ("vc", "export", *K, "--alias", ALIAS), 0),
+    ("vc", "registry", "list"): (lambda ks: ("vc", "registry", "list", *K), 0),
+    ("vc", "schema", "import_"): (lambda ks: ("vc", "schema", "import_", *K, "--schema", "schema.json",
+                                              "--dry-run"), 10),
+    ("verify",): (lambda ks: ("verify", *K, "--prefix", ks.aid, "--text", "hello", "--signature", "AA" + "A" * 86),
+                  9),
+    ("version",): (lambda ks: ("version",), 0),
+}
+
+# the approval commands: argv without any control, and what a replayed token is
+APPROVALS = {
+    ("contacts", "delete"): (lambda ks: ("contacts", "delete", *K, "--alias", "pal"), 3, "CONTACT_NOT_FOUND"),
+    ("contacts", "rename"): (lambda ks: ("contacts", "rename", *K, "--old-alias", "pal", "--alias", "buddy"), 3,
+                             "CONTACT_NOT_FOUND"),
+    ("contacts", "replace"): (lambda ks: ("contacts", "replace", *K, "--prefix", ks.friend, "--alias", "chum"), 5,
+                              "STALE_CONFIRMATION"),
+    ("escrow", "clear"): (lambda ks: ("escrow", "clear", *K), 5, "STALE_CONFIRMATION"),
+    ("incept",): (lambda ks: ("incept", *K, "--alias", "b", *ICP), 5, "ALIAS_EXISTS"),
+    ("init",): (lambda ks: ("init", "--name", "fresh", "--nopasscode"), 5, "STALE_CONFIRMATION"),
+    ("interact",): (lambda ks: ("interact", *K, "--alias", ALIAS), 5, "STALE_CONFIRMATION"),
+    ("notifications", "mark"): (lambda ks: ("notifications", "mark", *K, "--alias", ALIAS, "--all"), 5,
+                                "STALE_CONFIRMATION"),
+    ("notifications", "rem"): (lambda ks: ("notifications", "rem", *K, "--alias", ALIAS, "--all"), 5,
+                               "STALE_CONFIRMATION"),
+    ("oobi", "clean"): (lambda ks: ("oobi", "clean", *K, "--oobi", QUEUED), 5, "STALE_CONFIRMATION"),
+    ("rotate",): (lambda ks: ("rotate", *K, "--alias", ALIAS), 5, "STALE_CONFIRMATION"),
+    ("vc", "schema", "import_"): (lambda ks: ("vc", "schema", "import_", *K, "--schema", "schema.json"), 5,
+                                  "STALE_CONFIRMATION"),
+}
+
+
+def prepare(ks, path):
+    write_schema(ks)
+    if path == ("oobi", "clean"):
+        queue_oobi(ks)
+
+
+def published_result_errors(path, data):
+    """T7: a success or preview ``data`` validates against the result_schema
+    the command itself publishes (kli capabilities / --describe)."""
+    import jsonschema
+    from keri.cli.common import catalog
+    schema = catalog.describe(path)["result_schema"]
+    validator = jsonschema.Draft202012Validator(schema, registry=catalog.registry())
+    return sorted(e.message for e in validator.iter_errors(data))
+
+
+def ids(cases):
+    return [" ".join(p) for p in cases]
+
+
+COLOR_FORCED = dict(CLICOLOR_FORCE="1", FORCE_COLOR="1", TERM="xterm-256color", PY_COLORS="1")
+TOKEN = re.compile(r"v1\.[0-9a-f]{64}")
+
+
+# ---------------------------------------------------------------------------
+# T1: stream purity and exit agreement
+# ---------------------------------------------------------------------------
+
+def test_t1_cases_cover_every_upgraded_command(template):
+    """A newly upgraded command must join this suite."""
+    assert set(T1_CASES) == set(upgraded(capabilities(template)))
+    assert set(APPROVALS) == {p for p, c in upgraded(capabilities(template)).items()
+                              if "--confirm-token" in c["features"]}
+
+
+@pytest.mark.parametrize("path", list(T1_CASES), ids=ids(T1_CASES))
+def test_t1_one_envelope_on_stdout_exit_agreement_no_ansi(ks, envelope_schema, path):
+    build, expected = T1_CASES[path]
+    prepare(ks, path)
+    argv = build(ks)
+    res = ks.run("--output", "json", *argv, env=COLOR_FORCED)
+    assert res.err == b"" and b"\x1b" not in res.out, res.text
+    env = res.envelope()
+    assert sorted(e.message for e in envelope_schema.iter_errors(env)) == []
+    assert env["schema_version"] == "1" and env["command"] == "kli " + " ".join(path)
+    assert env["meta"]["exit_code"] == res.rc == expected
+    assert env["meta"]["record_type"] == "result" and env["meta"]["sequence"] == 0
+    assert env["meta"]["dry_run"] is ("--dry-run" in argv)
+    assert env["ok"] is (res.rc in (0, 10))
+    if env["ok"]:
+        assert env["error"] is None and published_result_errors(path, env["data"]) == []
+    else:
+        assert env["data"] is None and env["error"]["category"] == EXIT_TABLE[res.rc]
+
+
+def test_t1_ndjson_is_a_sequence_ending_in_one_result_and_pages_follow_the_cursor(ks, envelope_schema):
+    whole = ks.run("--output", "json", "list", *K).envelope()["data"]["identifiers"]
+    seen, cursor, pages = [], None, 0
+    while True:
+        res = ks.run("--output", "ndjson", "list", *K, "--limit", "1", *(("--cursor", cursor) if cursor else ()),
+                     env=COLOR_FORCED)
+        assert res.err == b"" and b"\x1b" not in res.out and res.out.endswith(b"\n")
+        records = [json.loads(line) for line in res.out.decode("utf-8").splitlines()]
+        for n, rec in enumerate(records):
+            assert sorted(e.message for e in envelope_schema.iter_errors(rec)) == []
+            assert rec["meta"]["sequence"] == n
+        *items, last = records
+        assert all(r["meta"]["record_type"] == "item" and r["meta"]["exit_code"] is None for r in items)
+        assert last["meta"]["record_type"] == "result" and last["meta"]["exit_code"] == res.rc == 0
+        seen.extend(r["data"] for r in items)
+        pages += 1
+        cursor = last["meta"]["next_cursor"]
+        assert last["meta"]["truncated"] is (cursor is not None)
+        if cursor is None:
+            break
+        assert pages < 10
+    assert seen == whole and pages == len(whole) + 1 or pages == len(whole)
+
+
+def test_t1_human_mode_on_a_pipe_has_no_ansi(ks):
+    res = ks.run("list", *K, env=COLOR_FORCED)
+    assert res.rc == 0 and b"\x1b" not in res.out + res.err and b"schema_version" not in res.out
+
+
+# ---------------------------------------------------------------------------
+# T2 + T4: no prompt, approval required, zero-mutation previews, no replay
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", list(APPROVALS), ids=ids(APPROVALS))
+def test_t2_t4_approval_preview_token_and_no_replay(ks, envelope_schema, path):
+    build, replay_rc, replay_code = APPROVALS[path]
+    prepare(ks, path)
+    argv = build(ks)
+    poison = os.path.join(ks.work, "prompted")
+    env = dict(KLI_CONTRACT_POISON=poison)
+    before, leases = ks.snapshot(), ks.leases()
+
+    res = ks.run("--output", "json", *argv, env=env)            # closed stdin, no approval: 8 before any effect
+    err = res.envelope()["error"]
+    assert res.rc == 8 and err["code"] == "CONFIRMATION_REQUIRED" and err["category"] == "input-required"
+    assert err["partial_state"]["local"] == "unchanged"
+    assert ks.snapshot() == before and ks.leases() == leases     # refused before the lease
+
+    res = ks.run("--output", "json", *argv, "--dry-run", env=env)
+    preview = res.envelope()
+    assert res.rc == 10 and preview["ok"] and preview["meta"]["dry_run"] is True
+    assert TOKEN.fullmatch(preview["data"]["confirm_token"]) and preview["data"]["plan"]
+    assert published_result_errors(path, preview["data"]) == []
+    assert ks.snapshot() == before                              # T4: byte-identical stores
+    again = ks.run("--output", "json", *argv, "--dry-run", env=env).envelope()["data"]
+    assert again["confirm_token"] == preview["data"]["confirm_token"]   # deterministic over the same state
+
+    res = ks.run("--output", "json", *argv, "--confirm-token", preview["data"]["confirm_token"], env=env)
+    done = res.envelope()
+    assert res.rc == 0 and done["ok"] and done["meta"]["dry_run"] is False, res.text
+    after = ks.snapshot()
+    assert after != before
+
+    res = ks.run("--output", "json", *argv, "--confirm-token", preview["data"]["confirm_token"], env=env)
+    err = res.envelope()["error"]
+    assert (res.rc, err["code"]) == (replay_rc, replay_code)    # a token is never replayed
+    assert ks.snapshot() == after
+    assert not os.path.exists(poison)
+
+
+def test_t2_encrypted_keystore_with_closed_stdin_is_8_without_a_prompt(ks):
+    pcfile = secret_file(ks, "pc", PASSCODE)
+    assert ks.run("--output", "json", "init", "--name", "locked", "--passcode-file", pcfile, "--yes").rc == 0
+    poison = os.path.join(ks.work, "prompted")
+    before = ks.snapshot()
+    for argv in (("--output", "json", "list", "--name", "locked"),
+                 ("--output", "json", "rotate", "--name", "locked", "--alias", "x", "--yes"),
+                 ("list", "--name", "locked")):
+        res = ks.run(*argv, env=dict(KLI_CONTRACT_POISON=poison))
+        assert res.rc == 8 and b"INPUT_REQUIRED" in res.out + res.err, res.text
+    assert not os.path.exists(poison) and ks.snapshot() == before
+
+
+@pytest.mark.parametrize("argv,code", [
+    (("--output", "ndjson", "aid", *K, "--alias", ALIAS), "UNSUPPORTED_CAPABILITY"),
+    (("--output", "json", "oobi", "resolve", *K, "--oobi-alias", "x", "--oobi", QUEUED), "UNSUPPORTED_CAPABILITY"),
+    (("--output", "json", "vc", "export", *K, "--alias", ALIAS, "--dry-run"), "PREVIEW_UNSUPPORTED"),
+], ids=["ndjson-on-json-only", "json-on-legacy", "preview-on-no-preview"])
+def test_t2_unsupported_capability_is_2_before_any_effect(ks, argv, code):
+    before = ks.snapshot()
+    res = ks.run(*argv)
+    err = res.envelope()["error"]
+    assert res.rc == 2 and err["code"] == code and err["category"] == "usage"
+    assert ks.snapshot() == before
+
+
+# ---------------------------------------------------------------------------
+# T3 + T6: bounded waits, cancel, locking
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def black_hole():
+    """An OOBI endpoint that never serves the OOBI (404 forever): a pending
+    wait that only the deadline or a signal ends."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    srv.seen = seen
+    srv.url = f"http://127.0.0.1:{srv.server_address[1]}/oobi/EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/controller"
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def pending_config(ks, name, url):
+    path = os.path.join(ks.primary, "keri", "cf", name + ".json")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"dt": DT, "iurls": [url]}, f)
+    os.chmod(path, 0o600)
+
+
+def stores_of(ks, name):
+    return {role: os.path.isdir(os.path.join(ks.primary, "keri", role, name)) for role in ("ks", "db", "reg")}
+
+
+def test_t3_timeout_is_7_keeps_accepted_state_and_does_not_replay(ks, black_hole):
+    pending_config(ks, "slow", black_hole.url)
+    res = ks.run("--output", "json", "init", "--name", "slow", "--nopasscode")
+    assert res.rc == 2 and res.envelope()["error"]["code"] == "UNSUPPORTED_CAPABILITY"   # human-only mode
+    assert stores_of(ks, "slow") == {"ks": False, "db": False, "reg": False}
+    start = time.monotonic()
+    res = ks.run("--timeout", "2", "init", "--name", "slow", "--nopasscode")
+    assert res.rc == 7 and b"OPERATION_TIMEOUT" in res.err and time.monotonic() - start < 30, res.text
+    assert black_hole.seen and stores_of(ks, "slow") == {"ks": True, "db": True, "reg": True}
+    created = ks.snapshot()
+    res = ks.run("--timeout", "2", "init", "--name", "slow", "--nopasscode")
+    assert res.rc == 7 and b"OPERATION_TIMEOUT" in res.err     # the kept goal waits again, nothing re-created
+    assert {k for k in ks.snapshot() if "/slow" in k} == {k for k in created if "/slow" in k}
+
+
+def test_t3_t6_held_keystore_is_6_then_sigint_is_130_and_releases(ks, black_hole):
+    pending_config(ks, "held", black_hole.url)
+    holder, _ = ks.popen("--timeout", "60", "init", "--name", "held", "--nopasscode", stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 60
+        while not black_hole.seen and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert black_hole.seen, "the holder never reached its network wait"
+        before = ks.snapshot()
+        start = time.monotonic()
+        res = ks.run("--lock-timeout", "0.5", "init", "--name", "held", "--nopasscode")   # human-only mode
+        assert res.rc == 6 and b"KEYSTORE_BUSY" in res.err and time.monotonic() - start < 15, res.text
+        res = ks.run("--output", "json", "--lock-timeout", "0", "list", "--name", "held")
+        err = res.envelope()["error"]
+        assert res.rc == 6 and err["code"] == "KEYSTORE_BUSY" and err["category"] == "lock"
+        assert (err["partial_state"]["local"], err["partial_state"]["network"]) == ("unchanged", "not-started")
+        assert err["retryable"] is False        # ADR-001: true needs an operation-specific safe_to_repeat proof
+        res = ks.run("--output", "json", "--lock-timeout", "0", "list", *K)
+        assert res.rc == 0                                      # another keystore is not blocked
+        assert {k: v for k, v in ks.snapshot().items() if "/held" not in k} == \
+            {k: v for k, v in before.items() if "/held" not in k}
+        holder.send_signal(signal.SIGINT)
+        out, err = holder.communicate(timeout=60)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.communicate()
+    assert holder.returncode == 130, err
+    res = ks.run("--output", "json", "--lock-timeout", "2", "list", "--name", "held")
+    assert res.rc == 0, res.text                                # the lease was released
+
+
+# ---------------------------------------------------------------------------
+# T5: secret hygiene
+# ---------------------------------------------------------------------------
+
+PASSCODE = "W61contractSentinel0xx"                 # test sentinels: never printed by kli
+WRONG = "W61contractWrongPass0x"
+
+
+def secret_file(ks, name, value, mode=0o600):
+    path = os.path.join(ks.work, name)
+    with open(path, "w") as f:
+        f.write(value)
+    os.chmod(path, mode)
+    return path
+
+
+def test_t5_passcode_sentinels_never_reach_either_stream(ks):
+    pcfile = secret_file(ks, "pc", PASSCODE)
+    res = ks.run("--output", "json", "init", "--name", "locked", "--passcode-file", pcfile, "--yes")
+    runs = [res]
+    assert res.rc == 0, res.text
+    L = ("list", "--name", "locked")
+    runs.append(ks.run("--output", "json", *L, env=dict(KLI_KEYSTORE_PASSCODE=PASSCODE)))
+    runs.append(ks.run("--output", "json", *L, "--passcode-file", pcfile))
+    runs.append(ks.run(*L, "--passcode-file", pcfile))
+    rfd, wfd = os.pipe()
+    os.write(wfd, PASSCODE.encode())
+    os.close(wfd)
+    proc, trace = ks.popen("--output", "json", *L, "--passcode-fd", str(rfd), stdin=subprocess.DEVNULL,
+                           pass_fds=(rfd,))
+    os.close(rfd)
+    out, err = proc.communicate(timeout=120)
+    runs.append(Result(proc.returncode, out, err, trace, ks))
+    argv_run = ks.run("--output", "json", *L, "--passcode", PASSCODE)
+    runs.append(argv_run)
+    assert [r.rc for r in runs] == [0, 0, 0, 0, 0, 0], [r.text for r in runs]
+    assert [w["code"] for w in argv_run.envelope()["warnings"]] == ["SECRET_ON_ARGV"]
+    wrong = ks.run("--output", "json", *L, "--passcode-file", secret_file(ks, "wrong", WRONG))
+    assert wrong.rc == 4 and wrong.envelope()["error"]["code"] == "KEYSTORE_AUTH_FAILED"
+    loose = ks.run("--output", "json", *L, "--passcode-file", secret_file(ks, "loose", WRONG, 0o644))
+    assert loose.rc == 4 and loose.envelope()["error"]["code"] == "SECRET_FILE_UNSAFE"
+    wrong_human = ks.run(*L, "--passcode", WRONG)
+    assert wrong_human.rc == 4
+    for r in runs + [wrong, loose, wrong_human]:
+        assert PASSCODE.encode() not in r.out + r.err and WRONG.encode() not in r.out + r.err
+
+
+@pytest.mark.parametrize("argv", [("salt",), ("passcode", "generate")], ids=["salt", "passcode"])
+def test_t5_generated_secrets_go_only_to_a_new_0600_file(ks, argv):
+    for output in (("--output", "json"), ()):
+        dest = os.path.join(ks.work, "secret-" + str(len(output)))
+        res = ks.run(*output, *argv, "--write-file", dest)
+        assert res.rc == 0, res.text
+        assert os.stat(dest).st_mode & 0o777 == 0o600
+        with open(dest, "rb") as f:
+            secret = f.read().strip()
+        assert len(secret) >= 21 and secret not in res.out + res.err
+        res = ks.run("--output", "json", *argv, "--write-file", dest)
+        assert res.rc != 0 and not res.envelope()["ok"]          # an existing file is never overwritten
+        with open(dest, "rb") as f:
+            assert f.read().strip() == secret
+    res = ks.run("--output", "json", *argv)
+    assert res.rc == 8 and res.envelope()["error"]["details"]["argument"] == "--write-file"
+
+
+def test_t5_init_salt_is_never_echoed(ks):
+    res = ks.run("init", "--name", "salted", "--nopasscode", "--salt", SALT)
+    assert res.rc == 0 and SALT.encode() not in res.out + res.err
+
+
+# ---------------------------------------------------------------------------
+# T7: sidecar, parser and published schema agreement
+# ---------------------------------------------------------------------------
+
+def test_t7_describe_schema_and_capabilities_agree(template):
+    caps = capabilities(template)
+    paths = sorted(upgraded(caps))
+    argvs = [("--output", "json", *p, "--describe") for p in paths] + \
+            [("--output", "json", "schema", *p) for p in paths]
+    results = template.batch(argvs)
+    for n, path in enumerate(paths):
+        for code, out, err in (results[n], results[len(paths) + n]):
+            env = json.loads(out)
+            assert code == 0 and err == "" and env["meta"]["exit_code"] == 0
+            assert env["data"] == upgraded(caps)[path], " ".join(path)
+    command_schema = _validator("command")
+    for path, cmd in upgraded(caps).items():
+        assert sorted(e.message for e in command_schema.iter_errors(cmd)) == [], path
+    assert sorted(e.message for e in _validator("capabilities").iter_errors(caps)) == []
+    assert caps["exit_codes"] == {str(k): v for k, v in EXIT_TABLE.items()}
+
+
+# Required options the parser enforces but the published input schema does
+# not list yet (W-61: architect #3277, the D-ADR002-SIDECAR-REQUIRED
+# follow-up). Each is still refused with 2 before any effect (checked below).
+# Frozen: a new omission fails, and so does a fix that does not remove its
+# entry. vc schema import_ --schema left this set in W-61: its omission was
+# an INTERNAL_ERROR (1) instead of a usage error.
+UNPUBLISHED_REQUIRED = frozenset({
+    (("aid",), "alias"), (("event",), "alias"), (("incept",), "alias"), (("interact",), "alias"),
+    (("rotate",), "alias"), (("contacts", "find"), "value"), (("contacts", "rename"), "alias"),
+    (("contacts", "replace"), "alias"), (("contacts", "replace"), "prefix"),
+})
+
+
+def parser_required(path):
+    """Test-only: the options the command's own parser makes unconditional,
+    excluding env-backed parameters (a value may come from the environment)."""
+    import importlib
+    module = importlib.import_module("keri.cli.commands." + ".".join(path))
+    return {a.dest for a in module.parser._actions if a.required and a.option_strings}
+
+
+def test_t7_published_required_inputs_agree_with_the_parser(template):
+    unpublished, overpublished = set(), set()
+    for path, cmd in upgraded(capabilities(template)).items():
+        env_backed = {p["name"] for p in cmd["parameters"] if p["env"]}
+        enforced = parser_required(path) - env_backed
+        published = set(cmd["input_schema"].get("required", []))
+        unpublished |= {(path, f) for f in enforced - published}
+        overpublished |= {(path, f) for f in published - enforced}
+    assert overpublished == set()
+    assert unpublished == UNPUBLISHED_REQUIRED, sorted(unpublished ^ UNPUBLISHED_REQUIRED)
+
+
+def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
+    prepare(ks, ())
+    caps = upgraded(capabilities(ks))
+    cases = []
+    for path, cmd in sorted(caps.items()):
+        flags = {p["name"]: p["flags"] for p in cmd["parameters"]}
+        required = set(cmd["input_schema"].get("required", [])) | {f for p, f in UNPUBLISHED_REQUIRED if p == path}
+        for field in sorted(required):
+            argv = list(T1_CASES[path][0](ks))
+            for flag in flags[field]:
+                if flag in argv:
+                    i = argv.index(flag)
+                    del argv[i:i + 2]
+            assert not set(flags[field]) & set(argv)
+            cases.append((path, field, argv))
+    assert len(cases) == 17
+    before, leases = ks.snapshot(), ks.leases()
+    results = ks.batch([("--output", "json", *argv) for _, _, argv in cases] + [argv for _, _, argv in cases])
+    for (path, field, _), (code, out, err) in zip(cases, results):
+        env = json.loads(out)
+        assert code == 2 and env["meta"]["exit_code"] == 2 and env["error"]["category"] == "usage", (path, field)
+        assert err == ""
+    for (path, field, _), (code, out, err) in zip(cases, results[len(cases):]):
+        assert code == 2 and out == "" and "INTERNAL_ERROR" not in err, (path, field, err)    # human mode
+    assert ks.snapshot() == before and ks.leases() == leases                                  # before any effect
+
+
+# ---------------------------------------------------------------------------
+# T8: one-way imports, holds, packaging
+# ---------------------------------------------------------------------------
+
+def test_t8_library_modules_never_import_keri_cli():
+    import ast
+    import keri
+    top = os.path.dirname(keri.__file__)
+    offenders = []
+    for dirpath, _, files in os.walk(top):
+        rel = os.path.relpath(dirpath, top)
+        if rel == "cli" or rel.startswith("cli" + os.sep):
+            continue
+        for f in files:
+            if not f.endswith(".py"):
+                continue
+            path = os.path.join(dirpath, f)
+            package = "keri" if rel == "." else "keri." + rel.replace(os.sep, ".")
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), path)
+            for node in ast.walk(tree):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    base = package.split(".")
+                    if node.level:
+                        base = base[:len(base) - node.level + 1]
+                        names = [".".join(base + ([node.module] if node.module else []))]
+                    else:
+                        names = [node.module or ""]
+                    names += [n + "." + a.name for n in names[:1] for a in node.names]
+                if any(n == "keri.cli" or n.startswith("keri.cli.") for n in names):
+                    offenders.append(os.path.relpath(path, top))
+    assert offenders == []
+
+
+def test_t8_held_commands_stay_legacy_and_no_node_runtime_ships(ks):
+    caps = capabilities(ks)
+    status = {tuple(c["path"]): c["status"] for c in caps["commands"]}
+    for held in (("witness", "start"), ("witness", "demo"), ("multisig", "demo")):
+        assert status[held] == "legacy"
+    assert not any(p[0] == "node" for p in status)
+    res = ks.run("--output", "json", "--head-dir", ks.primary, "version")
+    assert res.rc == 2 and res.envelope()["error"]["category"] == "usage"
+
+
+def test_t8_sidecars_and_schemas_ship_as_package_data(template):
+    from importlib import resources
+    for path in upgraded(capabilities(template)):
+        package = "keri.cli.commands." + ".".join(path[:-1]) if len(path) > 1 else "keri.cli.commands"
+        assert resources.files(package).joinpath(path[-1] + ".spec.json").is_file(), path
+    for name in ("envelope", "capabilities", "command", "preview"):
+        assert resources.files("keri.cli.common").joinpath("schemas", f"{name}-v1.schema.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# T9: results carry the accepted KEL
+# ---------------------------------------------------------------------------
+
+def stored(ks, aid):
+    """Readonly: the accepted key state and the stored event at its head."""
+    from keri.db import basing
+    with heads_at(ks):
+        db = basing.Baser(name=NAME, temp=False, readonly=True, reopen=True)
+        try:
+            state = db.states.get(keys=aid)
+            serder = db.evts.get(keys=(aid, state.d))
+            return dict(sn=int(state.s, 16), said=state.d, keys=list(state.k), ilk=serder.ilk,
+                        event_said=serder.said)
+        finally:
+            db.close()
+
+
+def test_t9_rotate_interact_and_incept_results_are_the_accepted_events(ks):
+    head = stored(ks, ks.aid)
+    assert (head["sn"], head["ilk"]) == (0, "icp")
+    preview = ks.run("--output", "json", "rotate", *K, "--alias", ALIAS, "--dry-run").envelope()["data"]
+    kel = [a for a in preview["plan"]["anchors"] if a["store"] == "kel"]
+    assert [(a["aid"], a["sn"], a["said"]) for a in kel] == [(ks.aid, 0, head["said"])]
+    res = ks.run("--output", "json", "rotate", *K, "--alias", ALIAS, "--confirm-token", preview["confirm_token"])
+    rot = res.envelope()["data"]
+    now = stored(ks, ks.aid)
+    assert res.rc == 0 and (rot["aid"], rot["sn"], rot["said"], rot["ilk"]) == (ks.aid, 1, now["said"], "rot")
+    assert rot["public_keys"] == now["keys"] != head["keys"] and now["event_said"] == now["said"]
+    shown = ks.run("--output", "json", "event", *K, "--alias", ALIAS).envelope()["data"]
+    assert (shown["prefix"], shown["sn"], shown["said"], shown["ilk"]) == (ks.aid, 1, now["said"], "rot")
+
+    res = ks.run("--output", "json", "interact", *K, "--alias", ALIAS, "--yes")
+    ixn = res.envelope()["data"]
+    now = stored(ks, ks.aid)
+    assert res.rc == 0 and (ixn["sn"], ixn["said"], ixn["ilk"]) == (2, now["said"], "ixn") and now["sn"] == 2
+
+    res = ks.run("--output", "json", "incept", *K, "--alias", "b", *ICP, "--yes")
+    icp = res.envelope()["data"]
+    new = stored(ks, icp["aid"])
+    assert res.rc == 0 and (icp["sn"], icp["said"], icp["ilk"]) == (0, new["said"], "icp")
+    assert icp["aid"] == icp["said"] and icp["public_keys"] == new["keys"]
