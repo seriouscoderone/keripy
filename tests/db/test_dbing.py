@@ -19,6 +19,30 @@ from keri.db import (LMDBer, dgKey, onKey, openLMDB,
 from keri.help import helping
 
 
+@pytest.fixture
+def isolated_store_roots(tmp_path, monkeypatch):
+    """W-68 (INC-2026-12-21-HOME-DB-MAIN): point every default (temp=False)
+    store root of a test that requests this fixture at the test's own
+    tmp_path, so that test creates, changes or deletes nothing under the real
+    ~/.keri or /usr/local/var/keri. LMDBer is the base of Baser, Keeper and Reger;
+    Configer covers the config store. The primary head is writable, so stores
+    resolve there; the alternate head is a separate empty directory."""
+    from keri.app.configing import Configer
+    from keri.db.dbing import LMDBer as _LMDBer
+    head = str(tmp_path / "w68-head")
+    alt = str(tmp_path / "w68-alt")
+    for klas in (_LMDBer, Configer):
+        monkeypatch.setattr(klas, "HeadDirPath", head)
+        monkeypatch.setattr(klas, "AltHeadDirPath", alt)
+    return head, alt
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
 def test_key_funcs():
     """
     Test key utility functions
@@ -215,16 +239,18 @@ def test_opendatabaser():
 
     """ End Test """
 
-def test_lmdber():
+def test_lmdber(isolated_store_roots):
     """
     Test LMDBer creation
     """
+    head, alt = isolated_store_roots
     databaser = LMDBer()
     assert isinstance(databaser, LMDBer)
     assert databaser.name == "main"
     assert databaser.temp == False
     assert isinstance(databaser.env, lmdb.Environment)
     assert databaser.path.endswith(os.path.join("keri", "db", "main"))
+    assert _under(databaser.path, head)  # W-68: never the real ~/.keri/db/main
     assert databaser.env.path() == databaser.path
     assert os.path.exists(databaser.path)
     assert databaser.opened
@@ -255,6 +281,7 @@ def test_lmdber():
     assert databaser.opened
     assert isinstance(databaser.env, lmdb.Environment)
     assert databaser.path.endswith(os.path.join("keri", "db", "main"))
+    assert _under(databaser.path, head)
     assert databaser.env.path() == databaser.path
     assert os.path.exists(databaser.path)
 

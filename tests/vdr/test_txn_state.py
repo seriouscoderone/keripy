@@ -1,4 +1,7 @@
+import os
 from dataclasses import asdict
+
+import pytest
 
 from keri import Vrsn_1_0, Kinds
 from keri.core import (Salter, Kevery, SealEvent,
@@ -8,6 +11,30 @@ from keri.core import (Salter, Kevery, SealEvent,
 from keri.app import openHby
 from keri.vc import credential
 from keri.vdr import Reger, Regery, Tever, Tevery
+
+
+@pytest.fixture
+def isolated_store_roots(tmp_path, monkeypatch):
+    """W-68 (INC-2026-12-21-HOME-DB-MAIN): point every default (temp=False)
+    store root of a test that requests this fixture at the test's own
+    tmp_path, so that test creates, changes or deletes nothing under the real
+    ~/.keri or /usr/local/var/keri. LMDBer is the base of Baser, Keeper and Reger;
+    Configer covers the config store. The primary head is writable, so stores
+    resolve there; the alternate head is a separate empty directory."""
+    from keri.app.configing import Configer
+    from keri.db.dbing import LMDBer as _LMDBer
+    head = str(tmp_path / "w68-head")
+    alt = str(tmp_path / "w68-alt")
+    for klas in (_LMDBer, Configer):
+        monkeypatch.setattr(klas, "HeadDirPath", head)
+        monkeypatch.setattr(klas, "AltHeadDirPath", alt)
+    return head, alt
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
 
 
 
@@ -538,7 +565,7 @@ def test_credential_tsn_message(mockHelpingNowUTC, mockCoringRandomNonce, mockHe
         assert saider.qb64b == b'EGE5B5vYhHNYHN0g8YHIcAIu3LR0vJQ9fCXqjJunEZf1'
 
 
-def test_tever_reload(mockHelpingNowUTC, mockCoringRandomNonce, mockHelpingNowIso8601):
+def test_tever_reload(isolated_store_roots, mockHelpingNowUTC, mockCoringRandomNonce, mockHelpingNowIso8601):
     with openHby(name="bob", base="test", salt=Salter(raw=b'0123456789abcdef').qb64, version=Vrsn_1_0) as hby:
         bobHab = hby.makeHab(name="bob", isith='1', icount=1, version=Vrsn_1_0, kind=Kinds.json)
         assert bobHab.pre == 'EFggrgspyZwbi-zB2iJzjHu0QU5dh89mA8jOhDcgrTqj'
@@ -559,5 +586,8 @@ def test_tever_reload(mockHelpingNowUTC, mockCoringRandomNonce, mockHelpingNowIs
 
         rsr = regery.reger.states.get(keys=issuer.regk)
         tever = Tever(rsr=rsr, reger=regery.reger)
+        # W-68: Tever without db= opens a default Baser(reopen=True) "main";
+        # it must resolve under the isolated root, never the real ~/.keri/db/main
+        assert _under(tever.db.path, isolated_store_roots[0])
         assert tever.regk == issuer.regk
         assert tever.pre == bobHab.pre
