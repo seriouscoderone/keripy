@@ -10,6 +10,7 @@ import platform
 import tempfile
 
 import lmdb
+import pytest
 from keri import versify, Kinds, Vrsn_1_0
 
 from keri.core import (Siger, Diger, Number,
@@ -18,11 +19,36 @@ from keri.db import Suber, openLMDB, dgKey, snKey
 from keri.vdr import Reger
 
 
-def test_issuer():
+@pytest.fixture
+def isolated_store_roots(tmp_path, monkeypatch):
+    """W-71, the W-68 pattern (INC-2026-12-21-HOME-DB-MAIN): point every default (temp=False)
+    store root of a test that requests this fixture at the test's own
+    tmp_path, so that test creates, changes or deletes nothing under the real
+    ~/.keri or /usr/local/var/keri. LMDBer is the base of Baser, Keeper and Reger;
+    Configer covers the config store. The primary head is writable, so stores
+    resolve there; the alternate head is a separate empty directory."""
+    from keri.app.configing import Configer
+    from keri.db.dbing import LMDBer as _LMDBer
+    head = str(tmp_path / "w68-head")
+    alt = str(tmp_path / "w68-alt")
+    for klas in (_LMDBer, Configer):
+        monkeypatch.setattr(klas, "HeadDirPath", head)
+        monkeypatch.setattr(klas, "AltHeadDirPath", alt)
+    return head, alt
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def test_issuer(isolated_store_roots):
     """
     Test Issuer Class
     """
     tempDirPath = os.path.join(os.path.sep, "tmp") if platform.system() == "Darwin" else tempfile.gettempdir()
+    head, alt = isolated_store_roots
     issuer = Reger()
 
     assert isinstance(issuer, Reger)
@@ -30,6 +56,7 @@ def test_issuer():
     assert issuer.temp is False
     assert isinstance(issuer.env, lmdb.Environment)
     assert issuer.path.endswith(os.path.join("keri", "reg", "main"))
+    assert _under(issuer.path, head)  # W-71: never the real ~/.keri/reg/main
     assert issuer.env.path() == issuer.path
     assert os.path.exists(issuer.path)
 
@@ -53,6 +80,7 @@ def test_issuer():
     assert issuer.path is not None
     assert isinstance(issuer.env, lmdb.Environment)
     assert issuer.path.endswith(os.path.join("keri", "reg", "main"))
+    assert _under(issuer.path, head)  # W-71: never the real ~/.keri/reg/main
     assert issuer.env.path() == issuer.path
     assert os.path.exists(issuer.path)
 

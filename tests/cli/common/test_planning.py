@@ -12,7 +12,7 @@ import stat
 
 import pytest
 
-from keri.app import habbing, keeping
+from keri.app import configing, habbing, keeping
 from keri.core import Salter
 from keri.db import basing
 from keri.vdr import eventing as veventing
@@ -34,7 +34,18 @@ def roots(tmp_path, monkeypatch):
     for klas in STORES:
         monkeypatch.setattr(klas, "HeadDirPath", str(tmp_path / "primary"))
         monkeypatch.setattr(klas, "AltHeadDirPath", str(tmp_path / "alt"))
+    # W-71 (the W-68 pattern, INC-2026-12-21-HOME-DB-MAIN): Habery also writes
+    # its Configer file (cf/<name>.json); keep it under tmp_path too, never the
+    # real ~/.keri/cf or /usr/local/var/keri/cf.
+    monkeypatch.setattr(configing.Configer, "HeadDirPath", str(tmp_path / "primary"))
+    monkeypatch.setattr(configing.Configer, "AltHeadDirPath", str(tmp_path / "alt"))
     return tmp_path
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
 
 
 def _tree(root):
@@ -59,6 +70,11 @@ def _data_mdb_digests(root):
 
 def _make(name, bran=None, aids=("a",)):
     hby = habbing.Habery(name=name, temp=False, salt=SALT, bran=bran)
+    # W-71: every store of this Habery, its config file included, lies under the
+    # roots fixture's tmp_path (the parent of the patched primary head)
+    root = os.path.dirname(keeping.Keeper.HeadDirPath)
+    for path in (hby.ks.path, hby.db.path, hby.cf.path):
+        assert _under(path, root)
     pres = []
     for aid in aids:
         pres.append(hby.makeHab(name=aid).pre)

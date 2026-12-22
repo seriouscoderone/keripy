@@ -1,6 +1,7 @@
 # -*- encoding: utf-8 -*-
 """tests.acdc.test_registraring module"""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -15,6 +16,30 @@ from keri.core import Blinder, BoundState, Diger, Noncer, Number, Parser, Serder
 from keri.kering import (ConfigurationError, MissingAnchorError,
                          MisregistryError, ValidationError)
 from keri.sit import Siter
+
+
+@pytest.fixture
+def isolated_store_roots(tmp_path, monkeypatch):
+    """W-71, the W-68 pattern (INC-2026-12-21-HOME-DB-MAIN): point every default (temp=False)
+    store root of a test that requests this fixture at the test's own
+    tmp_path, so that test creates, changes or deletes nothing under the real
+    ~/.keri or /usr/local/var/keri. LMDBer is the base of Baser, Keeper and Reger;
+    Configer covers the config store. The primary head is writable, so stores
+    resolve there; the alternate head is a separate empty directory."""
+    from keri.app.configing import Configer
+    from keri.db.dbing import LMDBer as _LMDBer
+    head = str(tmp_path / "w68-head")
+    alt = str(tmp_path / "w68-alt")
+    for klas in (_LMDBer, Configer):
+        monkeypatch.setattr(klas, "HeadDirPath", head)
+        monkeypatch.setattr(klas, "AltHeadDirPath", alt)
+    return head, alt
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
 
 
 def _anchor(hab, registry, serder):
@@ -1316,7 +1341,7 @@ def test_registry_preserves_first_verified_anchor_across_reseal():
             rgy.close()
 
 
-def test_regery_reloads_persisted_registry_records():
+def test_regery_reloads_persisted_registry_records(isolated_store_roots):
     """Reload persisted registry alias records and accepted TEL state after reopen."""
     with openHby(name="acdc-registry-reload",
                  base="test",
@@ -1326,6 +1351,7 @@ def test_regery_reloads_persisted_registry_records():
                      name="acdc-registry-reload-store",
                      base="test",
                      temp=False)
+        assert _under(rgy.baser.path, isolated_store_roots[0])  # W-71
         try:
             # Persist one registry record and anchor its rip so reopen has durable state to reload
             registry = Registrar(rgy=rgy).makeRegistry(name="reloadable",
@@ -1341,6 +1367,7 @@ def test_regery_reloads_persisted_registry_records():
                           name="acdc-registry-reload-store",
                           base="test",
                           temp=False)
+        assert _under(reopened.baser.path, isolated_store_roots[0])  # W-71
         try:
             # The alias lookup, regk lookup, and accepted TEL head should all survive reopen
             reloaded = reopened.registryByName("reloadable")
@@ -1352,7 +1379,7 @@ def test_regery_reloads_persisted_registry_records():
             reopened.baser.close(clear=True)
 
 
-def test_regery_reload_uses_stored_rip_issuer_for_reopened_issuance():
+def test_regery_reload_uses_stored_rip_issuer_for_reopened_issuance(isolated_store_roots):
     """Derive reopened registry ownership from the stored rip issuer."""
     with openHby(name="acdc-registry-reload-rip-authority",
                  base="test",
@@ -1363,6 +1390,7 @@ def test_regery_reload_uses_stored_rip_issuer_for_reopened_issuance():
                      name="acdc-registry-reload-rip-authority-store",
                      base="test",
                      temp=False)
+        assert _under(rgy.baser.path, isolated_store_roots[0])  # W-71
         try:
             # Create and anchor one registry under the first habitat
             registry = Registrar(rgy=rgy).makeRegistry(name="reloadable",
@@ -1378,6 +1406,7 @@ def test_regery_reload_uses_stored_rip_issuer_for_reopened_issuance():
                           name="acdc-registry-reload-rip-authority-store",
                           base="test",
                           temp=False)
+        assert _under(reopened.baser.path, isolated_store_roots[0])  # W-71
         try:
             reloaded = reopened.registryByName("reloadable")
             assert reloaded is not None
@@ -1406,7 +1435,7 @@ def test_regery_reload_uses_stored_rip_issuer_for_reopened_issuance():
             reopened.baser.close(clear=True)
 
 
-def test_regery_reload_retains_staged_tip_for_follow_on_issuance():
+def test_regery_reload_retains_staged_tip_for_follow_on_issuance(isolated_store_roots):
     """Continue a staged local chain after reopening the same durable registry store."""
     with openHby(name="acdc-registry-reload-staged-tip",
                  base="test",
@@ -1416,6 +1445,7 @@ def test_regery_reload_retains_staged_tip_for_follow_on_issuance():
                      name="acdc-registry-reload-staged-tip-store",
                      base="test",
                      temp=False)
+        assert _under(rgy.baser.path, isolated_store_roots[0])  # W-71
         try:
             registrar = Registrar(rgy=rgy)
             registry = registrar.makeRegistry(name="reloadable", prefix=hab.pre)
@@ -1435,6 +1465,7 @@ def test_regery_reload_retains_staged_tip_for_follow_on_issuance():
                           name="acdc-registry-reload-staged-tip-store",
                           base="test",
                           temp=False)
+        assert _under(reopened.baser.path, isolated_store_roots[0])  # W-71
         try:
             reloaded = reopened.registryByName("reloadable")
             assert reloaded is not None
@@ -1466,7 +1497,7 @@ def test_regery_reload_retains_staged_tip_for_follow_on_issuance():
             reopened.baser.close(clear=True)
 
 
-def test_regery_reload_normalizes_duplicate_registry_alias_records():
+def test_regery_reload_normalizes_duplicate_registry_alias_records(isolated_store_roots):
     """Collapse legacy duplicate alias records onto one in-memory Registry object on reopen."""
     with openHby(name="acdc-registry-duplicate-reload",
                  base="test",
@@ -1476,6 +1507,7 @@ def test_regery_reload_normalizes_duplicate_registry_alias_records():
                      name="acdc-registry-duplicate-reload-store",
                      base="test",
                      temp=False)
+        assert _under(rgy.baser.path, isolated_store_roots[0])  # W-71
         try:
             registry = Registrar(rgy=rgy).makeRegistry(name="one",
                                                        prefix=hab.pre)
@@ -1490,6 +1522,7 @@ def test_regery_reload_normalizes_duplicate_registry_alias_records():
                           name="acdc-registry-duplicate-reload-store",
                           base="test",
                           temp=False)
+        assert _under(reopened.baser.path, isolated_store_roots[0])  # W-71
         try:
             one = reopened.registryByName("one")
             two = reopened.registryByName("two")
