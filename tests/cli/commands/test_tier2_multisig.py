@@ -959,6 +959,32 @@ def test_incept_new_group_refusals_before_writable_setup(cli, scratch, monkeypat
     assert stores(scratch) == before and cpost.sent == []
 
 
+def test_incept_documents_the_default_thresholds_it_builds():
+    """D-W53-ISITH-DOC-MINOR (W-61): help and module docs state the default
+    signing threshold, and the dry-built group inception uses exactly that:
+    ceil(n/2) of the members' signing keys (at least 1), so two members are
+    1-of-2; nsith follows an explicit isith, else ceil(n/2) of the next
+    digests."""
+    import importlib
+    from keri.core import Diger, Salter
+    module = importlib.import_module("keri.cli.commands.multisig.incept")
+    doc = " ".join(module.__doc__.split())
+    assert ("the signing threshold isith defaults to ceil(n/2) of the members' signing keys (at least 1), "
+            "so two members sign 1-of-2 and three sign 2-of-3") in doc
+    assert "nsith defaults to isith when that is given, otherwise to ceil(n/2) of the next digests" in doc
+    help_ = " ".join(module.parser.format_help().split())
+    assert "isith defaults to ceil(n/2) of the members' signing keys (at least 1)" in help_
+    signers = Salter(raw=b"w61-isith-salt00").signers(count=3, transferable=True, temp=True)
+    for n, kt in ((1, "1"), (2, "1"), (3, "2")):
+        merfers = [s.verfer for s in signers[:n]]
+        migers = [Diger(ser=s.verfer.qb64b) for s in signers[:n]]
+        ked = module._dry_inception({}, merfers, migers, None).ked
+        assert (ked["kt"], ked["nt"]) == (kt, kt), n
+    ked = module._dry_inception({"isith": "2"}, [s.verfer for s in signers], [Diger(ser=s.verfer.qb64b)
+                                                                             for s in signers], None).ked
+    assert (ked["kt"], ked["nt"]) == ("2", "2")
+
+
 @pytest.mark.parametrize("wait", [None, "10"])
 def test_incept_existing_complete_group_waits_on_what_is_stored(cli, scratch, cpost, no_input, wait):
     """The existing-group branch keeps legacy behaviour: the file's fields

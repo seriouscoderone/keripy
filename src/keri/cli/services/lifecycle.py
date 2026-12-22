@@ -989,6 +989,7 @@ class ConfigSnapshot:
         return {"logical_path": self.selection.logical_path, "physical_path": self.selection.physical_path,
                 "branch": self.selection.branch, "presence": self.selection.presence,
                 "interpretation": self.interpretation, "human": True, "bytes": self._raw,
+                "identity": self.identity,
                 "name": self.selection.name, "base": self.selection.base, "head": self.selection.head}
 
 
@@ -1011,14 +1012,16 @@ def snapshot_config(selection, *, budget=None):
 
 def snapshot_from_carrier(carrier):
     """Rebuild the frozen snapshot from its delegation carrier by pure
-    decoding of the same immutable bytes (no file read)."""
+    decoding of the same immutable bytes (no file read), keeping the
+    observed (st_dev, st_ino) so a same-bytes replacement stays stale."""
     selection = ConfigSelection(carrier["logical_path"], carrier["physical_path"], carrier["branch"],
                                 carrier["presence"], carrier["name"], carrier["base"], carrier["head"])
     raw = bytes(carrier["bytes"])
     interpretation, data = decode_config(raw, selection.logical_path)
     if interpretation != carrier["interpretation"]:
         raise ConfigRefused("STALE_CONFIRMATION")
-    return ConfigSnapshot(selection, interpretation, None, raw, data)
+    identity = carrier["identity"]
+    return ConfigSnapshot(selection, interpretation, None if identity is None else tuple(identity), raw, data)
 
 
 def revalidate_config(snapshot, *, budget=None):

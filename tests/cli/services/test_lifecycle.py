@@ -1197,6 +1197,29 @@ def test_kel_missing_signator_or_globals_refuse_before_effects(scratch):
     assert scratch.snapshot("g") == before
 
 
+def test_config_carrier_keeps_the_file_identity_so_a_same_bytes_replacement_is_stale(cfheads):
+    """D-W29-INODE-MINOR (W-61): the legacy delegation carrier keeps the
+    selected file's (st_dev, st_ino), so the rebuilt snapshot refuses a
+    same-bytes replacement exactly as the typed snapshot does; an absent
+    selection still carries no identity."""
+    primary_root, _ = cfheads
+    path = cfpath(primary_root, "keri/cf", "", "i.json")
+    write_cf(path, b"{a: 1}")
+    snap = lifecycle.snapshot_config(lifecycle.select_config(name="i"))
+    st = os.stat(path)
+    assert snap.identity == (st.st_dev, st.st_ino)
+    rebuilt = lifecycle.snapshot_from_carrier(snap.carrier())
+    assert rebuilt.identity == snap.identity and rebuilt.same_meaning(snap)
+    assert lifecycle.revalidate_config(rebuilt).raw == snap.raw
+    os.remove(path)
+    write_cf(path, b"{a: 1}")                                          # same bytes, replaced file
+    with pytest.raises(lifecycle.ConfigRefused) as e:
+        lifecycle.revalidate_config(rebuilt)
+    assert e.value.code == "STALE_CONFIRMATION"
+    absent = lifecycle.snapshot_config(lifecycle.select_config(name="nothing-here"))
+    assert absent.identity is None and lifecycle.snapshot_from_carrier(absent.carrier()).identity is None
+
+
 def test_kel_config_drift_between_admission_and_commit_is_stale(scratch, monkeypatch):
     build("k")
     snapshot = lifecycle.snapshot_config(lifecycle.select_config(name="k"))

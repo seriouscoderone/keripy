@@ -185,6 +185,22 @@ def test_export_errors(cli, argv, rc_, code_):
     assert rc == rc_ and code(out, EXPORT) == code_
 
 
+def test_export_alias_is_required_by_the_parser_and_the_sidecar_alike(cli):
+    """D-W43-EXPORT-ALIAS-MINOR (W-61): the parser requires --alias, so the
+    published input schema says so too (--name stays env-backed and
+    unlisted); without it the command is a usage error (2) before any
+    store opens."""
+    from keri.cli.common import catalog
+    module = importlib.import_module("keri.cli.commands.vc.export")
+    parser_required = sorted(a.dest for a in module.parser._actions if a.required and a.option_strings)
+    published = catalog.describe(EXPORT)["input_schema"]
+    assert "alias" in parser_required and published["required"] == ["alias"]
+    assert set(published["required"]) <= set(parser_required)
+    issued()
+    rc, out, _ = cli("--output", "json", *EXPORT, *K)
+    assert rc == 2 and envelope(out, EXPORT)["error"]["category"] == "usage"
+
+
 def test_export_proofless_credential_is_typed_not_a_crash(cli):
     made = issued(proofless=True)
     rc, out, err = cli(*EXPORT, *K, "--alias", "issuer", "--said", made.chained)

@@ -36,6 +36,11 @@ leaf with in-place safety fixes; no sidecar, no typed operation.
 
   The choice is repeated on the writable store before anything is signed;
   any difference is 5.
+* Thresholds (the library's group inception defaults): when the file omits
+  ``isith``, the signing threshold isith defaults to ceil(n/2) of the
+  members' signing keys (at least 1), so two members sign 1-of-2 and three
+  sign 2-of-3. nsith defaults to isith when that is given, otherwise to
+  ceil(n/2) of the next digests; a non-transferable group has nsith 0.
 * Every store the command opens (the Habery and the Notifier's Noter) is
   registered as it opens and closed on every exit path. Completion is the
   recorded digest and the accepted KEL row at sn 0, both equal to the
@@ -69,7 +74,9 @@ parser.add_argument("--wait", "-w", help="unused; kept for compatibility (the wa
                     default=None)
 
 parser.add_argument('--group', '-g', help="Human readable environment reference for group identifier", required=True)
-parser.add_argument('--file', '-f', help='Filename to use to create the identifier', default="", required=True)
+parser.add_argument('--file', '-f', help="Filename to use to create the identifier (JSON options; isith defaults to "
+                    "ceil(n/2) of the members' signing keys (at least 1), so two members sign 1-of-2; nsith defaults "
+                    "to isith, else ceil(n/2) of the next digests)", default="", required=True)
 parser.add_argument('--version', default=None, required=False, type=parseVersion,
                     help='KERI protocol version for the group inception event, such as 1.0 or 2.0')
 
