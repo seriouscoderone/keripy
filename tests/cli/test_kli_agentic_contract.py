@@ -61,6 +61,24 @@ from keri.vdr import eventing as veventing
 for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter, storing.Mailboxer):
     klas.HeadDirPath = os.path.join(root, "primary")
     klas.AltHeadDirPath = os.path.join(root, "alt")
+read = []
+_real_root = os.path.realpath(root)
+import builtins as _b
+_open, _os_open = _b.open, os.open
+def _note(path):
+    try:
+        full = os.path.realpath(os.fspath(path))
+    except TypeError:
+        return
+    if full.startswith(_real_root + os.sep):
+        read.append(full)
+def _spy_open(file, *a, **k):
+    _note(file)
+    return _open(file, *a, **k)
+def _spy_os_open(path, *a, **k):
+    _note(path)
+    return _os_open(path, *a, **k)
+_b.open, os.open = _spy_open, _spy_os_open
 opened = []
 _reopen = filing.Filer.reopen
 def reopen(self, *a, **k):
@@ -71,6 +89,13 @@ def reopen(self, *a, **k):
             opened.append(self.path)
 filing.Filer.reopen = reopen
 from keri.cli import kli
+from keri.cli.common import dispatching
+invoked = []
+_invoke = dispatching.invoke
+def invoke(*a, **k):
+    invoked.append(True)
+    return _invoke(*a, **k)
+dispatching.invoke = invoke
 batch = os.environ.get("KLI_CONTRACT_BATCH")
 try:
     if batch:
@@ -80,9 +105,12 @@ try:
             argvs = json.load(f)
         for argv in argvs:
             out, err = io.StringIO(), io.StringIO()
+            first, files, invoked[:] = len(opened), len(read), []
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = kli.main(argv)
-            results.append([code, out.getvalue(), err.getvalue()])
+            # per invocation: exit code, streams, stores opened (Filer), files
+            # opened under the installation (open/os.open), adapter reached
+            results.append([code, out.getvalue(), err.getvalue(), opened[first:], read[files:], bool(invoked)])
         with open(batch + ".out", "w") as f:
             json.dump(results, f)
         rc = 0
@@ -728,7 +756,7 @@ def test_t7_describe_schema_and_capabilities_agree(template):
             [("--output", "json", "schema", *p) for p in paths]
     results = template.batch(argvs)
     for n, path in enumerate(paths):
-        for code, out, err in (results[n], results[len(paths) + n]):
+        for code, out, err, _, _, _ in (results[n], results[len(paths) + n]):
             env = json.loads(out)
             assert code == 0 and err == "" and env["meta"]["exit_code"] == 0
             assert env["data"] == upgraded(caps)[path], " ".join(path)
@@ -790,13 +818,29 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
     assert len(cases) == 17
     before, leases = ks.snapshot(), ks.leases()
     results = ks.batch([("--output", "json", *argv) for _, _, argv in cases] + [argv for _, _, argv in cases])
-    for (path, field, _), (code, out, err) in zip(cases, results):
+    for (path, field, _), (code, out, err, *_) in zip(cases, results):
         env = json.loads(out)
         assert code == 2 and env["meta"]["exit_code"] == 2 and env["error"]["category"] == "usage", (path, field)
         assert err == ""
-    for (path, field, _), (code, out, err) in zip(cases, results[len(cases):]):
+        published = (path, field) not in UNPUBLISHED_REQUIRED
+        assert env["error"]["code"] == ("INVALID_ARGUMENT" if published else "MISSING_ARGUMENT"), (path, field)
+    for (path, field, _), (code, out, err, *_) in zip(cases, results[len(cases):]):
         assert code == 2 and out == "" and "INTERNAL_ERROR" not in err, (path, field, err)    # human mode
-    assert ks.snapshot() == before and ks.leases() == leases                                  # before any effect
+    for (path, field, _), (code, out, err, opened, files, _) in zip(cases + cases, results):
+        if (path, field) not in UNPUBLISHED_REQUIRED:
+            # a published requirement is refused when intake validates the
+            # input against the sidecar: no store, configuration or input file
+            # (such as --schema) under the installation is opened
+            assert opened == [] and files == [], (path, field, opened, files)
+        else:
+            # a frozen omission is refused by the command's own check after it
+            # opened the keystore: a read, and nothing changed (below)
+            assert opened and all(os.sep + os.path.join("keri", "ks") + os.sep in p for p in opened), (path, field)
+    assert ks.snapshot() == before and ks.leases() == leases                                  # nothing changed
+    control = ("--output", "json", *T1_CASES[("vc", "schema", "import_")][0](ks))
+    [(code, _, _, opened, files, _)] = ks.batch([control])
+    schema_path = os.path.realpath(os.path.join(ks.work, "schema.json"))
+    assert code == 10 and schema_path in files and opened             # the sentinels do see real reads
 
 
 # ---------------------------------------------------------------------------

@@ -232,7 +232,10 @@ Held back and still legacy: `witness start`, `witness demo` and
   `input_schema.required` does not list: `--alias` for `aid`, `event`,
   `incept`, `interact`, `rotate`, `contacts rename` and `contacts replace`;
   `--value` for `contacts find`; `--prefix` for `contacts replace`. Leaving
-  any of them out is still 2 before any effect, in both modes.
+  any of them out is still 2 (`MISSING_ARGUMENT`) with nothing changed, in
+  both modes, but the command reads the keystore before it notices. A
+  published requirement is refused earlier, as `INVALID_ARGUMENT`, before any
+  store or input file is opened.
 - The generic preview schema's anchor-store list, described under
   [Introspection](#introspection).
 
@@ -257,7 +260,7 @@ there too, and the test fails if any store opens outside it.
 | T4 | `--dry-run` on all 12 approval commands: 10, byte-identical stores, deterministic token, applied once, never replayed |
 | T5 | passcode sentinels through env, file, descriptor and argv, plus wrong and unsafe files; generated salts and passcodes |
 | T6 | a keystore held by another process: 6 within `--lock-timeout`, nothing changed, other keystores free |
-| T7 | `--describe`, `kli schema` and `kli capabilities` agree; results match `result_schema`; required inputs match the parser, with the frozen exceptions above; every missing required input is 2 in both modes |
+| T7 | `--describe`, `kli schema` and `kli capabilities` agree; results match `result_schema`; required inputs match the parser, with the frozen exceptions above; every missing required input is 2 in both modes, and a published one opens no store or input file (checked with open and store-open sentinels, plus a control that shows them firing) |
 | T8 | no library module imports `keri.cli`; held commands stay legacy; sidecars and schemas ship as package data |
 | T9 | `rotate`, `interact` and `incept` results equal the accepted key state and stored event; `event` shows the same |
 
