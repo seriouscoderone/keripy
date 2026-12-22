@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:keri:kli:node-profile:1",
+  "title": "Proposed direct-loopback witness node profile v1 (ADR-011)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "role", "head_dir", "name", "base", "alias", "http_port", "tcp_port"],
+  "properties": {
+    "schema_version": {"const": "1"},
+    "kind": {"const": "keri.node.profile"},
+    "role": {"const": "witness"},
+    "head_dir": {"type": "string", "minLength": 2, "maxLength": 4096, "pattern": "^/[^\\u0000-\\u001f\\u007f\\u2028\\u2029]+(?![\\s\\S])"},
+    "name": {"$ref": "#/$defs/component"},
+    "base": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/component"}]},
+    "alias": {"$ref": "#/$defs/component"},
+    "http_port": {"$ref": "#/$defs/port"},
+    "tcp_port": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/port"}]}
+  },
+  "$defs": {
+    "component": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*(?![\\s\\S])"},
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+  }
+}

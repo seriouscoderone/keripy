@@ -21,6 +21,10 @@ FROZEN_SCHEMA_SHA256 = {
     "command-v1.schema.json": "80aec75f6173cdb387d58f21befdc22f023e9d78d5e6a869be70b6cada44af40",
     "capabilities-v1.schema.json": "4cf10c3247a94c837b1bb2ebb79e36f0de49b7d5ebca19c3effcbf447ede2741",
     "preview-v1.schema.json": "becf030bba3ca5debd293181b91d09f052d29be883a4a954b98e9e6fb00c6f08",
+    # W-74 (ADR-011 Step (b) Part B, keripy-wt-arch 697fa225): the private
+    # node-profile-v1 resource, packaged byte-for-byte but never registered as
+    # a public catalog URN. Its docs/decisions/contracts copy is identical.
+    "node-profile-v1.schema.json": "bce5be600a30183feb525d7789fb63b87872b07419a39830d835454b63372f4e",
 }
 
 
@@ -67,6 +71,7 @@ FIXTURES = {
 }
 DECOYS = {
     "keri/cli/common/schemas/unapproved-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-profile-v2.schema.json": b'{"exclude":true}\n',
     "keri/cli/common/w7-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/w7-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/vc/schema/w7-unrelated.json": b'{"exclude":true}\n',
@@ -299,3 +304,69 @@ def test_i_installed_schemas_are_byte_identical_to_the_frozen_copies(installs):
         purelib = _site_packages(venv)
         for name, expected in FROZEN_SCHEMA_SHA256.items():
             assert _sha((purelib / "keri" / "cli" / "common" / "schemas" / name).read_bytes()) == expected
+
+
+# ---------------------------------------------------------------------------
+# W-74: the installed wheel resolves a node profile from its own packaged
+# schema, with no dependency on a checkout (ADR-011 Step (b) Part B, T5).
+# ---------------------------------------------------------------------------
+
+_NODE_CHILD = ("import json, sys\n"
+               "from importlib import resources\n"
+               "from keri.cli.common import node_addressing as na\n"
+               "got = na.resolve_address(tuple(sys.argv[1:]), environ={})\n"
+               "schema = resources.files(na.SCHEMA_PACKAGE).joinpath(na.SCHEMA_NAME)\n"
+               "print(json.dumps({'fields': dict(got), 'module': na.__file__, 'schema': str(schema)}))\n")
+
+
+def _private_profile_dir():
+    """A fresh 0700 directory below a canonical private parent whose
+    ancestors are root/euid-owned without group or other write (the parser
+    refuses profiles below world-writable temp directories)."""
+    import stat
+    import tempfile
+    candidates = []
+    if sys.platform == "darwin":
+        out = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True)
+        candidates.append(out.stdout.strip())
+    candidates.append(os.environ.get("XDG_RUNTIME_DIR", ""))
+    for candidate in filter(None, candidates):
+        real = os.path.realpath(candidate)
+        parts, ok, current = real.strip("/").split("/"), True, "/"
+        for part in [""] + parts:
+            current = os.path.join(current, part) if part else "/"
+            st = os.lstat(current)
+            ok = ok and stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode) \
+                and st.st_uid in (0, os.geteuid()) and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if ok:
+            path = tempfile.mkdtemp(prefix="kli-w74-pkg-", dir=real)
+            os.chmod(path, 0o700)
+            return pathlib.Path(path)
+    pytest.fail("no canonical private test parent outside world-writable temp ancestors is available")
+
+
+@pytest.mark.parametrize("label", ["wheel", "rebuilt"])
+def test_i_installed_wheel_resolves_a_node_profile_from_its_own_schema(installs, label):
+    venv = installs["venvs"][label]
+    cwd = installs["cwd"]
+    cwd.mkdir(exist_ok=True)
+    pdir = _private_profile_dir()
+    try:
+        prof = pdir / "node.json"
+        prof.write_text(json.dumps({"schema_version": "1", "kind": "keri.node.profile", "role": "witness",
+                                    "head_dir": "/srv/nodes/east", "name": "witness", "base": "",
+                                    "alias": "east", "http_port": 5631, "tcp_port": None}))
+        os.chmod(prof, 0o600)
+        r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", _NODE_CHILD, "--node", str(prof)],
+                           capture_output=True, text=True, timeout=180, cwd=str(cwd),
+                           stdin=subprocess.DEVNULL, env=_cold_env(cwd))
+        assert r.returncode == 0, r.stderr[-600:]
+        out = json.loads(r.stdout)
+        assert out["fields"] == {"head_dir": "/srv/nodes/east", "name": "witness", "base": "", "alias": "east",
+                                 "http_port": 5631, "tcp_port": None}
+        for key in ("module", "schema"):
+            path = pathlib.Path(out[key]).resolve()
+            assert path.is_relative_to(venv.resolve()) and not path.is_relative_to(ROOT.resolve()), out[key]
+        assert _sha(pathlib.Path(out["schema"]).read_bytes()) == FROZEN_SCHEMA_SHA256["node-profile-v1.schema.json"]
+    finally:
+        shutil.rmtree(pdir, ignore_errors=True)
