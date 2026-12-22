@@ -25,11 +25,44 @@ from keri.cli.common.errors import Category, KliError
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def test_standalone_kli_commands(helpers, capsys):
-    # Unique keystore name (not the generic "test") so this test's non-temp store at
-    # /usr/local/var/keri/ks/ is isolated from other tests under pytest-xdist -n auto
-    helpers.remove_test_dirs("test-standalone-kli")
+@pytest.fixture
+def isolated_store_roots(tmp_path, monkeypatch):
+    """W-68 (INC-2026-12-21-HOME-DB-MAIN): point every default (temp=False)
+    store root of a test that requests this fixture at the test's own
+    tmp_path, so that test creates, changes or deletes nothing under the real
+    ~/.keri or /usr/local/var/keri. LMDBer is the base of Baser, Keeper and Reger;
+    Configer covers the config store. The primary head is writable, so stores
+    resolve there; the alternate head is a separate empty directory."""
+    from keri.app.configing import Configer
+    from keri.db.dbing import LMDBer as _LMDBer
+    head = str(tmp_path / "w68-head")
+    alt = str(tmp_path / "w68-alt")
+    for klas in (_LMDBer, Configer):
+        monkeypatch.setattr(klas, "HeadDirPath", head)
+        monkeypatch.setattr(klas, "AltHeadDirPath", alt)
+    return head, alt
+
+
+def _under(path, root):
+    """True when path is root or lies inside it, after resolving symlinks."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _absent_in(roots, name):
+    """True when no db/ks/reg store named name exists under either isolated root."""
+    head, alt = roots
+    return not any(os.path.exists(os.path.join(root, tail, kind, name))
+                   for root, tail in ((head, "keri"), (alt, ".keri"))
+                   for kind in ("db", "ks", "reg"))
+
+
+def test_standalone_kli_commands(isolated_store_roots, capsys):
+    # W-68: the non-temp stores live under this test's isolated roots
+    # (isolated_store_roots), never the real ~/.keri or /usr/local/var/keri, so no cleanup of
+    # real paths is needed or done.
     assert os.path.isdir("/usr/local/var/keri/ks/test-standalone-kli") is False
+    assert _absent_in(isolated_store_roots, "test-standalone-kli")
 
     parser = multicommand.create_parser(commands)
     salt = Salter(raw=b'0123456789abcdef').qb64
@@ -41,6 +74,8 @@ def test_standalone_kli_commands(helpers, capsys):
 
     with existingHby("test-standalone-kli") as hby:
         assert os.path.isdir(hby.db.path) is True
+        assert _under(hby.db.path, isolated_store_roots[0])
+        assert _under(hby.ks.path, isolated_store_roots[0])
 
     args = parser.parse_args(["incept", "--name", "test-standalone-kli", "--alias", "non-trans", "--file",
                               os.path.join(TEST_DIR, "non-transferable-sample.json")])
@@ -329,12 +364,12 @@ def test_standalone_kli_commands(helpers, capsys):
     #assert result["unverified-transferable-receipt-escrow"] == {"count": 0}
 
 
-def test_incept_and_rotate_opts(helpers, capsys):
+def test_incept_and_rotate_opts(isolated_store_roots, capsys):
     """
     Tests using the command line arguments for incept and the file argument for rotate
     """
-    helpers.remove_test_dirs("test-opts")
     assert os.path.isdir("/usr/local/var/keri/ks/test-opts") is False
+    assert _absent_in(isolated_store_roots, "test-opts")
 
     parser = multicommand.create_parser(commands)
     salt = Salter(raw=b'0123456789abcdef').qb64
@@ -615,7 +650,7 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
     assert captured["printed"] == ["multisig-pre"]
 
 
-def test_run_witness_closes_boot_keeper_before_reopen(monkeypatch):
+def test_run_witness_closes_boot_keeper_before_reopen(isolated_store_roots, monkeypatch):
     """Regression: runWitness must close the boot Keeper before Habery re-opens
     the same keystore, otherwise LMDB raises 'LMDB Environment is already open'
     on Linux.  See WebOfTrust/keripy#1367.
@@ -723,12 +758,12 @@ def test_logfile_emits_deprecation_warning(monkeypatch, capsys, tmp_path):
     assert "deprecated" not in capsys.readouterr().err
 
 
-def test_run_failure_is_logged_and_hby_closed(helpers, monkeypatch):
+def test_run_failure_is_logged_and_hby_closed(isolated_store_roots, monkeypatch):
     """A failure during setup/run (e.g. a port-bind RuntimeError from setupWitness)
     must be logged at CRITICAL (visible at the default --loglevel) AND the Habery
     closed in the finally block, so no stale LMDB lock is left behind."""
     name = "bug238witerr"
-    helpers.remove_test_dirs(name)
+    assert _absent_in(isolated_store_roots, name)
 
     # set up CRITICAL logger so we can assert its contents
     logged = []
@@ -747,19 +782,16 @@ def test_run_failure_is_logged_and_hby_closed(helpers, monkeypatch):
         raise RuntimeError("cannot create http server on port 5631")
     monkeypatch.setattr(witness_start, "setupWitness", _boom)
 
-    try:
-        # unencrypted keystore path (aeid is None) so no passcode is required
-        with pytest.raises(RuntimeError):
-            witness_start.runWitness(name=name, base="", alias="wit", bran="")
+    # unencrypted keystore path (aeid is None) so no passcode is required
+    with pytest.raises(RuntimeError):
+        witness_start.runWitness(name=name, base="", alias="wit", bran="")
 
-        assert logged, "startup failure must be logged at CRITICAL"
-        assert "failed" in logged[0][0][0]
-        assert closed, "Habery must be closed in the finally block on failure"
-    finally:
-        helpers.remove_test_dirs(name)
+    assert logged, "startup failure must be logged at CRITICAL"
+    assert "failed" in logged[0][0][0]
+    assert closed, "Habery must be closed in the finally block on failure"
 
 
-def test_encrypted_keystore_non_tty_fails_fast(helpers, monkeypatch):
+def test_encrypted_keystore_non_tty_fails_fast(isolated_store_roots, monkeypatch):
     """Starting encrypted keystore with no passcode on a non-TTY must fail fast with no prompt"""
     name = "bug238witenc"
 
@@ -771,19 +803,17 @@ def test_encrypted_keystore_non_tty_fails_fast(helpers, monkeypatch):
         raise AssertionError("getpass must not be called on a non-TTY start")
     monkeypatch.setattr("keri.cli.common.existing.getpass.getpass", _boom)
 
-    helpers.remove_test_dirs(name)
-    try:
-        # create an encrypted keystore so that aeid is set
-        hby = habbing.Habery(name=name, base="", bran="0123456789abcdefghijk", temp=False)
-        hby.close()
+    assert _absent_in(isolated_store_roots, name)
+    # create an encrypted keystore so that aeid is set
+    hby = habbing.Habery(name=name, base="", bran="0123456789abcdefghijk", temp=False)
+    assert _under(hby.ks.path, isolated_store_roots[0])
+    hby.close()
 
-        with pytest.raises(AuthError, match="passcode required"):
-            witness_start.runWitness(name=name, base="", alias="wit", bran="")
-    finally:
-        helpers.remove_test_dirs(name)
+    with pytest.raises(AuthError, match="passcode required"):
+        witness_start.runWitness(name=name, base="", alias="wit", bran="")
 
 
-def test_witness_start_non_tty_wrong_passcode_raises(helpers, monkeypatch):
+def test_witness_start_non_tty_wrong_passcode_raises(isolated_store_roots, monkeypatch):
     """When starting a witness with no TTY and with wrong passcode, should err."""
     name = "bug238witwrong"
     correct = "0123456789abcdefghijk"
@@ -795,10 +825,11 @@ def test_witness_start_non_tty_wrong_passcode_raises(helpers, monkeypatch):
     # launch() sets ogler.level from --loglevel on the shared logger; restore it so the
     # DEBUG level does not leak into other tests (which would surface latent format bugs)
     saved_level = ogler.level
-    helpers.remove_test_dirs(name)
+    assert _absent_in(isolated_store_roots, name)
     try:
         # Create keystore with correct passcode to later trigger noPrompt + wrong passcode err
         hby = habbing.Habery(name=name, base="", bran=correct, temp=False)
+        assert _under(hby.ks.path, isolated_store_roots[0])
         hby.close()
 
         args = _parse(["witness", "start", "--name", name, "--alias", "wit",
@@ -814,5 +845,4 @@ def test_witness_start_non_tty_wrong_passcode_raises(helpers, monkeypatch):
     finally:
         ogler.level = saved_level
         ogler.getLogger()  # re-apply restored level to the shared logger
-        helpers.remove_test_dirs(name)
 
