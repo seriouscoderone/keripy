@@ -17,8 +17,8 @@ splits addressing and coordination from service launch. Preserve ADR-011's
 service requirements across that split. Storage rationale follows the
 [W-44 advisor findings](../../advisories/W-44-Q1-advisor-response.md)
 on read probes and version semantics and the W-49 subclass tests below.
-[W-69/Q1](../../advisories/W-69-Q1-node-admission.md) requests a cross-check.
-Record any corrective advice before launch. No new library hook is assumed.
+[W-69/Q1](../../advisories/W-69-Q1-node-admission.md) was answered in #3556 and #3562.
+The T2 migration case incorporates the advisor’s correction. No new library hook is assumed.
 
 Wait for independent W-69 approval, VS Code operator decisions below and
 accepted W-70 Phase 5b integration (W-67 diagnostics and W-68 isolation). Supervisor
@@ -304,7 +304,10 @@ The base checks the actual environment before named stores
 creation version alone does not prove migration is needed. Baser.reload
 (db/basing.py:1426–1458,1557) checks current and can attempt orphan removal.
 A missing named DB, migration, orphan repair attempt or unproven readonly
-path fails closed. Treat lmdb.ReadonlyError and lmdb.NotFoundError during named setup as invalid state.
+path fails closed. Map `lmdb.ReadonlyError` and `lmdb.NotFoundError` during
+named setup and `keri.kering.DatabaseError` from the migration gate in
+`Baser.reload` (db/basing.py:1437–1438) to `invalid_state` / `INVALID_STATE` / 5.
+Classify by exception type and stage without matching exception text.
 Never retry writable. Native reader locking may create
 or change lock.mdb. No data creation, restamp, migration or named DB repair.
 A successful probe proves only these checks. No second simultaneous LMDB
@@ -371,12 +374,23 @@ as gated, never as passing or skipped implementations.
 | Check | Worker and required observations |
 | --- | --- |
 | T1 addressing/privacy | B tests every matrix row alone and combined, duplicate and shadowed controls, valid empty base, null/no TCP, collision after override, CLI name with dotted extension, bad selected profile despite all overrides, missing file, no implicit profile reads, no KLI_KEYSTORE_* leakage. Exercise 65536 and 65537 bytes, malformed UTF-8/BOM, duplicate keys, NaN, booleans, float, 0/65536 ports, secret keys and sentinel values, symlink, FIFO, hard link, unsafe permissions, replacement during read and no reread after freeze. Two consecutive and concurrent resolutions cannot share a selection. Installed wheel, sdist, rebuilt wheel and isolated noneditable install must contain the exact schema and exclude decoys. |
-| T2 paths/version | A opens two complete graphs with identical labels and distinct roots, empty/nonempty base and dotted names. Assert the exact five targets, matching claims and zero Noter/RegBaser/default accesses. Remove each member, inject missing named DB, migration, orphan, ahead/missing version, unrelated same-name versions, changed ancestor/data/lock, symlink or hard link. Verify no fallback, named creation, data writes, stamping, Habery setup or CF creation. Confirm lock.mdb effects separately. |
+| T2 paths/version | A opens two complete graphs with identical labels and distinct roots, empty/nonempty base and dotted names. Assert the exact five targets, matching claims and zero Noter/RegBaser/default accesses. Remove each member, inject missing named DB, migration, orphan, ahead/missing version, unrelated same-name versions, changed ancestor/data/lock, symlink or hard link. Verify no fallback, named creation, data writes, stamping, Habery setup or CF creation. Confirm lock.mdb effects separately. Require the T2 migration case below. |
 | T3 custody/leases | A uses independent processes and barriers. Same R with even different labels contends before stores. Distinct roots proceed. For each actual path hold an existing installation Lease and prove reciprocal contention. Assert order and no second acquisition window. Fault each acquisition, constructor, pre/post-open, subclass after base success, close and release. Verify reverse attempts, no skipped siblings, true cleanup state and stable lock inode. |
 | T4 time/stop | A+B use injected clock and cancellation before/during input, between locks, after blocking opens and at publication. Check one absolute budget, zero lock wait, invalid timeout types, cancellation, primary failure and cleanup despite expiry. No new handlers, no service loop. |
 | T5 wire boundary | B validates both profile and resolved constraints offline. Join proves zero listener binds, ready files, stdout/stderr, NDJSON items and service results. Poison setupWitness and renderer. Verify help, discovery, current routes and catalog revision unchanged with invalid node environment selectors. No positive readiness assertion. |
 | T6 metadata/crash | A kills a disposable holder after publication. Restart and pause immediately after flock with old matching metadata in place. Observe only busy/unknown. Test reused PID/new generation, partial or oversized JSON, swapped run/lock/metadata, foreign inode with same generation, symlink, short write, fsync or rename failure and post-publication cancellation. Retain foreign entries, never signal a PID, always preserve lock inode. |
 | T7 domain/boundary | Join exercises both inputs through the real call chain, consent denial before coordination, stale selection, simultaneous nodes, every error class and successful reverse close. Direct A must work with adapters, environment selectors, handlers and presentation poisoned. Capture streams and configured loggers including exceptional paths. Preserve accepted KEL, TEL, mailbox, keys and config bytes. Recheck no reverse imports, existing holds and one-shot regression. |
+
+**T2 migration case (A, W-69/Q1 #3562).** Reproduce
+tests/db/test_exact_stores.py:222–236 on a disposable Baser with stored
+version 1.0.0 and no recorded completion of the required migration.
+The base exact open succeeds. Observe `keri.kering.DatabaseError` from
+`Baser.reload` with `opened=True` and a live environment. Assert that
+the probe returns `invalid_state` / `INVALID_STATE` / 5 after its
+`finally` closes the registered handle. Verify `env is None`,
+`opened=False`, byte-identical data.mdb, no writable retry and no
+migration or stamp. Preserve the separate orphan and missing named DB
+refusals. A behind version alone is insufficient to trigger this case.
 
 From the approved isolated Python environment run each packet's new pytest
 modules, A with tests/db/test_exact_open.py and tests/db/test_exact_stores.py,
