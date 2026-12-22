@@ -1,104 +1,132 @@
-# W-69 · Phase 6 · ADR-011 Step (b) implementation packets
+# W-72 · Phase 6 · ADR-011 Step (b) · planning and parsing only
 
-**Decision requested.** Build two internal components in parallel and prove
-their composition on disposable, already provisioned fixtures. Keep every
-installed command on its current route. Only Step (c) may expose a new leaf.
-This packet proposes work. It grants no code, deployment or release authority.
+**Operator decision #3639 in response to #3635.** This reissue supersedes
+the executable scope of W-69 at `75800e54`. Only the private interfaces,
+files and tests below are authorized for subsequent allocation. No command
+is added, advertised, enabled or redirected.
 
-## Baseline and launch dependencies
+| Decision | Binding consequence |
+| --- | --- |
+| B1=A | Two private components and one test-only Join. Existing CLI routes, capability catalog and holds stay unchanged. |
+| B2=A | Absolute file selector, private packaged profile v1 and literal CF suffix. R/run must already exist with mode 0700 for future admission. This slice derives its name without checking or creating it. |
+| B3=B | A and Join are pure. B alone may read the explicitly selected profile and packaged schema. No node I/O, coordination or service execution, even against disposable fixtures. |
+| B4=B | Finish W-71 test isolation before branching. No implementation until independent approval of both W-71 and W-72. |
 
-Paths and line numbers below are relative to keripy
-`729726bd94333736b3c6a95b7b4bb5a21e50623c` (W-66). Use Python 3.14,
-HIO 0.7.21 and LMDB 2.3.0. Apply ADR-001/002/003/005/006/007/008,
-[ADR-011](../../ADR-011-isolated-node-runtimes.md) Decisions 1–5 and H1
-(d4580356, #2361/#2475) and [ADR-012](../../ADR-012-node-library-hooks.md)
-Sets S and W (W-49 ea3c17d9, W-50 970b1732). The Phase 6 brief #3537
-splits addressing and coordination from service launch. Preserve ADR-011's
-service requirements across that split. Storage rationale follows the
-[W-44 advisor findings](../../advisories/W-44-Q1-advisor-response.md)
-on read probes and version semantics and the W-49 subclass tests below.
-[W-69/Q1](../../advisories/W-69-Q1-node-admission.md) was answered in #3556 and #3562.
-The T2 migration case incorporates the advisor’s correction. No new library hook is assumed.
+## Pinned dependencies and ownership
 
-Wait for independent W-69 approval, VS Code operator decisions below and
-accepted W-70 Phase 5b integration (W-67 diagnostics and W-68 isolation). Supervisor
-pins that clean common descendant of W-66 for both workers, records its SHA
-and rechecks the cited interfaces and packaging tests. Stop on drift affecting
-the contract. No Step (b) edits on the live Phase 5b branches. Each worker
-claims one native item, supplies its own clean local commit, parent diff,
-commands, negative controls, isolation proof and results for reviewer-adversarial.
-Two correction cycles maximum before re-evaluation. No main merge or push.
+Paths below are relative to keripy. Source pin W-70
+`a7c49c1ba93aa11e1c8c499b9dab55d400f26cc2` includes W-67 and W-68.
+The implementation parent is the **accepted W-71 SHA**, a descendant of
+that pin. Supervisor records the exact clean common parent and verifies
+the four-file test-only W-71 diff and cited interfaces before opening A
+and B in parallel. Neither worker edits W-71 files. Stop on scope drift.
+Python 3.14, HIO 0.7.21, LMDB 2.3.0. Follow ADR-001/002/003/005/006/007/008,
+[ADR-011](../../ADR-011-isolated-node-runtimes.md) Decisions 1–5 and H1,
+[ADR-012](../../ADR-012-node-library-hooks.md) Sets S and W. No new dependency.
 
-### Launch decisions for the operator
-
-| ID | Recommended A | Alternative B and cost |
-| --- | --- | --- |
-| B1 scope | Authorize the two private packets and their integration test only. No advertised capability. | Defer until service blockers close. Exposing a public probe or retargeting one-shots needs a new effects, output, compatibility and consent decision. |
-| B2 addressing | Keep the approved absolute profile-file selector. Package its exact domain schema privately. Use literal `name + ".json"` for CF even for dotted names. Require pre-existing private R/run. | Defer CF admission and profile packaging for another decision. A nickname registry, implicit current node, automatic run creation or extension inference changes the contract. |
-| B3 effects | Authorize the ordered exclusive node and installation locks, bounded PID publication, CF descriptor and Set S existing-readonly probes below on isolated fixtures only. | Ship no effects. Limit work to pure planning and parser tests, reissue Part A and its acceptance criteria before claiming it. |
-
-Require an explicit recorded answer before coding. B1–B3 do not authorize
-fresh provisioning, live-store adoption, writable setup, a new dependency,
-library changes, public schema/exit changes, service activation or lifting holds.
-Reconsult advisor-keri on changed store, version, lifecycle or HIO assumptions.
-Return any broader choice, ambiguous ownership or extra file to Supervisor.
-
-## Disjoint ownership and join
-
-The lists are exhaustive. A and B build and pass independently on the same
-base. No copied service implementation, runtime test double, optional import
-fallback or shared initializer edit. New modules are internal.
+Each list is exhaustive. Workers claim one native item at a time. Submit
+the exact local SHA, parent-relative diff, commands, negative controls and
+isolation evidence to reviewer-adversarial. After two correction cycles
+return to Supervisor and architect. No main merge or push.
 
 **A · dev-core · keripy-wt-core · feat/kli-core-runtime**
 
-- `src/keri/cli/services/node_admission.py` — immutable address, graph, checks, Set S probes and typed outcome
-- `src/keri/cli/services/node_coordination.py` — ordered ownership, checked descriptors and metadata
-- `tests/cli/services/test_node_admission.py`
-- `tests/cli/services/test_node_coordination.py`
+- `src/keri/cli/services/node_planning.py` — immutable address, lexical plan and prospective claim order
+- `tests/cli/services/test_node_planning.py` — pure tests only
 
 **B · dev-commands · keripy-wt-commands · feat/kli-commands-upgrade**
 
-- `src/keri/cli/common/node_addressing.py` — private parser, profile read and resolution
-- `src/keri/cli/common/schemas/node-profile-v1.schema.json` — exact copy
-- `setup.py` — add only this filename to the explicit list at 49–56
-- `tests/cli/common/test_node_addressing.py`
-- `tests/cli/common/test_packaged_catalog.py` — extend the resource digest map and packaging checks only
+- `src/keri/cli/common/node_addressing.py` — private parser, bounded profile read and field resolution
+- `src/keri/cli/common/schemas/node-profile-v1.schema.json` — byte-identical copy
+- `setup.py` — add only this filename to the explicit resource list at 49–56
+- `tests/cli/common/test_node_addressing.py` — parser and profile cases
+- `tests/cli/common/test_packaged_catalog.py` — resource digest and packaging checks only
 
-**Join · dev-core · separate assignment after both approvals.** Compare each
-diff with the recorded parent, require empty intersection, integrate exact
-accepted SHAs locally without conflict edits. Sole new path
-`tests/cli/test_node_admission_contract.py`. Use both real components with
-no parser/lease/store stubs on the positive path. No command, sidecar,
-catalog registration, new entry point or dependency. Stop on unexpected edits.
+**Join · dev-core · separate item after approval of A and B.** Verify empty
+path intersection and both parents. Integrate only the two exact accepted
+commits locally, without manual conflict edits. The only additional file is
+`tests/cli/test_node_planning_contract.py`. No production glue. A and B
+must build and test independently without optional peer imports or stubs.
 
-### Interface frozen for the join
+## A · pure address and plan
 
-1. The host creates one `services.types.ExecutionBudget` before implementation
-   imports or input. It supplies a frozen execution context and explicit
-   authority. B exposes `resolve_address(argv, *, environ, budget)` where argv
-   contains only the address options below. Return a fresh immutable mapping
-   of exactly `head_dir, name, base, alias, http_port, tcp_port` with native
-   str/str/str/str/int/int-or-None values. No defaults from process state.
-   Raise sanitized `common.errors.KliError` on bad input. B needs no A imports.
-2. A exposes frozen keyword-only `NodeAddress(**fields)` with the same six
-   fields, no ambient inputs or public repr of paths. Validate even direct
-   callers. `plan(address)` is pure lexical derivation returning frozen
-   `NodePlan(address, targets, run_dir)` with ordered immutable (kind, path)
-   pairs. No filesystem lookup or constructor. Bad direct arguments raise
-   fixed TypeError/ValueError without values. Execution recomputes the plan.
-3. Join calls `probe_existing(address, *, authorized, lock_root, budget,
-   lock_timeout_s=None)` from A. Require literal True before coordination
-   or store effects. The host supplies `common.runtime.installation_lock_root(Keeper)`
-   after consent and before entry, never a value from the profile.
-   The join fixture pins both installation candidates under scratch.
-   Return `services.types.ServiceOutcome` (:92,118,145) after cleanup.
-   Success value is exactly `{"checked": true}` for this private fixture
-   check. No handles, readiness, authentication or reusable authorization.
-   The join harness consumes it directly. No CLI rendering in Step (b).
-   A imports neither common nor commands. No library imports CLI. Keep
-   existing one-shot services/runtime.py:155–214 and its lease owner intact.
+Use a frozen keyword-only `NodeAddress(head_dir, name, base, alias,
+http_port, tcp_port)`. All six fields are required. Use exact native
+str/str/str/str/int/int-or-None types, including rejection of boolean ports.
+Perform the same component, head and port checks as B below on direct calls.
+Reject type errors with TypeError and domain errors with ValueError using
+fixed messages without input values. No implicit coercion, filesystem-based
+validation or CLI exception in A. Suppress path-bearing repr and logging, including nested claim paths in
+the plan repr. Pure error helpers, if used, may classify only supplied
+validation failures as invalid_input / INVALID_ARGUMENT. Do not classify
+migration, lock, deadline or service outcomes in this slice.
 
-## B · selection and immutable input
+`plan(address: NodeAddress) -> NodePlan` accepts only a validated address.
+Return a frozen value with exactly these fields, no mutable children:
+
+- `address` is the immutable address.
+- `targets` is a tuple of five (kind, absolute POSIX path) string pairs
+  in the table order below. R denotes head_dir. Omit empty base entirely.
+- `run_dir` is R/run. `node_lock` is R/run/node.lock, a string only.
+- `claims` is a tuple of five frozen ResourceClaim values in prospective
+  acquisition order, independent of target table order.
+
+| Kind | Lexical path | Tail evidence in src/keri |
+| --- | --- | --- |
+| ks | R/keri/ks/base/name | app/keeping.py:231 Keeper |
+| db | R/keri/db/base/name | db/dbing.py:402 Baser |
+| cf | R/keri/cf/base/name.json | app/configing.py:86 Configer |
+| reg | R/keri/reg/base/alias | vdr/eventing.py:2421 Reger |
+| mbx | R/keri/mbx/base/alias | app/storing.py:21 Mailboxer |
+
+Use lexical POSIX joins consistent with W-49 `LMDBer.exactPath`
+(db/dbing.py:464–495, tilde check at 490). Use the listed literal tails
+without importing or constructing stores. Always append ".json" to name,
+including `east.1 → east.1.json` and `east.json → east.json.json`.
+Do not infer an extension via common/runtime.py:256. Noter
+(R/keri/not/base/name) and RegBaser (R/keri/acdc/reg/base/name) remain
+reserved, absent from targets and claims. No additional graph members.
+
+Use `services.types.ResourceClaim(kind=kind, path=path,
+mode=AccessMode.WRITE, identity=lock_identity(path=path))` (:225–249,
+services/locking.py:45–53). WRITE describes future exclusivity only.
+No kind in the digest. Reject duplicate candidate paths or identities.
+Sort by identity ascending ASCII bytes. The conceptual order is the one
+rank-zero node_lock followed by these rank-one claims. Never hash node_lock
+as a sixth installation claim. Use the existing pure digest function only.
+No lock root selection, canonicalization, physical identity assertions or
+live AccessProfile. Symlinks, case aliases, permissions and ownership remain
+unknown. Never hand a lexical plan directly to a lease or runtime.
+
+No `probe_existing`, coordinator, store imports, `exact=` calls, filesystem
+queries (including stat, exists, realpath, cwd or home expansion), environment
+or clock reads, PID, randomness, signal handling, locks, I/O or mutations.
+No adapters, commands, rendering, or HIO loop. Inputs alone determine
+equality, paths, ordered claims and validation failures. Return no admission,
+consent, readiness or execution result.
+
+## B · private address parser and schema
+
+`resolve_address(argv, *, environ)` receives a tuple of address options and
+an explicit string mapping. Return a fresh immutable mapping with exactly
+`head_dir, name, base, alias, http_port, tcp_port` in A's native types.
+No A imports, budget, ambient environment or sys.argv reads. Use a
+fixed parser program name. Avoid implicit sys.argv, gettext file probes
+and argument-file expansion in the in-memory path. With no
+profile selector, resolve entirely in memory. For a selected file, only
+the profile read with ancestor checks and the packaged schema read below
+are allowed. No profile discovery or reads of paths supplied as node fields.
+No lock, writes, CF access, store use or service calls. Never follow
+a head_dir value to locate the profile or a schema. Use distinct external
+profile fixtures, never node files as test inputs.
+
+Raise sanitized common.errors.KliError with fixed public messages.
+Use INVALID_ARGUMENT / usage / 2 for invalid or missing required address
+syntax, INPUT_FILE_NOT_FOUND / not-found / 3 for absent selected file,
+INVALID_PERMISSIONS / auth / 4 for unsafe profile access, INVALID_STATE /
+conflict / 5 for observed replacement, INPUT_REQUIRED / input-required / 8
+for missing alias, INTERNAL_ERROR / internal / 1 for corrupt packaging.
+These are private classifications only. No printing or process exits.
 
 `--node /absolute/profile.json` selects a named file. It is never a lookup
 key. Resolve selector first, validate the entire selected file even if every
@@ -132,7 +160,7 @@ schema, capabilities and describe never load a profile or access R.
 **Profile v1.** Copy [node-profile-v1](../../contracts/node-profile-v1.schema.json)
 byte-for-byte (SHA-256 `bce5be600a30183feb525d7789fb63b87872b07419a39830d835454b63372f4e`).
 Use importlib.resources and local Draft 2020-12 validation with internal
-references only. Keep common/catalog.py:44–49 and the four public URNs
+references only. Keep src/keri/cli/common/catalog.py:44–49 and the four public URNs
 unchanged. A missing or corrupt packaged schema fails closed as internal
 error. No runtime dependency on a checkout. Closed object, all nine required:
 
@@ -150,9 +178,10 @@ No writes to argv, environment or configuration. Secrets remain ADR-003.
 
 Require normalized absolute POSIX paths of 2–4096 characters outside /,
 no double separators, traversal, control characters, backslashes, lone
-surrogates, line separators or expansion. Walk from / with directory FDs,
+surrogates, line separators or expansion. For the selected profile file only,
+walk from / with directory FDs,
 no-follow, close-on-exec, trusted root/euid-owned ancestors without group
-or other write. Apply the same ancestor rule to R and run. Use canonical
+or other write. Never inspect head_dir or run. Use canonical
 private test parents outside world-writable temp ancestors for these fixtures.
 For the profile require an effective-UID-owned single-link
 regular file without group/other write. Reject special files before blocking
@@ -162,246 +191,94 @@ Read only the selected file once with a 65537-byte detection bound, reject
 over 65536 bytes, BOM, invalid UTF-8, duplicate keys anywhere, nonfinite
 numbers, malformed or trailing non-whitespace input, recursion and unknown
 keys. Freeze validated input and discard raw content after resolution.
-The profile is descriptive only. It cannot redirect the installation lock
-root or override verified consent. Runtime metadata fails the closed profile schema.
+Profile data grants no authority to open a node.
 No profile path, bytes, values, validation text or exception chains in
 diagnostics, logs or output. No reread after selection. Checked paths and
 snapshots detect observed races only.
 
-## A · one closed graph per address
+## Join · pure composition only
 
-Use the same lexical checks at the typed boundary. R is head_dir. Reject
-`~` anywhere in R (db/dbing.py:484). R and R/run must already be real
-canonical euid-owned directories, mode 0700. Empty base omits one component.
-Compute these five targets in order. Use each LMDB class's public
-`exactPath(R, base, leaf)` (db/dbing.py:464) before I/O.
+Use the real parser and planner over explicit in-memory inputs. Omit --node
+and KLI_NODE. Never read a profile, schema, root or environment during this
+call. Exercise profile precedence and schema resources in B's tests only.
+The same six-field mapping is the seam for every resolution source.
 
-| Kind | Required path | Source in src/keri | Probe success |
-| --- | --- | --- | --- |
-| ks | R/keri/ks/base/name | app/keeping.py:231,272 Keeper | True and gbls |
-| db | R/keri/db/base/name | db/dbing.py:402, db/basing.py:968 Baser | env and habs |
-| cf | R/keri/cf/base/name.json | app/configing.py:86–114 | checked read-only regular file descriptor |
-| reg | R/keri/reg/base/alias | vdr/eventing.py:2421,2469 Reger | env and tvts |
-| mbx | R/keri/mbx/base/alias | app/storing.py:21–48 Mailboxer | env and tpcs |
-
-Reserve R/keri/not/base/name for Noter (app/notifying.py:190) and
-R/keri/acdc/reg/base/name for RegBaser (acdc/regbasing.py:74). Neither
-is a dependency, claim or open in this graph. Do not silently add stores.
-Run coordination lives in R/run, outside the protocol stores. No flat tails,
-class mutation, default-head probing for data, alternate, temp, clear, clean,
-custom CF, legacy adoption, repair or migrations. Equal names across distinct
-roots are expected. A profile and matching paths cannot prove ownership.
-
-For CF use the literal suffix under B2, e.g. east.1 → east.1.json. The old
-common/runtime.py:256 helper infers an extension. Do not use it to choose
-a different file or rely on Configer's default base main, r+b or HJSON
-opening. Verify the file descriptor and path under claim. No parsing,
-Configer.reopen, rewrite or semantic setup certification in this step.
-Activation needs an approved binding to those exact checked CF bytes.
-
-### One order and one deadline
-
-1. Validate request and consent first. Preflight by safe metadata inspection
-   only. The host must ensure the installation namespace matches existing
-   cooperating commands, reject changed selection before any open, and keep
-   the fixture root dedicated and separate from primary/alternate data.
-   Reject unsafe ancestors, links, noncanonical/duplicate paths,
-   aliased physical targets and unexpected nesting. Walk below R via
-   checked directory descriptors without following links. Require euid
-   ownership, no group/other write, actual directories and regular single-link
-   CF/data/lock files, nonempty data.mdb. Capture device/inode per component,
-   CF, data and any lock.mdb. Do not create missing node directories.
-   Refuse aliases from case or normalization mismatches by checking the
-   actual component spellings on filesystems that fold names. The only
-   permitted external coordination namespace is the cooperating installation
-   lock root (common/runtime.py:292–303). Keep that selection fixed even if
-   permissions change. Refuse unsafe changes. No per-node replacement for it.
-   Installation lock creation remains subject to services/locking.py:62–121.
-   Verify trusted ancestors and recheck the selected directory identity.
-   A test override must cover every cooperating process.
-2. Freeze one acquisition list before creating any coordination file.
-   Rank zero is the single exclusive R/run/node.lock, then rank one is the
-   five WRITE ResourceClaims in ascending ASCII identity order. Use
-   `services.storage.canonical_path` (:72) after rejecting links and
-   `services.locking.lock_identity(path=path)` (:45) only. Kind is metadata.
-   This matches deployed common/runtime.py:268–289 and
-   common/dispatching.py:400–405. Keep the same physical contention with
-   existing commands. Use one composite owner, node flock then one existing
-   `Lease(lock_root, claims)` (:122–229). Never acquire a second node,
-   reverse order, open stores early, take nested runtime leases or upgrade.
-   Existing Lease sorts only the rank-one subset. Its hashed lock cannot
-   substitute for the stable node inode. No global lock across nodes.
-3. Check startup expiry/cancellation before and after every bounded phase.
-   Default startup is 30 finite positive seconds measured from host entry.
-   Explicit lock timeout must be finite and nonnegative. Compute once
-   `min(budget.deadline, lock_start + lock_timeout_s)`, omitted means the
-   budget deadline. Pass the same absolute bound and cancellation through
-   both ranks. Zero means one nonblocking attempt per resource, still
-   subject to startup expiry. Cap waits, check stop between attempts and
-   detect a late grant. Waiting exhaustion is busy/6, expiry outside waits
-   deadline/7. No new budget after input, per lock or on cleanup.
-4. Recheck the full graph and retained descriptor/path identities under
-   all locks before publication, again before and after each open and
-   before reporting success. Fail on disappearance, retargeting or new
-   claims. Keep leases until all work is quiescent and every closer attempted.
-   Unwind partial acquisition in reverse, release node.lock last. Inspect
-   Lease.release() failures as well as exceptions. Exclusive access is
-   cooperative, with no guarantee against nonparticipants or ABA replacement.
-
-### PID and crash discipline
-
-Open relative to retained verified run descriptor. Coordination files
-must be regular, euid-owned, single-link, 0600 with no-follow and close-on-exec.
-Create node.lock exclusively if absent, otherwise verify and use the existing
-inode. Recheck after flock and around publication and cleanup. Never truncate,
-unlink, rotate or replace it. Never send signals to a recorded PID.
-
-After acquiring the whole set and before data opens publish R/run/node.json.
-Closed private JSON, UTF-8, maximum 4096 bytes, exactly four required fields:
-
-```json
-{"schema_version":"1","pid":123,"generation":"0123456789abcdef0123456789abcdef","state":"starting"}
+```python
+fields = resolve_address(
+    ("--alias", "east", "--base", "", "--no-tcp"),
+    environ={"KLI_HEAD_DIR": "/virtual/east"},
+)
+address = NodeAddress(**fields)
+result = plan(address)
+assert result.run_dir == "/virtual/east/run"
+assert result.targets[2] == ("cf", "/virtual/east/keri/cf/witness.json")
+assert result.address.tcp_port is None
 ```
 
-Use current positive integer pid and newly random 128-bit lowercase hex
-generation per acquisition. States starting, ready, draining, stopped.
-Only starting → draining → removal for this finite internal probe. Never
-publish ready or a ready file. No addresses, paths, secrets or protocol data.
-Use a fresh exclusive same-directory temporary, write completely, fsync,
-verify identity, atomically publish and fsync the directory. Before replacing
-stale node.json require the stable lock and verified safe prior inode. Refuse
-unsafe, changed or malformed metadata. Recheck immediately before replacing.
-Track publication even if directory sync fails. On exit attempt draining,
-close each resource, then remove only the verified owned inode and generation
-and sync the directory. Track each new inode after atomic replacement.
-Clean only this attempt's verified temporaries. Preserve unknown or replaced
-files, record cleanup failure and continue. No unconditional unlink by name.
-Checks are observational, not atomic compare-and-swap against a hostile UID.
+Use imaginary absolute paths. No mkdir, existence check, test store, service
+operation, lease or PID fixture. Verify that invalid input ends at the
+appropriate boundary without calling any later stage. Matching typed inputs
+must yield identical plans regardless of selection source. No globals,
+current-node registry, new command handler, sidecar or catalog registration.
 
-A crash may leave metadata. A successful nonblocking shared lock probe is
-negative liveness evidence only, release it immediately. Busy means unknown.
-A ready record from A may still match its PID and generation when B acquires
-the lock but has not published yet. Neither metadata nor flock proves current
-readiness. No journal, PID authority, auto-restart or stale-lock stealing.
+## Observable Step (b) acceptance
 
-### W-49 Set S wiring and refusal
+T1–T7 below are the authorized subset of ADR-011. A negative test installs
+a tripwire and proves it fires with a harmless synthetic call. It never
+performs the prohibited effect. A and Join use in-memory fixtures only.
+B's harness alone may prepare disposable profile fixtures and build scratch
+packages. The parser cannot write even to scratch. Keep resource loading
+lazy so the no-profile path works with all filesystem reads denied.
 
-For each LMDB use a new persistent instance with explicit
-`name=leaf, base=base, headDirPath=R, temp=False, reopen=False`.
-Construct in plan order. Pass the same probed Baser as `db=` to Reger
-for KEL context (vdr/eventing.py:2455–2461). This does not select its path.
-Never instantiate an implicit Tever/Tevery (defaults at :839 and :1632).
-Register each independent closer immediately, before public subclass
-`reopen(exact="existing", readonly=True)`. Never pass exact to a constructor,
-preset path/reuse via services/storage.py:133–157, or omit readonly on retry.
-Verify the return by identity (True for Keeper, its own env for each other
-LMDB), opened, readonly, selected exact mode, path, env.path(), named handles
-and accepted version. See tests/db/test_exact_stores.py:41–46,84–89,161–249.
-Never call private opening primitives. CF is separate from Set S.
-
-The base checks the actual environment before named stores
-(db/dbing.py:665–851). Missing, malformed or ahead versions refuse. A behind
-creation version alone does not prove migration is needed. Baser.reload
-(db/basing.py:1426–1458,1557) checks current and can attempt orphan removal.
-A missing named DB, migration, orphan repair attempt or unproven readonly
-path fails closed. Map `lmdb.ReadonlyError` and `lmdb.NotFoundError` during
-named setup and `keri.kering.DatabaseError` from the migration gate in
-`Baser.reload` (db/basing.py:1437–1438) to `invalid_state` / `INVALID_STATE` / 5.
-Classify by exception type and stage without matching exception text.
-Never retry writable. Native reader locking may create
-or change lock.mdb. No data creation, restamp, migration or named DB repair.
-A successful probe proves only these checks. No second simultaneous LMDB
-handle to one physical directory in the process. Own each returned handle
-until close, including a failed Baser subclass reopen after base success.
-No Habery, Manager, signing,
-network, setupWitness or business operation. Close all probes before return.
-No live handle cache or later reuse of a successful probe as authority.
-
-On every failure including partial subclass opens, attempt every independent
-closer in reverse order without clear. Retain failed handles for supervised
-cleanup, prohibit reopen, preserve the primary error, record secondary
-cleanup failures and never report success on uncertain release. Do not drop
-protection while work remains active. Unwind on BaseException without
-converting arbitrary process termination into successful completion.
-
-### Errors and compatibility
-
-Keep public v1 contracts unchanged. INVALID_PERMISSIONS is proposed only
-for this internal path classification. Confirm any new public code with
-the operator at Step (c). These are mappings for tests and future
-adapter use, not new advertised responses. Use existing ServiceFailure kinds
-and Observation (services/types.py:15–20,92–132). No raw paths or exception
-payloads. Kering ExactTarget errors are at src/keri/kering.py:479–530.
-
-| Observation | Kind / public code / exit |
+| Check | Required observations on exact SHA |
 | --- | --- |
-| invalid options, profile shape or resolved values | invalid_input / INVALID_ARGUMENT / 2 |
-| absent profile file or required member on initial check, ExactTargetMissing | missing_resource / INPUT_FILE_NOT_FOUND (profile) or KEYSTORE_NOT_FOUND (store) / 3 |
-| unsafe permissions, ownership or link, unsafe lock | authentication / LOCK_UNSAFE (lock) or INVALID_PERMISSIONS (path) / 4 |
-| observed change after preflight, version, migration, missing named store, stale conflict | invalid_state / INVALID_STATE / 5 |
-| busy or timed out waiting for claims | busy / KEYSTORE_BUSY / 6 |
-| other startup expiry | deadline / OPERATION_TIMEOUT / 7 |
-| absent alias or absent authorization | needs_input / INPUT_REQUIRED or CONFIRMATION_REQUIRED / 8 |
-| cooperative interruption | interrupted / INTERRUPTED / 130 |
-| unexpected native failure or cleanup-only failure | internal / INTERNAL_ERROR or CLEANUP_FAILED / 1 |
+| T1 addressing/privacy | B covers each precedence row, shadows, missing vs empty, null TCP, CLI conflicts and duplicate options, no name/base env aliases, invalid selected file despite overrides, absent file, 65536/65537 bytes, strict UTF-8/JSON, duplicate keys, unknown and secret fields, FIFO, hard link, symlink, unsafe ancestors, replacement and FD cleanup. Spy one bounded read and no head or run lookup. Verify no input echo or cross-invocation state. |
+| T2 lexical layout | A asserts all five exact path strings and reserved exclusions with empty/nonempty base, different alias and name, dotted names, identical labels under distinct roots and nonexistent R/run. Reject traversal, tilde, unsafe characters, wrong types, oversized components, invalid or colliding ports. Neither successful nor invalid requests query a path. No version or migration test in this slice. |
+| T3 prospective order | A checks rank-zero path, five distinct WRITE claims, digest parity with path-only lock_identity and independent ASCII sorting. No Lease object, installation lock selection, filesystem canonicalization, descriptor or flock. |
+| T4 deterministic execution | A and Join repeat valid and invalid calls with process state, time, signal, random and runtime entry points denied. Test unchanged inputs and immutable nested results. No budget, waits, deadlines or handler installation. |
+| T5 schema and CLI boundary | B checks the frozen digest, Draft 2020-12, wheel, sdist, rebuilt wheel, isolated noneditable install and decoy exclusion. Existing public URNs, flags, routes and revision stay unchanged. Check help/discovery with poisoned selectors. No command activation, binds, ready files or service output. |
+| T6 no coordination | A and Join deny open/stat/realpath, mkdir, writes, flock, PID, metadata, cleanup and store construction. B limits reads to the selected profile, checked ancestors and packaged schema. No run directory access, generation or stale-state handling. |
+| T7 composition and layering | Join checks the six exact keys, matrix without profile, deterministic equivalence to direct A, no aliasing between calls and typed failures. Direct A works with common, commands, store and renderer entry points poisoned. Capture both streams and logs with sentinels. No reverse imports, no touched live data. |
 
-Check post-admission changes before classifying missing. Respect native error
-precedence. Preserve cancellation and primary failure through cleanup. Use
-stage bootstrap, network not-started and null aid/sn/said. Record unchanged
-only if proven, changed for known lasting effects and unknown for uncertain
-opens or partial publication. Honor cleanupFailed and lease release failures.
-No rollback claims, automatic retries or secret-bearing diagnostics.
+Before pytest or packaging, set and verify isolated scratch HOME and TMPDIR
+before imports. Defend primary, alternate and user roots, including
+/usr/local/var/keri and ~/.keri, with deny guards. Keep test fixture
+preparation separate from monitored invocations. Use canaries and positive
+controls without touching live stores. No external network. Fail the run if
+isolation is unproven. Run each worker's listed pytest modules and Join's
+test plus both worker suites after integration. Record exact parent, SHA,
+file intersection, interpreter, package parity and pass/fail/skip totals.
+No new skips or weakened tests. Existing broader regression work needs
+its own isolated allocation. No live or disposable node admission exercise
+is authorized by this packet.
 
-## Observable acceptance on each implementation SHA
+## Deferred effects · separate operator gate, no implementation here
 
-Run in fresh processes. Before any project or HIO import set and verify
-scratch HOME and TMPDIR, redirect primary, alternate, clean, temporary,
-config, mailbox, notification and installation lock roots in the isolated
-test harness before construction. Use a private canonical sandbox parent
-with safe ancestors, never a symlinked temp path or live /usr/local/var.
-Make default paths inaccessible to the process or instrument and deny
-out-of-sandbox store effects. No live ~/.keri access, no network. Fail
-setup if this cannot be shown. Include path/open spies and positive controls,
-canary trees with inode, mode, size, mtime and content comparisons, and
-resource counts. A path-only diff cannot detect recreation (INC-2026-12-21-HOME-DB-MAIN).
-Use W-49 exact fresh only in disposable fixture preparation. Never repair
-a failing fixture in the code under test.
+The following remain design constraints from W-69 and ADR-011/012. They
+require a new reviewed packet and explicit approval even in scratch.
+Do not add dormant executors or runnable effect tests under A, B or Join.
 
-The numbers refer to ADR-011, distinct from the existing CLI T1–T9 suite.
-Score the following subset now. Record the remaining service assertions
-as gated, never as passing or skipped implementations.
+- Prove separate ownership and existing complete resources. Check canonical
+  R and pre-existing R/run (euid, 0700), safe ancestors, no aliases, CF and
+  LMDB identities under claims. Recompute physical claims and the shared
+  installation namespace before using a plan. No fallback or adoption.
+- Gate stable exclusive node.lock, the ordered installation Lease, real
+  contention, startup budget, signals and cleanup. Gate node.json PID and
+  generation publication, replacement, fsync and crash handling. PID text
+  and contention never prove readiness. Never signal arbitrary PIDs.
+- Gate checked CF descriptors and parsing, Set S existing-readonly subclass
+  opens, lock.mdb effects, writable admission and all provisioning. Preserve
+  [W-69/Q1](../../advisories/W-69-Q1-node-admission.md), advisor #3556/#3562
+  and review #3585. Future migration tests must map a Baser.reload
+  `keri.kering.DatabaseError` to invalid_state / INVALID_STATE / 5,
+  close the live handle in finally and prove unchanged data.mdb. A behind
+  version alone is insufficient. Preserve missing-named-store and orphan
+  refusals. No repair, version stamping or writable retry.
+- Defer all remaining ADR-011 T1–T7 effects, including store isolation,
+  concurrency, deadlines, readiness, metadata, service shutdown and
+  protocol-state evidence. Do not score deferred checks as passed.
 
-| Check | Worker and required observations |
-| --- | --- |
-| T1 addressing/privacy | B tests every matrix row alone and combined, duplicate and shadowed controls, valid empty base, null/no TCP, collision after override, CLI name with dotted extension, bad selected profile despite all overrides, missing file, no implicit profile reads, no KLI_KEYSTORE_* leakage. Exercise 65536 and 65537 bytes, malformed UTF-8/BOM, duplicate keys, NaN, booleans, float, 0/65536 ports, secret keys and sentinel values, symlink, FIFO, hard link, unsafe permissions, replacement during read and no reread after freeze. Two consecutive and concurrent resolutions cannot share a selection. Installed wheel, sdist, rebuilt wheel and isolated noneditable install must contain the exact schema and exclude decoys. |
-| T2 paths/version | A opens two complete graphs with identical labels and distinct roots, empty/nonempty base and dotted names. Assert the exact five targets, matching claims and zero Noter/RegBaser/default accesses. Remove each member, inject missing named DB, migration, orphan, ahead/missing version, unrelated same-name versions, changed ancestor/data/lock, symlink or hard link. Verify no fallback, named creation, data writes, stamping, Habery setup or CF creation. Confirm lock.mdb effects separately. Require the T2 migration case below. |
-| T3 custody/leases | A uses independent processes and barriers. Same R with even different labels contends before stores. Distinct roots proceed. For each actual path hold an existing installation Lease and prove reciprocal contention. Assert order and no second acquisition window. Fault each acquisition, constructor, pre/post-open, subclass after base success, close and release. Verify reverse attempts, no skipped siblings, true cleanup state and stable lock inode. |
-| T4 time/stop | A+B use injected clock and cancellation before/during input, between locks, after blocking opens and at publication. Check one absolute budget, zero lock wait, invalid timeout types, cancellation, primary failure and cleanup despite expiry. No new handlers, no service loop. |
-| T5 wire boundary | B validates both profile and resolved constraints offline. Join proves zero listener binds, ready files, stdout/stderr, NDJSON items and service results. Poison setupWitness and renderer. Verify help, discovery, current routes and catalog revision unchanged with invalid node environment selectors. No positive readiness assertion. |
-| T6 metadata/crash | A kills a disposable holder after publication. Restart and pause immediately after flock with old matching metadata in place. Observe only busy/unknown. Test reused PID/new generation, partial or oversized JSON, swapped run/lock/metadata, foreign inode with same generation, symlink, short write, fsync or rename failure and post-publication cancellation. Retain foreign entries, never signal a PID, always preserve lock inode. |
-| T7 domain/boundary | Join exercises both inputs through the real call chain, consent denial before coordination, stale selection, simultaneous nodes, every error class and successful reverse close. Direct A must work with adapters, environment selectors, handlers and presentation poisoned. Capture streams and configured loggers including exceptional paths. Preserve accepted KEL, TEL, mailbox, keys and config bytes. Recheck no reverse imports, existing holds and one-shot regression. |
-
-**T2 migration case (A, W-69/Q1 #3562).** Reproduce
-tests/db/test_exact_stores.py:222–236 on a disposable Baser with stored
-version 1.0.0 and no recorded completion of the required migration.
-The base exact open succeeds. Observe `keri.kering.DatabaseError` from
-`Baser.reload` with `opened=True` and a live environment. Assert that
-the probe returns `invalid_state` / `INVALID_STATE` / 5 after its
-`finally` closes the registered handle. Verify `env is None`,
-`opened=False`, byte-identical data.mdb, no writable retry and no
-migration or stamp. Preserve the separate orphan and missing named DB
-refusals. A behind version alone is insufficient to trigger this case.
-
-From the approved isolated Python environment run each packet's new pytest
-modules, A with tests/db/test_exact_open.py and tests/db/test_exact_stores.py,
-B with tests/cli/common/test_packaged_catalog.py and tests/cli/test_packaged_entrypoints.py.
-Join runs its test, both sets, standalone tests/cli/test_kli_agentic_contract.py,
-full tests/cli, tests/db and tests/vdr, and both docs/decisions/validate_contracts.py
-and docs/decisions/validate_safety_contracts.py. Record exact revisions, interpreter and
-dependencies, pass/fail/skip counts, custody and filesystem evidence. Never
-relax an existing assertion, add an xfail or widen a worker's list to get green.
-
-## Boundaries left for separate approval
+## Remaining service gates · outside Step (b)
 
 **Residual Step (a).** W-50 Set W provides injection and partial ownership.
 See src/keri/app/indirecting.py:139 and team artifact W-50-evidence.md:151–162.
