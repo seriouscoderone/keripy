@@ -66,6 +66,17 @@ FAILURE_KINDS = MappingProxyType({
     "EVENT_REJECTED": "invalid_state",
     "KEYSTORE_AUTH_FAILED": "authentication",
     "EVENT_NOT_ACCEPTED": "internal",
+    # W-60 kli init (W-58 D-INIT-FRESH-PATH)
+    "STORE_ROOTS_MIXED": "invalid_input",
+    "STORE_TARGET_UNSUPPORTED": "invalid_input",
+    "STORE_TARGET_MISSING": "missing_resource",
+    "STORE_TARGET_CONFLICT": "invalid_state",
+    "PASSPHRASE_NOT_APPLICABLE": "invalid_input",
+    "INPUT_REQUIRED": "needs_input",
+    "INIT_REJECTED": "invalid_state",
+    "INIT_NOT_VERIFIED": "internal",
+    "OOBI_RESOLUTION_FAILED": "verification",
+    "WELL_KNOWN_AUTH_FAILED": "verification",
 })
 
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
@@ -1736,3 +1747,925 @@ def lifecycle_operation(request, *, credential=None, lock_root=None):
         return outcome
 
     return _operation(request, lifecycle_access(request, paths, lock_root), body, stage=stage)
+
+
+# ---------------------------------------------------------------------------
+# kli init (W-60; W-58 D-INIT-FRESH-PATH, W-18, ADR-012 Set S, B5)
+# ---------------------------------------------------------------------------
+
+INIT_OPERATION = "keystore.init"
+INIT_STAGE = "init"
+INIT_ROLES = ("ks", "db", "reg")
+INIT_ENCRYPTIONS = ("passcode", "seed", "none")
+INIT_EFFECTS_FRESH = ("read", "local-write", "kel-irreversible")
+INIT_EFFECTS_EXISTING = ("read", "local-write")
+INIT_CHECKS = ("store-roots-shared", "store-targets-exact", "keystore-marker-classified", "credential-applicable",
+               "configuration-frozen", "oobi-queues-empty", "local-mode")
+SIGNATOR_EFFECT = "hidden-signator-inception"
+OOBI_PENDING_TABLES = ("oobis", "coobi", "eoobi", "moobi")
+WELL_KNOWN_PENDING_TABLES = ("woobi", "mfa")
+
+_ALT_CLASSES = None
+
+
+def init_store_classes(branch):
+    """The Keeper, Baser and Reger classes of one storage branch (ADR-012:28,
+    W-58 G1 option (c)): the library classes for the primary root, and for
+    the alternate root static CLI-only subclasses that override only
+    TailDirPath with the class's own AltTailDirPath, so that
+    ``exactPath(AltHeadDirPath, base, name)`` names the alternate store
+    literally. Defined once per process; no user-controlled tail."""
+    global _ALT_CLASSES
+    from ...app.keeping import Keeper
+    from ...db.basing import Baser
+    from ...vdr.eventing import Reger
+    if branch == "primary":
+        return MappingProxyType({"ks": Keeper, "db": Baser, "reg": Reger})
+    if branch != "alternate":
+        raise ValueError("branch must be primary or alternate")
+    if _ALT_CLASSES is None:
+        class AltKeeper(Keeper):
+            """CLI-only exact alternate-root Keeper (W-60)."""
+            TailDirPath = Keeper.AltTailDirPath
+
+        class AltBaser(Baser):
+            """CLI-only exact alternate-root Baser (W-60)."""
+            TailDirPath = Baser.AltTailDirPath
+
+        class AltReger(Reger):
+            """CLI-only exact alternate-root Reger (W-60)."""
+            TailDirPath = Reger.AltTailDirPath
+
+        _ALT_CLASSES = MappingProxyType({"ks": AltKeeper, "db": AltBaser, "reg": AltReger})
+    return _ALT_CLASSES
+
+
+@dataclass(frozen=True)
+class InitStore:
+    """One frozen store target: role, exact canonical path, presence and the
+    (st_dev, st_ino) of an existing leaf directory."""
+    role: str
+    path: str
+    presence: str
+    identity: tuple | None = None
+
+
+@dataclass(frozen=True)
+class InitTargets:
+    """The one shared preselection of the Keeper, Baser and Reger targets
+    (W-58 "Select, plan and revalidate"): one canonical head and branch for
+    all three roles, the name/base and each role's frozen target."""
+    name: str
+    base: str
+    head: str
+    branch: str
+    stores: tuple
+
+    def store(self, role):
+        for store in self.stores:
+            if store.role == role:
+                return store
+        raise KeyError(role)
+
+    @property
+    def paths(self):
+        return {store.role: store.path for store in self.stores}
+
+    @property
+    def fresh(self):
+        return all(store.presence == "absent" for store in self.stores)
+
+
+def _leaf(path):
+    """Presence and identity of an exact store leaf without following links
+    or creating anything. A leaf directory without its data file is an
+    incomplete store, never a fresh target."""
+    import stat
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore")
+    try:
+        data = os.lstat(os.path.join(path, "data.mdb"))
+    except FileNotFoundError:
+        raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore") from None
+    except OSError:
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore") from None
+    if not stat.S_ISREG(data.st_mode):
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore")
+    return "present", (st.st_dev, st.st_ino)
+
+
+def select_init_stores(name, base=""):
+    """One shared preselection for ``kli init`` (W-58, advisor #3161
+    Addendum A, architect #3166), without creating or opening anything:
+
+    - each role's directory is resolved with the hio rule of
+      storage.resolve_store_path (W-17 G12);
+    - the three roles must share one canonical head and one branch, else
+      STORE_ROOTS_MIXED (2) before any creation;
+    - the head must be an existing directory (missing: 3);
+    - each role's ``exactPath(head, base, name)`` must equal its resolved
+      canonical target (a symlink or alias below the head: 2);
+    - presence: Keeper and Baser agree; a Reger may be absent beside an
+      intact pair (explicit fresh registry creation); an orphan registry or
+      a partial pair is incomplete state (5)."""
+    from .storage import _component, canonical_path, resolve_store_path
+    try:
+        _component(name, "name", required=True)
+        _component(base, "base", required=False)
+    except ValueError:
+        raise _Refused("STORE_TARGET_UNSUPPORTED", argument="--name", resource_type="keystore") from None
+    primary = init_store_classes("primary")
+    picks = []
+    for role in INIT_ROLES:
+        klas = primary[role]
+        sp = resolve_store_path(klas, name=name, base=base)
+        branch = "alternate" if sp.alt else "primary"
+        head = canonical_path(klas.AltHeadDirPath if sp.alt else klas.HeadDirPath)
+        picks.append((role, branch, head, sp.path))
+    if len({p[1] for p in picks}) != 1 or len({p[2] for p in picks}) != 1:
+        raise _Refused("STORE_ROOTS_MIXED", resource_type="keystore")
+    branch, head = picks[0][1], picks[0][2]
+    if not os.path.lexists(head):
+        raise _Refused("STORE_TARGET_MISSING", resource_type="keystore")
+    if not os.path.isdir(head) or os.path.islink(head):
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore")
+    classes = init_store_classes(branch)
+    stores = []
+    for role, _, _, resolved in picks:
+        try:
+            exact = classes[role].exactPath(head, base, name)
+        except (TypeError, ValueError):
+            raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore") from None
+        if exact != resolved or canonical_path(exact) != exact:
+            raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore")
+        presence, identity = _leaf(exact)
+        stores.append(InitStore(role=role, path=exact, presence=presence, identity=identity))
+    if len({s.path for s in stores}) != len(stores):
+        raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore")
+    presence = {s.role: s.presence for s in stores}
+    if presence["ks"] != presence["db"] or (presence["reg"] == "present" and presence["ks"] == "absent"):
+        raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore")
+    return InitTargets(name=name, base=base, head=head, branch=branch, stores=tuple(stores))
+
+
+def _overlaps(path, other):
+    return path == other or path.startswith(other + os.sep) or other.startswith(path + os.sep)
+
+
+@dataclass(frozen=True, kw_only=True)
+class InitRequest(OperationRequest):
+    """One ``kli init`` (W-58 D-INIT-FRESH-PATH). ``targets`` is the frozen
+    shared preselection (None for a temporary keystore); ``config`` the
+    frozen persistent configuration snapshot (None: a unique temporary
+    default configuration); ``encryption`` the public credential mode;
+    ``aeid`` a supplied public aeid (fresh targets only, never a derived
+    one); ``salted`` whether a signing salt is supplied (its value stays in
+    the private credential bundle); ``typed`` the public plan/token/yes
+    route (False: the plain human route); ``approval`` plan, yes or token."""
+    operation: str = INIT_OPERATION
+    keystore: object
+    temp: bool = False
+    targets: object = None
+    config: object = None
+    encryption: str = "passcode"
+    aeid: str | None = None
+    salted: bool = False
+    version: tuple | None = None
+    typed: bool = True
+    approval: str = "plan"
+    token: object = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "operation", INIT_OPERATION)
+        super().__post_init__()
+        from .identifiers import KeystoreSelector
+        if not isinstance(self.keystore, KeystoreSelector):
+            raise TypeError("keystore must be a KeystoreSelector")
+        for label in ("temp", "salted", "typed"):
+            if not isinstance(getattr(self, label), bool):
+                raise TypeError(f"{label} must be a bool")
+        if self.temp != (self.targets is None):
+            raise ValueError("a persistent init needs targets; a temporary one has none")
+        if self.targets is not None:
+            if not isinstance(self.targets, InitTargets):
+                raise TypeError("targets must be InitTargets")
+            if (self.targets.name, self.targets.base) != (self.keystore.name, self.keystore.base):
+                raise ValueError("targets do not match the keystore selection")
+            if self.config is None:
+                raise ValueError("a persistent init binds one configuration file")
+        if self.config is not None:
+            if not isinstance(self.config, ConfigSnapshot):
+                raise TypeError("config must be a ConfigSnapshot")
+            if self.targets is not None and any(_overlaps(self.config.selection.physical_path, path)
+                                                for path in self.targets.paths.values()):
+                raise ValueError("the configuration file overlaps a store target")
+        if self.encryption not in INIT_ENCRYPTIONS:
+            raise ValueError("unknown encryption mode")
+        if self.aeid is not None and (not isinstance(self.aeid, str) or not self.aeid):
+            raise ValueError("aeid must be a nonempty string or None")
+        if self.encryption == "none" and self.aeid is not None:
+            raise ValueError("an unencrypted init takes no aeid")
+        if self.encryption == "seed" and self.aeid is None:
+            raise ValueError("a seed credential needs an explicit aeid")
+        object.__setattr__(self, "version", _version_pair(self.version))
+        if self.approval not in ("plan", "yes", "token"):
+            raise ValueError("approval must be plan, yes or token")
+        if not self.typed and self.approval != "yes":
+            raise ValueError("the plain human route approves immediately")
+        if self.typed and (self.temp or self.salted or self.encryption == "seed" or self.version == (1, 0)):
+            raise ValueError("this init mode has no typed public plan (H-10)")
+        if (self.approval == "token") != isinstance(self.token, str) or (self.token is not None and not self.token):
+            raise ValueError("a token approval needs exactly one nonempty token")
+
+    def __repr__(self):
+        return (f"InitRequest(keystore={self.keystore!r}, temp={self.temp!r}, encryption={self.encryption!r}, "
+                f"typed={self.typed!r}, approval={self.approval!r}, config=<redacted>)")
+
+
+def init_claims(request):
+    """ADR-008 claims on ks, db, reg and the selected persistent
+    configuration file: canonical, deduplicated and sorted by identity;
+    shared for planning, exclusive for execution (setup, waits, teardown).
+    Temporary stores are unique and claim nothing."""
+    from .storage import canonical_path
+    mode = AccessMode.READ if request.approval == "plan" else AccessMode.WRITE
+    items = []
+    if request.targets is not None:
+        items.extend((store.role, store.path) for store in request.targets.stores)
+    if request.config is not None:
+        items.append(("cf", request.config.selection.physical_path))
+    claims = {}
+    for kind, path in items:
+        path = canonical_path(path)
+        identity = lock_identity(path=path)
+        claims.setdefault(identity, ResourceClaim(kind=kind, path=path, mode=mode, identity=identity))
+    return tuple(claims[k] for k in sorted(claims, key=lambda i: i.encode("ascii")))
+
+
+def _exact_refusal(exc, target, *, writable):
+    """ExactTargetError -> the public refusal, by type and never by text
+    (kering.py ExactTargetError): a missing prerequisite is 3; an existing
+    collision, a change or a selected store that disappeared is 5; an
+    unsafe or unsupported target or version is 2. ``created`` proves only
+    the leaf; after a writable attempt local is unknown unless changed."""
+    from ...kering import (ExactTargetChangedError, ExactTargetExistsError, ExactTargetMissingError)
+    from .storage import mark_cleanup_failed
+    if isinstance(exc, ExactTargetMissingError):
+        code = "STORE_TARGET_CONFLICT" if target.presence == "present" else "STORE_TARGET_MISSING"
+    elif isinstance(exc, (ExactTargetExistsError, ExactTargetChangedError)):
+        code = "STORE_TARGET_CONFLICT"
+    else:
+        code = "STORE_TARGET_UNSUPPORTED"
+    local = "changed" if getattr(exc, "created", False) else ("unknown" if writable else "unchanged")
+    refused = _Refused(code, local=local, resource_type="keystore")
+    if getattr(exc, "cleanupFailed", False):
+        mark_cleanup_failed(refused)
+    return refused
+
+
+def _exact_open(store, target, *, readonly):
+    """Open one selected store exactly once: existing for a present target,
+    fresh for an absent one; then verify opened, mode, path and identity."""
+    import lmdb
+    from ...kering import ConfigurationError, DatabaseError, ExactTargetError
+    mode = "existing" if target.presence == "present" else "fresh"
+    writable = not readonly
+    try:
+        store.reopen(readonly=readonly, exact=mode)
+    except ExactTargetError as exc:
+        raise _exact_refusal(exc, target, writable=writable) from None
+    except (DatabaseError, ConfigurationError):
+        # Baser's migration gate and a newer store (tests/db/test_exact_stores.py:222): unsupported, no repair
+        raise _Refused("STORE_TARGET_UNSUPPORTED", local="unknown" if writable else "unchanged",
+                       resource_type="keystore") from None
+    except lmdb.ReadonlyError:
+        raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore") from None
+    if not store.opened or bool(store.readonly) != readonly or store.path != target.path:
+        raise _Refused("STORE_TARGET_CONFLICT", local="unknown" if writable else "unchanged",
+                       resource_type="keystore")
+    if target.identity is not None:
+        try:
+            st = os.lstat(target.path)
+        except OSError:
+            raise _Refused("STORE_TARGET_CONFLICT", local="unknown" if writable else "unchanged",
+                           resource_type="keystore") from None
+        if (st.st_dev, st.st_ino) != target.identity:
+            raise _Refused("STORE_TARGET_CONFLICT", local="unknown" if writable else "unchanged",
+                           resource_type="keystore")
+    return store
+
+
+def _closed_store(scope, klas, targets, **kwa):
+    """An unused closed exact-selectable store, owned before it can open."""
+    store = klas(name=targets.name, base=targets.base, headDirPath=targets.head, temp=False, reopen=False, **kwa)
+    scope.own(store)
+    return store
+
+
+def init_passcode_signer(passcode, *, temp):
+    """Habery.setup's seed derivation for init (habbing.py:262-269, W-18):
+    the raw first 21 characters (no hyphen removal), the Salt_128 'A'
+    prefix, empty path, tier None and the actual temp. None when the
+    library cannot derive from the material."""
+    from ...core.coring import MtrDex
+    from ...core.signing import Salter
+    from ...kering import ConversionError
+    if not isinstance(passcode, str) or len(passcode) < 21:
+        return None
+    try:
+        return Salter(qb64=MtrDex.Salt_128 + "A" + passcode[:21]).signer(transferable=False, tier=None, temp=temp)
+    except (ValueError, ConversionError):
+        return None
+
+
+def init_credential_verifies(aeid, credential, *, temp):
+    """Manager's public predicate (keeping.py:810, W-18):
+    Encrypter(verkey=aeid).verifySeed(seed) for the selected seed or the
+    init passcode derivation. Both supported verifier encodings verify;
+    anything that cannot be parsed or derived does not."""
+    from ...core.signing import Encrypter
+    seed = credential.get("seed") if credential is not None else None
+    if seed is None:
+        signer = init_passcode_signer(credential.get("passcode") if credential is not None else None, temp=temp)
+        if signer is None:
+            return False
+        seed = signer.qb64
+    try:
+        return bool(Encrypter(verkey=aeid).verifySeed(seed))
+    except Exception:  # noqa: BLE001 - fixed result; no material or library text escapes
+        return False
+
+
+def _selected(credential):
+    if credential is None:
+        return None
+    if credential.get("seed") is not None:
+        return "--seed"
+    if credential.get("passcode") is not None:
+        return "--passcode"
+    return None
+
+
+def init_applicability(marker, *, present, request, credential):
+    """The H-12 / W-18 credential decision against the actual Keeper:
+    ``marker`` is the stored aeid (None when absent or missing).
+
+    - fresh target: a supplied aeid must verify against the selected seed or
+      the init passcode derivation (4);
+    - existing empty or missing marker (residue included) plus any selected
+      credential: PASSPHRASE_NOT_APPLICABLE (2); no credential and a missing
+      marker: incomplete (5); a supplied aeid would convert: 2;
+    - existing encrypted marker: a credential is required (8, nopasscode
+      included) and must verify against the stored aeid (4); a supplied
+      initialization aeid is ignored as Manager ignores it."""
+    selected = _selected(credential)
+    if not present:
+        if request.aeid is not None and selected is not None:
+            if not init_credential_verifies(request.aeid, credential, temp=request.temp):
+                raise _Refused("KEYSTORE_AUTH_FAILED", resource_type="keystore")
+        return "absent"
+    if not marker:
+        if selected is not None:
+            raise _Refused("PASSPHRASE_NOT_APPLICABLE", argument=selected, resource_type="keystore")
+        if marker is None:
+            raise _Refused("KEYSTORE_INCOMPLETE", resource_type="keystore")
+        if request.aeid is not None:
+            raise _Refused("PASSPHRASE_NOT_APPLICABLE", argument="--aeid", resource_type="keystore")
+        return "unencrypted"
+    if selected is None:
+        raise _Refused("INPUT_REQUIRED", argument="--passcode", resource_type="keystore")
+    if not init_credential_verifies(marker, credential, temp=False):
+        raise _Refused("KEYSTORE_AUTH_FAILED", resource_type="keystore")
+    return "encrypted"
+
+
+def classify_init_marker(targets):
+    """The adapter's readonly pre-classification of the selected Keeper,
+    used only to decide whether a terminal prompt is eligible (the
+    operation classifies again under its lease): "absent", "unencrypted",
+    "encrypted" or "incomplete". Nothing is created."""
+    import lmdb
+    from ...kering import ConfigurationError, DatabaseError, ExactTargetError
+    ks_target = targets.store("ks")
+    if ks_target.presence == "absent":
+        return "absent"
+    ks = init_store_classes(targets.branch)["ks"](name=targets.name, base=targets.base, headDirPath=targets.head,
+                                                  temp=False, reopen=False)
+    try:
+        try:
+            ks.reopen(readonly=True, exact="existing")
+        except ExactTargetError as exc:
+            raise _exact_refusal(exc, ks_target, writable=False) from None
+        except (DatabaseError, ConfigurationError):
+            raise _Refused("STORE_TARGET_UNSUPPORTED", resource_type="keystore") from None
+        except lmdb.ReadonlyError:
+            return "incomplete"
+        try:
+            marker = ks.gbls.get("aeid")
+        except Exception:  # noqa: BLE001 - an undecodable marker is invalid state
+            raise _Refused("STATE_INVALID", resource_type="keystore") from None
+    finally:
+        try:
+            ks.close()
+        except Exception:  # noqa: BLE001 - the operation re-reads under its lease
+            from .storage import mark_cleanup_failed
+            raise mark_cleanup_failed(_Refused("READONLY_CLOSE_FAILED", cleanup="failed")) from None
+    if marker is None:
+        return "incomplete"
+    return "encrypted" if marker else "unencrypted"
+
+
+class _InitObserved:
+    def __init__(self, *, state, aeid, anchors, reasons, signator):
+        self.state = state
+        self.aeid = aeid
+        self.anchors = anchors
+        self.reasons = reasons
+        self.signator = signator
+
+
+def _pending_queues(db):
+    tables = OOBI_PENDING_TABLES + WELL_KNOWN_PENDING_TABLES
+    return any(next(iter(getattr(db, table).getTopItemIter()), None) is not None for table in tables)
+
+
+def _observe_init(scope, request, credential):
+    """Readonly exact observation of the selected stores under the lease
+    (independent closed instances, reopen(readonly=True, exact="existing")):
+    H-12 marker first, then Manager globals, the hidden Signator, pending
+    network queues and the public keeper/kel/tel anchors. Returns the
+    observation and the readers, which the caller closes before any
+    writable open."""
+    from .planning import Anchor
+    targets = request.targets
+    classes = init_store_classes(targets.branch)
+    readers = []
+    ks_target = targets.store("ks")
+    marker = None
+    if ks_target.presence == "present":
+        ks = _closed_store(scope, classes["ks"], targets)
+        readers.append(ks)
+        _exact_open(ks, ks_target, readonly=True)
+        try:
+            marker = ks.gbls.get("aeid")
+        except Exception:  # noqa: BLE001 - an undecodable marker is invalid state
+            raise _Refused("STATE_INVALID", resource_type="keystore") from None
+    state = init_applicability(marker, present=ks_target.presence == "present", request=request,
+                               credential=credential)
+    reasons = []
+    if state == "absent":
+        anchors = (Anchor("keeper", None, None, None, None, False), Anchor("kel", None, None, None, None, False),
+                   Anchor("tel", None, None, None, None, False))
+        return _InitObserved(state=state, aeid=None, anchors=anchors, reasons=(), signator=None), readers
+    ks = readers[0]
+    db = _closed_store(scope, classes["db"], targets)
+    readers.append(db)
+    _exact_open(db, targets.store("db"), readonly=True)
+    try:
+        _check_globals(ks)
+        _check_signator(ks, db)
+        spre = db.hbys.get(keys=SIGNER_MARKER)
+        keeper = manager_defaults_anchor(ks)
+        kel = kel_anchor(db, spre)
+        if not _queues_empty(db) or _pending_queues(db):
+            reasons.append("pending-oobis")
+    except _Refused:
+        raise
+    except Exception:  # noqa: BLE001 - an undecodable row is invalid state, never library text
+        raise _Refused("STATE_INVALID", resource_type="state") from None
+    reg_target = targets.store("reg")
+    tel = Anchor("tel", None, None, None, None, reg_target.presence == "present")
+    if reg_target.presence == "present":
+        reg = _closed_store(scope, classes["reg"], targets, db=db)
+        readers.append(reg)
+        _exact_open(reg, reg_target, readonly=True)
+    return _InitObserved(state=state, aeid=marker or None, anchors=(keeper, kel, tel), reasons=tuple(reasons),
+                         signator=spre), readers
+
+
+def init_plan(request, observed):
+    """The public ``keystore.init`` plan (ADR-004): keystore_ref over the
+    three exact paths and the observed state, keeper/kel/tel presence
+    anchors, and every public effect choice. Intent-only prediction; no
+    credential, derived aeid, salt or configuration content."""
+    from .planning import Checks, PublicPlan, keystore_ref
+    targets = request.targets
+    state = observed.state
+    ref = keystore_ref(state=state, aeid=observed.aeid if state == "encrypted" else None, paths=dict(targets.paths))
+    fresh = state == "absent"
+    configuration = request.config.projection()
+    configuration["effect"] = "create" if request.config.selection.presence == "absent" else "read"
+    parameters = {
+        "name": targets.name, "base": targets.base, "temporary": False, "branch": targets.branch,
+        "mode": "fresh" if fresh else "existing",
+        "stores": {store.role: ("create" if store.presence == "absent" else "open") for store in targets.stores},
+        "encryption": request.encryption if fresh else state,
+        "algorithm": "randy",
+        "version": "{}.{}".format(*(request.version or default_version())),
+        "configuration": configuration,
+        "initialization": [SIGNATOR_EFFECT] if fresh else [],
+    }
+    return PublicPlan(operation=INIT_OPERATION, keystore_ref=ref, targets=(), anchors=observed.anchors,
+                      parameters=MappingProxyType(parameters),
+                      planned_effects=INIT_EFFECTS_FRESH if fresh else INIT_EFFECTS_EXISTING,
+                      checks=Checks(performed=INIT_CHECKS, deferred=()))
+
+
+def _open_init_config(scope, snapshot):
+    """Bind the selected persistent configuration file before store setup
+    (lifecycle.open_config_resource pattern, W-58 step 2): F1/F3 reuse the
+    verified file; F2/F4 create only the selected parents and the empty file
+    with exclusive no-follow private create, own the descriptor at once,
+    apply Configer.Perm by descriptor and keep the created identity. The
+    opened file must be the frozen identity with the exact bytes; a
+    replacement is stale even with identical bytes."""
+    from ...app.configing import Configer
+    sel = snapshot.selection
+    cf = Configer(name=sel.name, base=sel.base, temp=False, reopen=False)
+    scope.own(cf)
+    identity = snapshot.identity
+    if sel.presence == "absent":
+        os.makedirs(os.path.dirname(sel.physical_path), mode=0o700, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(sel.physical_path, flags, 0o600)
+        except FileExistsError:
+            raise ConfigRefused("STALE_CONFIRMATION") from None
+        owned = scope.own(_OwnedFd(fd))
+        os.fchmod(fd, Configer.Perm)
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino)
+        owned.close()
+    cf.path = sel.logical_path
+    cf.reopen(reuse=True)
+    if not cf.opened or cf.path != sel.logical_path:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    st = os.fstat(cf.file.fileno())
+    physical = os.stat(sel.physical_path)
+    if (st.st_dev, st.st_ino) != (physical.st_dev, physical.st_ino) or (st.st_dev, st.st_ino) != identity:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    cf.file.seek(0)
+    if cf.file.read(MAX_CONFIG_BYTES + 1) != snapshot.raw:
+        raise ConfigRefused("STALE_CONFIRMATION")
+    return cf
+
+
+def _setup_kwargs(request, credential, *, fresh):
+    """Habery.setup inputs with init's original semantics (init.py:94-103):
+    raw passcode (no hyphen removal), seed, a fresh target's supplied aeid,
+    the supplied salt or random keys, tier None and the actual temp."""
+    from ...app.keeping import Algos
+    kwa = {"free": True, "temp": request.temp}
+    seed = credential.get("seed") if credential is not None else None
+    bran = credential.get("passcode") if credential is not None else None
+    salt = credential.get("salt") if credential is not None else None
+    if seed is not None:
+        kwa["seed"] = seed
+    elif bran is not None:
+        kwa["bran"] = bran
+    if fresh and request.aeid is not None:
+        kwa["aeid"] = request.aeid
+    if salt is not None:
+        kwa["salt"] = salt
+    else:
+        kwa["algo"] = Algos.randy
+    return kwa
+
+
+def _verify_initialized(hby, rgy, *, encrypted):
+    """Completion evidence before success: the effective marker, Manager
+    globals, the hidden Signator mapping and its exact accepted inception
+    (lifecycle._check_signator and _readback) and an initialized Regery."""
+    ks, db = hby.ks, hby.db
+    if not hby.inited or not rgy.inited:
+        raise _Refused("INIT_NOT_VERIFIED", local="changed")
+    marker = ks.gbls.get("aeid")
+    if marker is None or bool(marker) != encrypted:
+        raise _Refused("INIT_NOT_VERIFIED", local="changed")
+    try:
+        _check_globals(ks)
+        _check_signator(ks, db)
+    except _Refused:
+        raise _Refused("INIT_NOT_VERIFIED", local="changed") from None
+    spre = db.hbys.get(keys=SIGNER_MARKER)
+    signator = hby.signator
+    if signator is None or signator.pre != spre:
+        raise _Refused("INIT_NOT_VERIFIED", local="changed")
+    _readback(hby, spre)
+    return marker
+
+
+class _TempOwned:
+    """Owner of one unique temporary resource: closed and cleared, also when
+    another owner (Habery, Regery) already closed it without clearing; a
+    second close of a closed store only removes its temporary directory."""
+
+    def __init__(self, resource):
+        self.resource = resource
+
+    def close(self):
+        if getattr(self.resource, "temp", False):
+            self.resource.close(clear=True)
+
+
+def _init_temp(scope, request, credential):
+    """A temporary init: unique temporary Keeper, Baser, Reger and (without
+    a custom file) default configuration; no permanent namesake lookup, no
+    exact selection, the temporary KDF; cleared on close. A custom
+    configuration file stays persistent and is bound like any other."""
+    from ...app.configing import Configer
+    from ...app.habbing import Habery
+    from ...app.keeping import Keeper
+    from ...db.basing import Baser
+    from ...vdr.credentialing import Regery
+    from ...vdr.eventing import Reger
+    sel = request.keystore
+    ks = Keeper(name=sel.name, base=sel.base, temp=True, reopen=False)
+    scope.own(_TempOwned(ks))
+    db = Baser(name=sel.name, base=sel.base, temp=True, reopen=False)
+    scope.own(_TempOwned(db))
+    if request.config is not None:
+        _open_init_config(scope, request.config)
+        cf = FrozenConfigView(request.config)
+    else:
+        cf = Configer(name=sel.name, base=sel.base, temp=True, reopen=False)
+        scope.own(_TempOwned(cf))
+        cf.reopen()
+    hby = Habery(name=sel.name, base=sel.base, temp=True, ks=ks, db=db, cf=cf, version=_versionage(request.version))
+    scope.own(hby)                     # Habery.close clears its temporary stores and configuration
+    reger = Reger(name=sel.name, base=sel.base, db=db, temp=True, reopen=False)
+    scope.own(_TempOwned(reger))
+    _check_budget(scope.budget)
+    for store in (ks, db, reger):
+        store.reopen()
+    hby.setup(**_setup_kwargs(request, credential, fresh=True))
+    rgy = Regery(hby=hby, name=sel.name, base=sel.base, temp=True, reger=reger)
+    scope.own(rgy)
+    return hby, rgy, {"ks": "created", "db": "created", "reg": "created"}
+
+
+def _init_commit(scope, request, credential, observed):
+    """The persistent execution graph (W-58 "One execution graph"): closed
+    Keeper/Baser owned, the configuration bound, Habery built over the
+    still-closed stores with the frozen view, Reger on the same Baser, then
+    Keeper, Baser and Reger opened exactly once (fresh or existing) before
+    the one public setup; Regery takes the opened Reger."""
+    from ...app.habbing import Habery
+    from ...vdr.credentialing import Regery
+    targets = request.targets
+    classes = init_store_classes(targets.branch)
+    ks = _closed_store(scope, classes["ks"], targets)
+    db = _closed_store(scope, classes["db"], targets)
+    _open_init_config(scope, request.config)
+    hby = Habery(name=targets.name, base=targets.base, temp=False, ks=ks, db=db,
+                 cf=FrozenConfigView(request.config), version=_versionage(request.version))
+    scope.own(hby)
+    if hby.inited:
+        raise _Refused("STORE_TARGET_CONFLICT", local="unknown", resource_type="keystore")
+    reger = _closed_store(scope, classes["reg"], targets, db=db)
+    _check_budget(scope.budget)
+    for role, store in (("ks", ks), ("db", db), ("reg", reger)):
+        _exact_open(store, targets.store(role), readonly=False)
+    hby.setup(**_setup_kwargs(request, credential, fresh=observed.state == "absent"))
+    rgy = Regery(hby=hby, name=targets.name, base=targets.base, temp=False, reger=reger)
+    scope.own(rgy)
+    stores = {store.role: ("created" if store.presence == "absent" else "opened") for store in targets.stores}
+    return hby, rgy, stores
+
+
+def init_goals(db):
+    """The exact network goals of this invocation (B5): the pending OOBI
+    keys and well-known keys present once setup has run, which includes
+    existing pending queues and the dated iurls/durls/wurls that
+    Habery.reconfigure reached (habbing.py:851-865). Sorted, so ordinals are
+    stable; the keys stay private."""
+    oobis = set()
+    for table in OOBI_PENDING_TABLES:
+        oobis.update(keys[0] for keys, _ in getattr(db, table).getTopItemIter())
+    wells = set()
+    for table in WELL_KNOWN_PENDING_TABLES:
+        wells.update(keys[0] for keys, _ in getattr(db, table).getTopItemIter())
+    return tuple(sorted(oobis)), tuple(sorted(wells))
+
+
+def _pending(db, tables, url):
+    return any(getattr(db, table).get(keys=(url,)) is not None for table in tables)
+
+
+def _oobi_processable(url):
+    """Whether Oobiery.processOobis (oobiing.py:444-507) can ever request a
+    queued URL: a parseable URL whose path is /oobi or matches OOBI_RE,
+    DOOBI_RE or WOOBI_RE. Any other queued URL stays queued forever, so it
+    is a known failure, never a wait for the deadline (B5)."""
+    from urllib import parse
+    from ...end.ending import DOOBI_RE, OOBI_RE, WOOBI_RE
+    try:
+        path = parse.urlparse(url).path
+    except ValueError:
+        return False
+    return path == "/oobi" or any(r.match(path) for r in (OOBI_RE, DOOBI_RE, WOOBI_RE))
+
+
+def oobi_goal_state(db, url):
+    """One selected OOBI key by its own record (init.py:129-136 read
+    obr.state): still queued, in flight or retrying (404) is pending;
+    Result.failed is failed; Result.resolved with any reported identity
+    accepted is resolved; a queued key Oobiery can never request, a key that
+    left every table without a record (dropped) or any other state is
+    failed."""
+    from ...app.oobiing import Result
+    if db.oobis.get(keys=(url,)) is not None and not _oobi_processable(url):
+        return "failed"
+    if _pending(db, OOBI_PENDING_TABLES, url):
+        return "pending"
+    obr = db.roobi.get(keys=(url,))
+    if obr is None:
+        return "failed"
+    if obr.state == Result.resolved:
+        if obr.cid and db.states.get(keys=obr.cid) is None:
+            return "failed"
+        return "resolved"
+    return "failed"
+
+
+def well_known_goal_state(db, url):
+    """One selected well-known key: pending while queued or in flight;
+    authenticated only with a successful rmfa record for this URL and a
+    matching wkas entry for its CID and URL; otherwise failed (an invalid
+    well-known is dropped by the Authenticator)."""
+    from ...app.oobiing import Result
+    if _pending(db, WELL_KNOWN_PENDING_TABLES, url):
+        return "pending"
+    obr = db.rmfa.get(keys=(url,))
+    if obr is None or obr.state != Result.resolved or not obr.cid:
+        return "failed"
+    for keys, wk in db.wkas.getTopItemIter():
+        if keys and keys[0] == obr.cid and getattr(wk, "url", None) == url:
+            return "authenticated"
+    return "failed"
+
+
+def _goal_warning(kind, states):
+    label = "OOBI" if kind == "oobi" else "well-known"
+    parts = "; ".join(f"{label} {i} {state}" for i, state in enumerate(states, start=1))
+    return {"code": "OOBI_OUTCOMES" if kind == "oobi" else "WELL_KNOWN_OUTCOMES", "message": parts}
+
+
+def _network_failure(code, warnings):
+    from .types import Observation
+    return ServiceOutcome(value=None,
+                          failure=ServiceFailure(kind=FAILURE_KINDS[code], code=code,
+                                                 public_details={"resource_type": "oobi"}),
+                          observation=Observation(local="changed", network="complete", cleanup="unknown",
+                                                  stage=INIT_STAGE, aid=None, sn=None, said=None),
+                          public_warnings=tuple(warnings))
+
+
+def _await_goals(scope, request, hby, root, oobis, wells, diagnostics):
+    """B5: Oobiery then Authenticator under the original budget, each goal
+    judged by its own record. A known failure stops at once (9); pending
+    work waits for the deadline (the runner reports 7) or interruption
+    (130). Returns (resolved, authenticated, warnings) or a failure."""
+    from ...app.oobiing import Authenticator, Oobiery
+    db = hby.db
+    resolved = authenticated = 0
+    if oobis:
+        kwa = {} if request.version is None else {"version": _versionage(request.version)}
+        obi = Oobiery(hby=hby, diagnostic=diagnostics.append, **kwa)
+        root.extend(obi.doers)
+        while True:
+            states = [oobi_goal_state(db, url) for url in oobis]
+            if "failed" in states:
+                return _network_failure("OOBI_RESOLUTION_FAILED", [_goal_warning("oobi", states)])
+            if all(state == "resolved" for state in states):
+                break
+            yield root.tock
+        root.remove(obi.doers)
+        resolved = len(oobis)
+    if wells:
+        authn = Authenticator(hby=hby, diagnostic=diagnostics.append)
+        root.extend(authn.doers)
+        while True:
+            states = [well_known_goal_state(db, url) for url in wells]
+            if "failed" in states:
+                return _network_failure("WELL_KNOWN_AUTH_FAILED", [_goal_warning("oobi", ["resolved"] * resolved),
+                                                                   _goal_warning("well-known", states)]
+                                        if resolved else [_goal_warning("well-known", states)])
+            if all(state == "authenticated" for state in states):
+                break
+            yield root.tock
+        root.remove(authn.doers)
+        authenticated = len(wells)
+    return resolved, authenticated, ()
+
+
+def _init_run(scope, request, credential, root):
+    """The init body (a generator so the network phase can wait inside the
+    runner's one scheduler). Returns the terminal ServiceOutcome."""
+    from .planning import confirmation_token, token_matches
+    from .types import Observation
+    from ...kering import AuthError, KeriError
+    if request.temp:
+        observed = None
+        if request.aeid is not None and _selected(credential) is not None:
+            if not init_credential_verifies(request.aeid, credential, temp=True):
+                raise _Refused("KEYSTORE_AUTH_FAILED", resource_type="keystore")
+    else:
+        if select_init_stores(request.keystore.name, request.keystore.base) != request.targets:
+            raise _Refused("STALE_CONFIRMATION", resource_type="keystore")
+        observed, readers = _observe_init(scope, request, credential)
+        if request.typed and observed.reasons:
+            raise _Refused("MODE_NOT_LOCAL", reasons=",".join(observed.reasons))
+        if request.typed:
+            plan = init_plan(request, observed)
+            if request.approval == "token" and not token_matches(confirmation_token(plan), request.token):
+                raise _Refused("STALE_CONFIRMATION", argument="--confirm-token", resource_type="keystore")
+            if request.approval == "plan":
+                return ServiceOutcome(value=plan.to_dict(), failure=None, observation=_observation(INIT_STAGE))
+        try:
+            for reader in reversed(readers):
+                reader.close()
+        except Exception:  # noqa: BLE001 - a reader that did not close aborts before any writable open
+            raise _Refused("READONLY_CLOSE_FAILED", cleanup="failed") from None
+        revalidate_config(request.config, budget=scope.budget)
+    _check_budget(scope.budget)
+    try:
+        if request.temp:
+            hby, rgy, stores = _init_temp(scope, request, credential)
+        else:
+            hby, rgy, stores = _init_commit(scope, request, credential, observed)
+        encrypted = request.encryption != "none" if (request.temp or observed.state == "absent") \
+            else observed.state == "encrypted"
+        _verify_initialized(hby, rgy, encrypted=encrypted)
+    except _Refused as refused:
+        if refused.local == "unchanged":
+            refused.local = "unknown"
+        raise
+    except AuthError:
+        raise _Refused("KEYSTORE_AUTH_FAILED", local="unknown", resource_type="keystore") from None
+    except (KeriError, ValueError):
+        raise _Refused("INIT_REJECTED", local="unknown") from None
+    value = {"name": request.keystore.name, "base": request.keystore.base, "temporary": request.temp,
+             "encrypted": encrypted, "stores": stores, "resolved": 0, "authenticated": 0,
+             "paths": {"ks": hby.ks.path, "db": hby.db.path, "reg": rgy.reger.path}}
+    oobis, wells = init_goals(hby.db)
+    network = "not-started"
+    warnings = ()
+    if oobis or wells:
+        network = "complete"
+        result = yield from _await_goals(scope, request, hby, root, oobis, wells, [])
+        if isinstance(result, ServiceOutcome):
+            return result
+        value["resolved"], value["authenticated"], warnings = result
+    return ServiceOutcome(value=value, failure=None,
+                          observation=Observation(local="changed", network=network, cleanup="unknown",
+                                                  stage=INIT_STAGE, aid=None, sn=None, said=None),
+                          public_warnings=warnings)
+
+
+def init_operation(request, *, credential=None, lock_root=None):
+    """``kli init`` as one typed operation (W-58 D-INIT-FRESH-PATH, ADR-006):
+    under shared claims for a plan and exclusive claims for execution on
+    ks, db, reg and the persistent configuration file, the frozen
+    preselection is recomputed (drift: stale 5), the stores are observed
+    readonly (H-12 first), the plan and token are checked, the readers
+    close, the configuration is revalidated, and the one execution graph
+    runs, verifies its completion and then waits for the selected network
+    goals. ``credential`` is a SecretBundle (passcode, seed, salt); it is
+    never returned, logged or projected."""
+    if not isinstance(request, InitRequest):
+        raise TypeError("request must be an InitRequest")
+    access = AccessProfile(claims=init_claims(request), lock_root=lock_root)
+
+    def factory(scope):
+        from hio.base import doing
+
+        class InitDoer(doing.DoDoer):
+            """The init root: one body, extended by the network doers it owns."""
+
+            def __init__(self):
+                super().__init__(doers=[doing.doify(self.initDo)])
+
+            def initDo(self, tymth, tock=0.0, **kwa):
+                self.wind(tymth)
+                self.tock = tock
+                _ = (yield self.tock)
+                from .storage import cleanup_failed
+                try:
+                    outcome = yield from _init_run(scope, request, credential, self)
+                except _Refused as refused:
+                    cleanup = "failed" if cleanup_failed(refused) else refused.cleanup
+                    outcome = failure(refused.code, stage=INIT_STAGE, local=refused.local, cleanup=cleanup,
+                                      **refused.details)
+                scope.record(outcome)
+                return True
+
+        return [InitDoer()]
+
+    return Operation(request=request, access=access, factory=factory, finish=lambda scope: None)

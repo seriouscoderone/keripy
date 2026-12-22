@@ -816,18 +816,21 @@ def test_r8_encrypted_store_without_passcode_non_interactive_is_input_required(h
 
 
 def test_r9_init_creation_is_exempt_only_when_the_store_is_missing(heads, capsys, monkeypatch):
-    import importlib
-    init_mod = importlib.import_module("keri.cli.commands.init")
-    seen = []
-    monkeypatch.setitem(init_mod.parser._defaults, "handler", lambda args: seen.append(args) or [])
-    from keri.app import directing
-    monkeypatch.setattr(directing, "runController", lambda doers, expire=0.0: None)
-    assert kli.main(["init", "--name", "fresh", "--nopasscode"]) == 0 and len(seen) == 1
+    """W-60: init runs its upgraded typed path. A missing store is created; a selected passcode against an
+    existing unencrypted store is PASSPHRASE_NOT_APPLICABLE before any writable open (H-12)."""
+    os.makedirs(heads[0], exist_ok=True)              # an installed store root: exact targets need their head
+    assert kli.main(["init", "--name", "fresh", "--nopasscode"]) == 0
+    assert os.path.isfile(os.path.join(heads[0], "keri", "ks", "fresh", "data.mdb"))
     make_store("plain2")
+    data = os.path.join(heads[0], "keri", "ks", "plain2", "data.mdb")
+    before = open(data, "rb").read()
     monkeypatch.setenv("KLI_KEYSTORE_PASSCODE", PASSCODE)
+    capsys.readouterr()
     assert kli.main(["init", "--name", "plain2"]) == 2
     _, errtxt = capsys.readouterr()
-    assert "PASSPHRASE_NOT_APPLICABLE" in errtxt and len(seen) == 1
+    assert "PASSPHRASE_NOT_APPLICABLE" in errtxt and PASSCODE not in errtxt
+    assert open(data, "rb").read() == before
+    assert not os.path.exists(os.path.join(heads[0], "keri", "reg", "plain2"))
 
 
 def test_r10_held_lease_is_keystore_busy_within_lock_timeout(heads, capsys, monkeypatch):
@@ -2109,10 +2112,7 @@ def test_a24_non_interactive_flag_refuses_every_prompt_even_on_a_terminal(monkey
 
 
 def test_a24b_missing_store_init_without_a_passcode_source_is_input_required_before_hio(heads, capsys, monkeypatch):
-    import importlib
-    mod = importlib.import_module("keri.cli.commands.init")
-    log = []
-    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    log = _init_execution_log(heads, monkeypatch)
     seen = _capture_error(monkeypatch)
     assert kli.main(["init", "--name", "g16a"]) == 8 and log == []          # stdin is not a tty here
     assert seen[-1].code == "INPUT_REQUIRED"
@@ -2135,19 +2135,39 @@ def test_a24c_nopasscode_with_a_selected_passcode_source_conflicts_before_effect
 
 # ---- W-17 G16 / advisor #1192: init seed/aeid combinations are refused before Habery writes a store ----
 
-def _init_refused(heads, monkeypatch, argv, env=None):
-    import importlib
-    mod = importlib.import_module("keri.cli.commands.init")
+def _init_execution_log(heads, monkeypatch):
+    """W-60: init runs its upgraded typed path; the log records each typed operation that starts. An
+    installed primary store root is present (exact targets need their head)."""
+    from keri.cli.services import runtime as sruntime
+    os.makedirs(heads[0], exist_ok=True)
     log = []
-    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append("ran") or [])
+    real = sruntime.execute
+
+    def spy(operation, **kwa):
+        log.append("ran")
+        return real(operation, **kwa)
+    monkeypatch.setattr(sruntime, "execute", spy)
+    return log
+
+
+def _init_refused(heads, monkeypatch, argv, env=None):
+    log = _init_execution_log(heads, monkeypatch)
     for key, value in (env or {}).items():
         monkeypatch.setenv(key, value)
     seen = _capture_error(monkeypatch)
     code = kli.main(argv)
     name = argv[argv.index("--name") + 1]
-    created = os.path.exists(os.path.join(heads[0], "keri", "ks", name)) or \
-        os.path.exists(os.path.join(heads[0], "keri", "db", name))
+    created = any(os.path.exists(os.path.join(heads[0], "keri", role, name)) for role in ("ks", "db", "reg"))
     return code, log, seen[-1] if seen else None, created
+
+
+def _seed_pair(raw=b"0123456789abcdef", passcode=None):
+    """A real matched (seed, aeid): from raw salt material, or Habery's derivation of a passcode."""
+    from keri.core.coring import MtrDex
+    from keri.core.signing import Salter
+    salter = Salter(qb64=MtrDex.Salt_128 + "A" + passcode[:21]) if passcode else Salter(raw=raw)
+    signer = salter.signer(transferable=False, tier=None, temp=False)
+    return signer.qb64, signer.verfer.qb64
 
 
 SEED = "A" + "B" * 43
@@ -2170,11 +2190,19 @@ def test_a25_init_seed_and_aeid_conflicts_are_refused_before_creation(heads, cap
 
 def test_a25b_seed_with_aeid_is_a_complete_credential_and_needs_no_passcode(heads, capsys, monkeypatch):
     import importlib
+    from keri.cli.services import storage
     mod = importlib.import_module("keri.cli.commands.init")
-    log = []
-    monkeypatch.setitem(mod.parser._defaults, "handler", lambda args: log.append((args.seed, args.aeid, args.bran)) or [])
-    assert kli.main(["init", "--name", "g16s5", "--aeid", AEID, "--seed", SEED, "--non-interactive"]) == 0
-    assert log == [(SEED, AEID, None)]
+    monkeypatch.setattr(mod, "_read_hidden", lambda *a, **k: (_ for _ in ()).throw(AssertionError("prompted")))
+    seed, aeid = _seed_pair()
+    code, log, err, created = _init_refused(heads, monkeypatch, ["init", "--name", "g16s5", "--aeid", aeid,
+                                                                 "--seed", seed, "--non-interactive"])
+    assert code == 0 and log == ["ran"] and created and err is None
+    assert storage.read_aeid("g16s5") == aeid
+    other, _ = _seed_pair(raw=b"fedcba9876543210")                  # well-formed, does not match the aeid
+    code, log, err, created = _init_refused(heads, monkeypatch, ["init", "--name", "g16s5b", "--aeid", aeid,
+                                                                 "--seed", other, "--non-interactive"])
+    assert code == 4 and err.code == "KEYSTORE_AUTH_FAILED" and not created
+    assert seed not in capsys.readouterr().err
 
 
 # ---- W-17 G07 (legacy runner): nested deeds and nested pure-close owners ----
@@ -2218,14 +2246,26 @@ def test_a26b_legacy_never_entered_nested_pure_close_owners_are_closed():
 
 
 def test_a25c_seed_credential_is_refused_on_an_existing_store_before_habery(heads, capsys, monkeypatch):
-    """Advisor #1206 (W-18/Q1 addendum): H-12 refuses any credential against an existing store, a seed
-    included; a matching pair would otherwise pin the aeid through Habery."""
+    """Advisor #1206 (W-18/Q1 addendum): H-12 refuses any credential against an existing unencrypted store, a
+    seed included, before any writable open; against an encrypted store a real seed is verified against the
+    stored aeid (architect #1227): a match opens it, a mismatch is 4."""
+    seed, aeid = _seed_pair()
     make_store("g16s6")                      # unencrypted: no aeid to verify against, refuse (advisor #1206)
+    data = os.path.join(heads[0], "keri", "ks", "g16s6", "data.mdb")
+    before = open(data, "rb").read()
     code, log, err, _ = _init_refused(heads, monkeypatch,
-                                      ["init", "--name", "g16s6", "--aeid", AEID, "--seed", SEED, "--non-interactive"])
-    assert code == 2 and log == [] and err.code == "PASSPHRASE_NOT_APPLICABLE" and err.argument == "--seed"
-    assert SEED not in capsys.readouterr().err
-    make_store("g16s7", bran=PASSCODE)       # encrypted: the seed reaches Habery, which verifies it (architect #1227)
+                                      ["init", "--name", "g16s6", "--aeid", aeid, "--seed", seed, "--non-interactive"])
+    assert code == 2 and err.code == "PASSPHRASE_NOT_APPLICABLE" and err.argument == "--seed"
+    assert open(data, "rb").read() == before and not os.path.exists(os.path.join(heads[0], "keri", "reg", "g16s6"))
+    assert seed not in capsys.readouterr().err
+    make_store("g16s7", bran=PASSCODE)       # encrypted: the seed is verified against the stored aeid
+    stored_seed, stored_aeid = _seed_pair(passcode=PASSCODE)
     code, log, err, _ = _init_refused(heads, monkeypatch,
-                                      ["init", "--name", "g16s7", "--aeid", AEID, "--seed", SEED, "--non-interactive"])
-    assert code == 0 and log == ["ran"]
+                                      ["init", "--name", "g16s7", "--aeid", aeid, "--seed", seed, "--non-interactive"])
+    assert code == 4 and err.code == "KEYSTORE_AUTH_FAILED"
+    assert not os.path.exists(os.path.join(heads[0], "keri", "reg", "g16s7"))
+    code, log, err, _ = _init_refused(heads, monkeypatch, ["init", "--name", "g16s7", "--aeid", stored_aeid,
+                                                           "--seed", stored_seed, "--non-interactive"])
+    assert code == 0 and log == ["ran"] and err is None
+    assert os.path.isfile(os.path.join(heads[0], "keri", "reg", "g16s7", "data.mdb"))
+    assert stored_seed not in capsys.readouterr().err
