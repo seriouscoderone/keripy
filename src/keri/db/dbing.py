@@ -3186,29 +3186,40 @@ class LMDBer(filing.Filer):
         before insertion. Uses a python set for the duplicate inclusion test.
         Set inclusion scales with O(1) whereas list inclusion scales with O(n).
 
+        The duplicate check and the append happen in one write transaction.
+        The set holds the unprefixed values already stored at exactly
+        onKey(key, on, sep=sep), no other ordinal or prefix, and grows with
+        each value inserted, so a value repeated within vals is added once.
+        New values are appended in the order given, starting one past the
+        highest stored proem (zero when the key is empty). Stored values,
+        including gaps and old duplicates, are left as they are. The proem is
+        always 32 hex digits and a period, whatever sep is.
+
         Parameters:
-            db: opened named sub db with dupsort=False
+            db: opened named sub db with dupsort=True
             key: bytes of key within sub db's keyspace
             on (int): ordinal number at which to add
             vals: list of bytes of values to be written
             sep (bytes): separator character for split"""
 
         result = False
-        dups = set(self.getOnIoDupVals(db, key))  #get preexisting dups if any
         with self.env.begin(db=db, write=True, buffers=True) as txn:
             idx = 0
+            seen = set()  # unprefixed vals already at onkey, then those added
             cursor = txn.cursor()
             onkey = onKey(key, on, sep=sep)
             try:
-                if cursor.set_key(onkey): # move to key if any
-                    if cursor.last_dup(): # move to last dup
-                        idx = 1 + int(bytes(cursor.value()[:32]), 16)  # get last index as int
+                if cursor.set_key(onkey): # move to first dup at key if any
+                    for cval in cursor.iternext_dup():  # dups at onkey only
+                        seen.add(bytes(cval[33:]))  # slice off io proem
+                        idx = 1 + int(bytes(cval[:32]), 16)  # last is highest
             except lmdb.BadValsizeError as ex:
                 raise KeyError(f"Key: `{onkey}` is either empty, too big (for lmdb),"
                                " or wrong DUPFIXED size. ref) lmdb.BadValsizeError")
 
             for val in vals:
-                if val not in dups:
+                if bytes(val) not in seen:
+                    seen.add(bytes(val))
                     val = (b'%032x.' % (idx)) +  val  # prepend ordering proem
                     txn.put(onkey, val, dupdata=True)
                     idx += 1

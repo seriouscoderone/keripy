@@ -1432,6 +1432,168 @@ def test_w59_f67_a_decision_removes_only_its_own_digest(monkeypatch, queue, bran
 
 
 
+# ---------------------------------------------------------------------------
+# H-24 / F-71 (W-64): an escrowed sn=1 TEL event stays one row across retry
+# passes and redeliveries, then drains on its prerequisite (W-63 Part 1,
+# F-72 fixtures). Separate issuer and validator Haberies; the validator
+# learns the issuer's KEL only from its signed replay.
+# ---------------------------------------------------------------------------
+
+H24_VC = {"T1": "EBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "T2": "ECCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+          "T3": "EDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD", "T4": "EFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}
+
+
+class H24World:
+    """An issuer with a registry whose vcp the validator has accepted."""
+
+    def __init__(self, issuer_hby, validator_hby, reger):
+        from keri.core import eventing as kev
+        self.hab = issuer_hby.makeHab(name="issuer", transferable=True)
+        self.kvy = kev.Kevery(db=validator_hby.db, lax=False, local=False)
+        self.reger = reger
+        self.tvy = Tevery(reger=reger, db=validator_hby.db, local=False)
+        self.vcp = incept(self.hab.pre, baks=[], toad=0, cnfg=[TraitDex.NoBackers], version=Vrsn_1_0)
+        couple = self.anchor(self.vcp)
+        self.feed()
+        self.tvy.processEvent(serder=self.vcp, seqner=couple[0], saider=couple[1])
+        assert self.reger.tevers[self.vcp.pre].sn == 0
+
+    def anchor(self, serder):
+        """Seal ``serder`` in a new issuer interaction; its (Seqner, Diger)."""
+        self.hab.interact(data=[dict(i=serder.pre, s=serder.snh, d=serder.said)])
+        kever = self.hab.kever
+        return Seqner(sn=kever.sn), Diger(qb64=kever.serder.said)
+
+    def feed(self):
+        from keri.core import parsing
+        parsing.Parser().parse(ims=bytearray(self.hab.replay()), kvy=self.kvy)
+
+    def iss_rev(self, tag):
+        iss = issue(vcdig=H24_VC[tag], regk=self.vcp.pre, version=Vrsn_1_0, dt="2026-01-01T00:00:00.000000+00:00")
+        rev = revoke(vcdig=H24_VC[tag], regk=self.vcp.pre, dig=iss.said, version=Vrsn_1_0,
+                     dt="2026-01-02T00:00:00.000000+00:00")
+        return iss, rev
+
+    def accept(self, serder, couple):
+        self.tvy.processEvent(serder=serder, seqner=couple[0], saider=couple[1])
+
+    def rows(self, sub, serder):
+        """Physical escrow rows for this event: prefix, sn and digest."""
+        return sum(1 for pre, on, said in w59_queue(sub)
+                   if (pre, on, said) == (serder.pre, serder.sn, serder.said))
+
+    def accepted(self, serder):
+        return [said for on, said in w59_tels(self.reger, serder.pre) if on == serder.sn]
+
+
+@contextmanager
+def h24_world():
+    from keri.app import habbing
+    from keri.core.signing import Salter
+    from keri.vdr.eventing import Reger
+    with habbing.openHby(name="h24iss", temp=True, salt=Salter(raw=b"h24-issuer-salt0").qb64) as issuer, \
+            habbing.openHby(name="h24val", temp=True, salt=Salter(raw=b"h24-validr-salt0").qb64) as validator:
+        reger = Reger(name="h24val", temp=True)
+        try:
+            yield H24World(issuer, validator, reger)
+        finally:
+            reger.close(clear=True)
+
+
+def h24_retry(world, sub, serder, sweep, redeliver, pending):
+    """Rows after the escrow, after each of four passes and after each of two
+    unchanged redeliveries; the event is never accepted meanwhile."""
+    counts = [world.rows(sub, serder)]
+    for _ in range(4):
+        sweep()
+        counts.append(world.rows(sub, serder))
+        assert world.accepted(serder) == []
+    for _ in range(2):
+        with pytest.raises(pending):
+            redeliver()
+        counts.append(world.rows(sub, serder))
+        assert world.accepted(serder) == []
+    return counts
+
+
+def h24_drained(world, sub, serder, sweep):
+    assert world.rows(sub, serder) == 0 and world.accepted(serder) == [serder.said]
+    sweep()                                                     # stable on another pass
+    assert world.rows(sub, serder) == 0 and world.accepted(serder) == [serder.said]
+
+
+def test_h24_t1_oots_missing_predecessor_stays_one_row_then_drains():
+    with h24_world() as w:
+        iss, rev = w.iss_rev("T1")
+        ci, cr = w.anchor(iss), w.anchor(rev)
+        w.feed()                                               # the sealing KEL first
+        with pytest.raises(OutOfOrderError):
+            w.accept(rev, cr)
+        counts = h24_retry(w, w.reger.oots, rev, w.tvy.processEscrowOutOfOrders, lambda: w.accept(rev, cr),
+                           OutOfOrderError)
+        assert counts == [1] * 7, counts
+        w.accept(iss, ci)                                      # the withheld issuance
+        w.tvy.processEscrowOutOfOrders()
+        h24_drained(w, w.reger.oots, rev, w.tvy.processEscrowOutOfOrders)
+
+
+def test_h24_t2_taes_pending_kel_stays_one_row_then_drains():
+    with h24_world() as w:
+        iss, rev = w.iss_rev("T2")
+        ci = w.anchor(iss)
+        w.feed()
+        w.accept(iss, ci)
+        assert w.accepted(iss) == [iss.said]
+        cr = w.anchor(rev)                                     # the correct couple; its interaction withheld
+        with pytest.raises(MissingAnchorError):
+            w.accept(rev, cr)
+        counts = h24_retry(w, w.reger.taes, rev, w.tvy.processEscrowAnchorless, lambda: w.accept(rev, cr),
+                           MissingAnchorError)
+        assert counts == [1] * 7, counts
+        w.feed()
+        w.tvy.processEscrowAnchorless()
+        h24_drained(w, w.reger.taes, rev, w.tvy.processEscrowAnchorless)
+
+
+def test_h24_t3_taes_non_sealing_couple_stays_one_row_then_drains_by_redelivery():
+    with h24_world() as w:
+        iss, rev = w.iss_rev("T3")
+        bad = w.anchor(iss)
+        w.feed()
+        w.accept(iss, bad)
+        assert w.accepted(iss) == [iss.said]
+        with pytest.raises(MissingAnchorError):
+            w.accept(rev, bad)                                 # names a real event that seals iss
+        counts = h24_retry(w, w.reger.taes, rev, w.tvy.processEscrowAnchorless, lambda: w.accept(rev, bad),
+                           MissingAnchorError)
+        assert counts == [1] * 7, counts
+        good = w.anchor(rev)
+        w.feed()
+        w.accept(rev, good)                                    # redelivered with the correct couple
+        assert w.accepted(rev) == [rev.said]
+        stored = w.reger.ancs.get(keys=dgKey(rev.pre, rev.said))
+        assert (stored[0].num, stored[1].qb64) == (bad[0].sn, bad[1].qb64)   # original couple unchanged
+        assert w.rows(w.reger.taes, rev) == 1
+        w.tvy.processEscrowAnchorless()                        # removes the stale row
+        h24_drained(w, w.reger.taes, rev, w.tvy.processEscrowAnchorless)
+
+
+def test_h24_t4_taes_missing_couple_is_retained_and_redeliveries_do_not_grow_it():
+    with h24_world() as w:
+        iss, rev = w.iss_rev("T4")
+        ci = w.anchor(iss)
+        w.feed()
+        w.accept(iss, ci)
+        assert w.accepted(iss) == [iss.said]
+        with pytest.raises(MissingAnchorError):
+            w.tvy.processEvent(serder=rev)                     # no couple at all
+        assert w.reger.ancs.get(keys=dgKey(rev.pre, rev.said)) is None
+        counts = h24_retry(w, w.reger.taes, rev, w.tvy.processEscrowAnchorless,
+                           lambda: w.tvy.processEvent(serder=rev), MissingAnchorError)
+        assert counts == [1] * 7, counts                       # F-66 retention, and no growth
+        assert w.reger.ancs.get(keys=dgKey(rev.pre, rev.said)) is None
+
+
 if __name__ == "__main__":
     #test_tever_escrow()
     #test_tevery_process_escrow()

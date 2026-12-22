@@ -2209,6 +2209,118 @@ def test_lmdber():
     """ End Test """
 
 
+# ---------------------------------------------------------------------------
+# H-24 / F-71 (W-64): putOnIoDupVals dedups at its own on-key in one writer
+# ---------------------------------------------------------------------------
+
+def h24_raw(dber, db, key, on, sep=b'.'):
+    """Every stored value at exactly onKey(key, on, sep), proem included."""
+    onkey = onKey(key, on, sep=sep)
+    with dber.env.begin(db=db, write=False) as txn:
+        cursor = txn.cursor()
+        if not cursor.set_key(onkey):
+            return []
+        return [bytes(v) for v in cursor.iternext_dup()]
+
+
+def h24_vals(dber, db, key, on, sep=b'.'):
+    return [bytes(v) for v in dber.getOnIoDupVals(db, key, on=on, sep=sep)]
+
+
+@pytest.mark.parametrize("sep", [b'.', b'|'], ids=["period", "custom"])
+def test_h24_put_on_io_dup_vals_dedups_at_each_on_key_and_batch(sep):
+    """Each ordinal dedups against its own composite key and within the
+    batch; replays and empty inputs add nothing; another prefix and the other
+    ordinals are independent; the proem keeps 32 hex digits and a period."""
+    A, B, C = b"alpha", b"bravo", b"charlie"
+    with openLMDB(name="h24") as dber:
+        db = dber.env.open_db(key=b'h24.', dupsort=True)
+        pre, other = b"Epre", b"Eoth"
+        for on in (0, 1, 2):
+            assert dber.putOnIoDupVals(db, pre, on=on, vals=[A, A, B], sep=sep) is True
+            assert dber.putOnIoDupVals(db, pre, on=on, vals=[B, C, C, A], sep=sep) is True
+        for on in (0, 1, 2):
+            assert h24_vals(dber, db, pre, on, sep) == [A, B, C], on
+            assert h24_raw(dber, db, pre, on, sep) == [b'%032x.' % i + v for i, v in enumerate((A, B, C))]
+            assert dber.putOnIoDupVals(db, pre, on=on, vals=[C, B, A, A], sep=sep) is False   # replay
+            assert dber.putOnIoDupVals(db, pre, on=on, vals=[], sep=sep) is False             # empty
+            assert h24_vals(dber, db, pre, on, sep) == [A, B, C]
+        assert h24_vals(dber, db, other, 1, sep) == []
+        assert dber.putOnIoDupVals(db, other, on=1, vals=[A], sep=sep) is True                # other prefix
+        assert h24_vals(dber, db, other, 1, sep) == [A] and h24_vals(dber, db, pre, 1, sep) == [A, B, C]
+
+
+def test_h24_ordinal_zero_does_not_suppress_ordinal_one():
+    """On the parent the pre-read always looked at ordinal zero, so a value
+    stored there suppressed the same value at ordinal one (cross-key
+    suppression)."""
+    A = b"EsaidOfAnEscrowedEvent"
+    with openLMDB(name="h24x") as dber:
+        db = dber.env.open_db(key=b'h24x.', dupsort=True)
+        assert dber.putOnIoDupVals(db, b"Ezero", on=0, vals=[A]) is True
+        assert dber.putOnIoDupVals(db, b"Ezero", on=1, vals=[A]) is True              # not suppressed
+        assert h24_vals(dber, db, b"Ezero", 1) == [A] and h24_vals(dber, db, b"Ezero", 0) == [A]
+
+
+def test_h24_retries_at_ordinal_one_do_not_grow():
+    """On the parent an empty ordinal zero let ordinal one gain a row on every
+    retry of the same value (duplicate growth)."""
+    A = b"EsaidOfAnEscrowedEvent"
+    with openLMDB(name="h24r") as dber:
+        db = dber.env.open_db(key=b'h24r.', dupsort=True)
+        assert dber.putOnIoDupVals(db, b"Egrow", on=1, vals=[A]) is True
+        for _ in range(4):                                                            # retries
+            assert dber.putOnIoDupVals(db, b"Egrow", on=1, vals=[A]) is False
+        assert h24_raw(dber, db, b"Egrow", 1) == [b'%032x.' % 0 + A]                  # one row
+
+
+def test_h24_gaps_old_duplicates_and_siblings_are_preserved():
+    """Deleting a middle sibling does not recycle its index; two old copies
+    of one payload under distinct proems stay byte-for-byte, and a replay
+    adds nothing and deletes neither."""
+    A, B, C, D, X = b"a", b"b", b"c", b"d", b"x"
+    with openLMDB(name="h24g") as dber:
+        db = dber.env.open_db(key=b'h24g.', dupsort=True)
+        assert dber.putOnIoDupVals(db, b"Epre", on=3, vals=[A, B, C]) is True
+        assert dber.delOnIoDupVal(db, b"Epre", on=3, val=B) is True
+        assert dber.putOnIoDupVals(db, b"Epre", on=3, vals=[D, A]) is True
+        assert h24_raw(dber, db, b"Epre", 3) == [b'%032x.' % 0 + A, b'%032x.' % 2 + C, b'%032x.' % 3 + D]
+        onkey = onKey(b"Eold", 1)
+        with dber.env.begin(db=db, write=True) as txn:                                # legacy state
+            txn.put(onkey, b'%032x.' % 0 + X, dupdata=True)
+            txn.put(onkey, b'%032x.' % 5 + X, dupdata=True)
+        before = h24_raw(dber, db, b"Eold", 1)
+        assert dber.putOnIoDupVals(db, b"Eold", on=1, vals=[X]) is False
+        assert h24_raw(dber, db, b"Eold", 1) == before
+        assert dber.putOnIoDupVals(db, b"Eold", on=1, vals=[X, A]) is True             # appended after 5
+        assert h24_raw(dber, db, b"Eold", 1) == before + [b'%032x.' % 6 + A]
+
+
+def test_h24_the_read_and_the_append_share_one_writer_transaction():
+    """The existing duplicates are read inside the same write transaction
+    that appends (#3231): exactly one transaction, a writer."""
+    with openLMDB(name="h24t") as dber:
+        db = dber.env.open_db(key=b'h24t.', dupsort=True)
+        assert dber.putOnIoDupVals(db, b"Epre", on=1, vals=[b"a"]) is True
+        env, calls = dber.env, []
+
+        class Recording:
+            def __getattr__(self, name):
+                return getattr(env, name)
+
+            def begin(self, *a, **kw):
+                calls.append(kw.get("write", False))
+                return env.begin(*a, **kw)
+
+        dber.env = Recording()
+        try:
+            assert dber.putOnIoDupVals(db, b"Epre", on=1, vals=[b"a", b"b"]) is True
+        finally:
+            dber.env = env
+        assert calls == [True]
+        assert h24_vals(dber, db, b"Epre", 1) == [b"a", b"b"]
+
+
 if __name__ == "__main__":
     test_key_funcs()
     test_suffix()

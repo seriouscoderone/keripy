@@ -1089,7 +1089,7 @@ def test_baser():
 
         # edge case: add different types of vals
         assert db.pses.put(keys=key, vals=[b'a','a']) == True
-        assert db.pses.get(keys=key) == ['a', 'a'] # both value added because _ser produces different bytes
+        assert db.pses.get(keys=key) == ['a'] # 'a' and b'a' serialize to the same bytes, so the second is a duplicate (H-24)
 
         assert db.pses.rem(keys=key) == True
         assert db.pses.get(keys=key) == []
@@ -1166,7 +1166,7 @@ def test_baser():
 
         # edge case: pin with mixed types
         assert db.pses.pin(keys=key, vals=[b'A', 'A', memoryview(b'A')]) == True
-        assert db.pses.get(keys=key) == ['A', 'A', 'A']
+        assert db.pses.get(keys=key) == ['A']  # b'A', 'A' and memoryview(b'A') serialize to the same bytes (H-24)
 
         # cleanup
         assert db.pses.rem(keys=key) == True
@@ -1513,7 +1513,7 @@ def test_baser():
 
         # edge case: add different types of vals
         assert db.ooes.put(key,vals=[b'a','a']) == True
-        assert db.ooes.get(keys=key) == ['a', 'a'] # both value added because _ser produces different bytes
+        assert db.ooes.get(keys=key) == ['a'] # 'a' and b'a' serialize to the same bytes, so the second is a duplicate (H-24)
 
         assert db.ooes.rem(key) == True
         assert db.ooes.get(keys=key) == []
@@ -1584,7 +1584,7 @@ def test_baser():
 
         # edge case: pin with mixed types
         assert db.ooes.pin(keys=key, vals=[b'A', 'A', memoryview(b'A')]) == True
-        assert db.ooes.get(keys=key) == ['A', 'A', 'A']
+        assert db.ooes.get(keys=key) == ['A']  # b'A', 'A' and memoryview(b'A') serialize to the same bytes (H-24)
 
         # cleanup
         assert db.ooes.rem(key) == True
