@@ -34,7 +34,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["store", "aid", "sn", "said", "public_state_digest", "exists"],
       "properties": {
-        "store": {"enum": ["keeper", "kel", "tel", "contacts", "escrow"]},
+        "store": {"enum": ["keeper", "kel", "tel", "contacts", "escrow", "contact", "baser-escrows", "notices", "schema"]},
         "aid": {"$ref": "#/$defs/identifier"},
         "sn": {"type": ["integer", "null"], "minimum": 0},
         "said": {"$ref": "#/$defs/identifier"},

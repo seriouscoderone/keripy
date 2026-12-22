@@ -12,11 +12,15 @@ import pytest
 
 # Frozen contract bytes at keripy-wt-arch 22abf8471ecda2bc6dc2de41c6aed933263cb374
 # (docs/decisions/contracts/). The documentation checkout is not needed here.
+# preview-v1 was re-pinned by W-65 under the approved W-63 Part 2 contract
+# (keripy-wt-arch 4f71fc8462009f5e8cbbffe7ac66d7395082d0da): its anchor store
+# enum gained contact, baser-escrows, notices and schema, additively. Its
+# docs/decisions/contracts copy in this tree is byte-identical.
 FROZEN_SCHEMA_SHA256 = {
     "envelope-v1.schema.json": "80b463bbdb73e786860c95146648be8d35eb3f5e5a617ea4cd654f62ae047934",
     "command-v1.schema.json": "80aec75f6173cdb387d58f21befdc22f023e9d78d5e6a869be70b6cada44af40",
     "capabilities-v1.schema.json": "4cf10c3247a94c837b1bb2ebb79e36f0de49b7d5ebca19c3effcbf447ede2741",
-    "preview-v1.schema.json": "3c4295705ceaba0e42be09171b5df471261c67347a7c48f6cdd5d3a6185fd07e",
+    "preview-v1.schema.json": "becf030bba3ca5debd293181b91d09f052d29be883a4a954b98e9e6fb00c6f08",
 }
 
 
