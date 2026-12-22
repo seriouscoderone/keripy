@@ -1,0 +1,468 @@
+# -*- encoding: utf-8 -*-
+"""
+tests.cli.services.test_node_planning module
+
+W-73 · ADR-011 Step (b) Part A (P6-ADR011-step-b.md at 697fa225): the pure
+immutable NodeAddress, the lexical NodePlan and the prospective WRITE claim
+order. Every input is an imaginary absolute path; nothing here creates,
+queries or opens a node file. T6 tripwires deny filesystem, process, clock,
+random, signal, lock and store entry points and each is shown to fire on a
+harmless synthetic call before it guards a plan.
+"""
+import contextlib
+import dataclasses
+import fcntl
+import json
+import logging
+import os
+import posixpath
+import random
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+
+import pytest
+
+from keri.cli.services import node_planning as np_
+from keri.cli.services.locking import lock_identity
+from keri.cli.services.types import AccessMode, ResourceClaim
+
+SENTINEL = "zzSentinelW73"
+ROOT = "/virtual/" + SENTINEL
+
+
+def addr(**over):
+    fields = dict(head_dir=ROOT, name="witness", base="", alias="east", http_port=5631, tcp_port=5632)
+    fields.update(over)
+    return np_.NodeAddress(**fields)
+
+
+# ---------------------------------------------------------------------------
+# T6 / T4 tripwires: deny effects, prove each fires on a harmless call
+# ---------------------------------------------------------------------------
+
+class Tripped(Exception):
+    """A denied entry point was reached."""
+
+
+_ARMED = [False]
+_AUDIT_DENY = ("open", "os.", "fcntl.", "shutil.", "subprocess.", "socket.", "signal.", "import", "glob.",
+               "tempfile.", "pathlib.", "ctypes.", "time.sleep")
+
+
+def _audit(event, args):
+    if _ARMED[0] and event.startswith(_AUDIT_DENY):
+        raise Tripped(event)
+
+
+sys.addaudithook(_audit)   # inert unless a deny() block is active
+
+
+class _DeniedEnv(dict):
+    def _trip(self, *a, **k):
+        raise Tripped("environ")
+    __getitem__ = get = __contains__ = __iter__ = __len__ = keys = items = values = copy = _trip
+
+
+def _trip(name):
+    def raiser(*a, **k):
+        raise Tripped(name)
+    return raiser
+
+
+DENIED = [
+    (os, "stat"), (os, "lstat"), (os, "fstat"), (os, "open"), (os, "mkdir"), (os, "makedirs"),
+    (os, "getcwd"), (os, "getpid"), (os, "getppid"), (os, "kill"), (os, "listdir"), (os, "scandir"),
+    (os, "access"), (os, "readlink"), (os, "urandom"), (os, "getenv"), (os, "replace"), (os, "rename"),
+    (os, "remove"), (os, "unlink"), (os, "chmod"), (os, "getuid"), (os, "geteuid"),
+    (os.path, "exists"), (os.path, "isdir"), (os.path, "isfile"), (os.path, "realpath"),
+    (os.path, "expanduser"), (os.path, "expandvars"), (os.path, "abspath"), (os.path, "samefile"),
+    (posixpath, "exists"), (posixpath, "realpath"), (posixpath, "expanduser"), (posixpath, "abspath"),
+    (posixpath, "expandvars"), (posixpath, "isdir"), (posixpath, "lexists"),
+    (fcntl, "flock"), (fcntl, "lockf"), (fcntl, "fcntl"),
+    (time, "time"), (time, "monotonic"), (time, "perf_counter"), (time, "time_ns"), (time, "sleep"),
+    (time, "monotonic_ns"), (random, "random"), (random, "randint"), (random, "getrandbits"),
+    (signal, "signal"), (signal, "getsignal"), (signal, "alarm"), (signal, "setitimer"),
+    (logging.Logger, "_log"), (logging, "getLogger"),
+]
+
+STORE_ENTRY_POINTS = [
+    ("keri.db.dbing", "LMDBer", "__init__"), ("keri.db.dbing", "LMDBer", "exactPath"),
+    ("keri.db.basing", "Baser", "__init__"), ("keri.app.keeping", "Keeper", "__init__"),
+    ("keri.app.configing", "Configer", "__init__"), ("keri.vdr.eventing", "Reger", "__init__"),
+    ("keri.app.storing", "Mailboxer", "__init__"), ("keri.app.notifying", "Noter", "__init__"),
+    ("keri.cli.services.locking", "Lease", "__init__"),
+]
+
+
+@contextlib.contextmanager
+def deny(monkeypatch):
+    """Deny effects for the duration of the block. Imports happen before arming."""
+    import importlib
+    stores = [(getattr(importlib.import_module(mod), cls), cls, attr) for mod, cls, attr in STORE_ENTRY_POINTS]
+    try:
+        for klass, cls, attr in stores:
+            monkeypatch.setattr(klass, attr, _trip(f"{cls}.{attr}"))
+        for module, name in DENIED:
+            monkeypatch.setattr(module, name, _trip(f"{getattr(module, '__name__', module)}.{name}"))
+        monkeypatch.setattr(os, "environ", _DeniedEnv())
+        _ARMED[0] = True
+        yield
+    finally:
+        _ARMED[0] = False
+        monkeypatch.undo()
+
+
+def test_t6_every_tripwire_fires_on_a_harmless_synthetic_call(monkeypatch):
+    """Positive controls: each denial raises before doing anything."""
+    probes = [
+        lambda: os.stat("/"), lambda: os.lstat("/"), lambda: os.getcwd(), lambda: os.getpid(),
+        lambda: os.path.exists("/"), lambda: os.path.realpath("/"), lambda: os.path.expanduser("~"),
+        lambda: posixpath.realpath("/"), lambda: os.path.abspath("x"),
+        lambda: fcntl.flock(0, fcntl.LOCK_SH), lambda: time.time(), lambda: time.monotonic(),
+        lambda: random.random(), lambda: signal.getsignal(signal.SIGINT), lambda: os.environ.get("HOME"),
+        lambda: logging.getLogger("x"), lambda: logging.Logger("x").warning("x"),
+        lambda: open("/dev/null"), lambda: __import__("io").open("/dev/null"),
+        lambda: os.listdir("/"), lambda: os.mkdir("/nonexistent-w73-never"),
+        lambda: __import__("keri.db.basing", fromlist=["Baser"]).Baser(),
+        lambda: __import__("keri.app.keeping", fromlist=["Keeper"]).Keeper(),
+        lambda: __import__("keri.app.configing", fromlist=["Configer"]).Configer(),
+        lambda: __import__("keri.vdr.eventing", fromlist=["Reger"]).Reger(),
+        lambda: __import__("keri.app.storing", fromlist=["Mailboxer"]).Mailboxer(),
+        lambda: __import__("keri.db.dbing", fromlist=["LMDBer"]).LMDBer.exactPath("/a", "", "b"),
+    ]
+    with deny(monkeypatch):
+        for i, probe in enumerate(probes):
+            with pytest.raises(Tripped):
+                probe()
+            assert _ARMED[0], i
+    assert not _ARMED[0] and os.environ.get("HOME") is not None     # undone afterwards
+
+
+def test_t6_t4_valid_and_invalid_plans_reach_no_denied_entry_point(monkeypatch):
+    expected = np_.plan(addr())                          # computed before arming
+    with deny(monkeypatch):
+        for _ in range(3):
+            assert np_.plan(addr()) == expected
+            with pytest.raises(ValueError):
+                addr(head_dir="/virtual/../east")
+            with pytest.raises(TypeError):
+                addr(http_port=True)
+            with pytest.raises(TypeError):
+                np_.plan(dict(head_dir=ROOT))
+    assert np_.plan(addr()) == expected
+
+
+# ---------------------------------------------------------------------------
+# T2: lexical layout
+# ---------------------------------------------------------------------------
+
+def test_t2_five_exact_targets_with_empty_base_omitted():
+    p = np_.plan(addr(head_dir="/srv/nodes/east", name="witness", base="", alias="east"))
+    assert p.targets == (
+        ("ks", "/srv/nodes/east/keri/ks/witness"),
+        ("db", "/srv/nodes/east/keri/db/witness"),
+        ("cf", "/srv/nodes/east/keri/cf/witness.json"),
+        ("reg", "/srv/nodes/east/keri/reg/east"),
+        ("mbx", "/srv/nodes/east/keri/mbx/east"),
+    )
+    assert p.run_dir == "/srv/nodes/east/run"
+    assert p.node_lock == "/srv/nodes/east/run/node.lock"
+
+
+def test_t2_nonempty_base_and_distinct_alias_and_name():
+    p = np_.plan(addr(head_dir="/srv/n", name="wit-1", base="prod_2", alias="East.A"))
+    assert p.targets == (
+        ("ks", "/srv/n/keri/ks/prod_2/wit-1"),
+        ("db", "/srv/n/keri/db/prod_2/wit-1"),
+        ("cf", "/srv/n/keri/cf/prod_2/wit-1.json"),
+        ("reg", "/srv/n/keri/reg/prod_2/East.A"),
+        ("mbx", "/srv/n/keri/mbx/prod_2/East.A"),
+    )
+
+
+@pytest.mark.parametrize("name,cf", [("east.1", "east.1.json"), ("east.json", "east.json.json"),
+                                     ("a", "a.json"), ("east.", "east..json")])
+def test_t2_cf_always_appends_the_literal_json_suffix(name, cf):
+    p = np_.plan(addr(head_dir="/r", name=name))
+    assert dict(p.targets)["cf"] == "/r/keri/cf/" + cf
+
+
+def test_t2_reserved_stores_are_absent_from_targets_and_claims():
+    p = np_.plan(addr(head_dir="/r", base="b"))
+    kinds = [k for k, _ in p.targets]
+    assert kinds == ["ks", "db", "cf", "reg", "mbx"]
+    paths = [path for _, path in p.targets] + [c.path for c in p.claims]
+    assert not any("/keri/not/" in path or "/keri/acdc/" in path for path in paths)
+    assert {c.kind for c in p.claims} == set(kinds) and len(p.claims) == 5
+
+
+def test_t2_identical_labels_under_distinct_roots_differ_only_by_root():
+    a, b = np_.plan(addr(head_dir="/r/east")), np_.plan(addr(head_dir="/r/west"))
+    assert a != b
+    for (ka, pa), (kb, pb) in zip(a.targets, b.targets):
+        assert ka == kb and pa.removeprefix("/r/east") == pb.removeprefix("/r/west")
+    assert not {c.identity for c in a.claims} & {c.identity for c in b.claims}
+
+
+def test_t2_a_nonexistent_root_and_run_dir_plan_lexically():
+    p = np_.plan(addr(head_dir="/nonexistent-w73/never/created"))
+    assert p.run_dir == "/nonexistent-w73/never/created/run"
+    assert p.node_lock == p.run_dir + "/node.lock"
+
+
+BAD_HEADS = [
+    "/", "", "x", "relative/path", "//srv", "/srv//east", "/srv/east/", "/srv/./east", "/srv/../east",
+    "/srv/east/..", "/srv/.", "/~", "/srv/~east", "/srv/east~", "/srv/a\\b", "/srv/a\x00",
+    "/srv/a\nb", "/srv/a\rb", "/srv/a\tb", "/srv/a\x7f", "/srv/a\x85", "/srv/a\x9f", "/srv/a\u2028",
+    "/srv/a\u2029", "/srv/a\ud800", "/srv/a\udfff", "/" + "a" * 4096,
+]
+
+
+@pytest.mark.parametrize("head", BAD_HEADS)
+def test_t2_unsafe_heads_are_value_errors_without_echo(head):
+    with pytest.raises(ValueError) as info:
+        addr(head_dir=head)
+    assert head not in str(info.value) or head in ("", "/", "x")
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_t2_head_length_bounds():
+    assert addr(head_dir="/a").head_dir == "/a"                 # 2 characters
+    assert addr(head_dir="/" + "a" * 4095).head_dir            # 4096 characters
+    assert addr(head_dir="/srv/é/东").head_dir == "/srv/é/东"   # non-ASCII is otherwise allowed
+
+
+@pytest.mark.parametrize("head", ["/srv/$HOME", "/srv/${NAME}", "/$", "/srv/a$b/$"])
+def test_t2_a_literal_dollar_head_is_kept_unchanged_without_any_lookup(monkeypatch, head):
+    """W-73/Q1 (architect #3699): no expansion means no interpolation; '$'
+    is literal and the environment is never consulted."""
+    with deny(monkeypatch):
+        p = np_.plan(addr(head_dir=head))
+    assert p.address.head_dir == head and p.run_dir == head + "/run"
+    assert all(path.startswith(head + "/keri/") for _, path in p.targets)
+
+
+BAD_COMPONENTS = ["", ".", "..", "-x", "_x", ".x", "a/b", "a b", "a~", "a$", "é", "a\x00", "a" * 129, "a\\b"]
+
+
+@pytest.mark.parametrize("field", ["name", "alias", "base"])
+@pytest.mark.parametrize("value", BAD_COMPONENTS)
+def test_t2_unsafe_components_are_value_errors(field, value):
+    if field == "base" and value == "":
+        assert addr(base="").base == ""
+        return
+    with pytest.raises(ValueError) as info:
+        addr(**{field: value})
+    assert (value not in str(info.value)) or len(value) < 3
+
+
+@pytest.mark.parametrize("value", ["a", "A9", "9", "a.b-c_d", "x" * 128, "witness"])
+def test_t2_safe_components_are_accepted(value):
+    a = addr(name=value, alias=value, base=value)
+    assert (a.name, a.alias, a.base) == (value, value, value)
+
+
+@pytest.mark.parametrize("over,exc", [
+    (dict(head_dir=b"/srv"), TypeError), (dict(head_dir=None), TypeError),
+    (dict(name=1), TypeError), (dict(base=None), TypeError), (dict(alias=b"east"), TypeError),
+    (dict(http_port=True), TypeError), (dict(http_port=False), TypeError), (dict(tcp_port=True), TypeError),
+    (dict(http_port="5631"), TypeError), (dict(http_port=5631.0), TypeError), (dict(http_port=None), TypeError),
+    (dict(tcp_port="5632"), TypeError), (dict(tcp_port=5632.0), TypeError),
+    (dict(http_port=0), ValueError), (dict(http_port=65536), ValueError), (dict(http_port=-1), ValueError),
+    (dict(tcp_port=0), ValueError), (dict(tcp_port=65536), ValueError),
+    (dict(http_port=5631, tcp_port=5631), ValueError),
+])
+def test_t2_invalid_types_and_ports(over, exc):
+    with pytest.raises(exc):
+        addr(**over)
+
+
+def test_t2_str_and_int_subclasses_are_not_native():
+    class S(str):
+        pass
+
+    class I(int):
+        pass
+    with pytest.raises(TypeError):
+        addr(name=S("witness"))
+    with pytest.raises(TypeError):
+        addr(http_port=I(5631))
+
+
+def test_t2_port_bounds_and_disabled_tcp():
+    assert addr(http_port=1, tcp_port=65535).tcp_port == 65535
+    a = addr(tcp_port=None)
+    assert a.tcp_port is None and np_.plan(a).address.tcp_port is None
+
+
+def test_t2_all_six_fields_are_required_and_keyword_only():
+    with pytest.raises(TypeError):
+        np_.NodeAddress("/r", "witness", "", "east", 5631, 5632)
+    for missing in ("head_dir", "name", "base", "alias", "http_port", "tcp_port"):
+        fields = dict(head_dir="/r", name="witness", base="", alias="east", http_port=5631, tcp_port=5632)
+        del fields[missing]
+        with pytest.raises(TypeError):
+            np_.NodeAddress(**fields)
+    assert [f.name for f in dataclasses.fields(np_.NodeAddress)] == [
+        "head_dir", "name", "base", "alias", "http_port", "tcp_port"]
+
+
+def test_t2_plan_accepts_only_a_validated_address():
+    for bad in (None, {"head_dir": "/r"}, "/r", ("/r",)):
+        with pytest.raises(TypeError):
+            np_.plan(bad)
+    a = addr()
+    object.__setattr__(a, "head_dir", "/r/../x")         # a bypassed frozen field is re-validated
+    with pytest.raises(ValueError):
+        np_.plan(a)
+
+
+# ---------------------------------------------------------------------------
+# T3: prospective claim order
+# ---------------------------------------------------------------------------
+
+def test_t3_five_distinct_write_claims_with_path_only_identity_in_ascii_order():
+    p = np_.plan(addr(head_dir="/srv/nodes/east", base="b"))
+    targets = dict(p.targets)
+    assert len(p.claims) == 5 and all(type(c) is ResourceClaim for c in p.claims)
+    for c in p.claims:
+        assert c.mode is AccessMode.WRITE
+        assert c.path == targets[c.kind]
+        assert c.identity == lock_identity(path=c.path)
+        assert c.identity != lock_identity(kind=c.kind, path=c.path)         # no kind in the digest
+    ids = [c.identity.encode("ascii") for c in p.claims]
+    assert ids == sorted(ids) and len(set(ids)) == 5
+    assert len({c.path for c in p.claims}) == 5
+
+
+def test_t3_claim_order_is_independent_of_target_table_order():
+    orders = set()
+    for i in range(40):
+        p = np_.plan(addr(head_dir=f"/srv/n{i}"))
+        expected = sorted((ResourceClaim(kind=k, path=path, mode=AccessMode.WRITE,
+                                         identity=lock_identity(path=path)) for k, path in p.targets),
+                          key=lambda c: c.identity.encode("ascii"))
+        assert list(p.claims) == expected
+        orders.add(tuple(c.kind for c in p.claims))
+    assert len(orders) > 1                                      # the order follows identities, not the table
+
+
+def test_t3_node_lock_is_rank_zero_and_never_a_claim():
+    p = np_.plan(addr(head_dir="/srv/east"))
+    assert p.node_lock == "/srv/east/run/node.lock" and type(p.node_lock) is str
+    assert p.node_lock not in {c.path for c in p.claims}
+    assert lock_identity(path=p.node_lock) not in {c.identity for c in p.claims}
+    assert p.run_dir not in {c.path for c in p.claims}
+
+
+def test_t3_duplicate_candidate_paths_or_identities_are_rejected():
+    good = (("ks", "/r/keri/ks/a"), ("db", "/r/keri/db/a"))
+    assert len(np_._claims(good)) == 2
+    with pytest.raises(ValueError):
+        np_._claims((("ks", "/r/x"), ("db", "/r/x")))
+
+
+def test_t3_plan_holds_no_lease_or_lock_root():
+    p = np_.plan(addr())
+    assert [f.name for f in dataclasses.fields(p)] == ["address", "targets", "run_dir", "node_lock", "claims"]
+    assert not hasattr(p, "lock_root") and not hasattr(p, "lease")
+
+
+# ---------------------------------------------------------------------------
+# T4: determinism and immutability
+# ---------------------------------------------------------------------------
+
+def test_t4_equal_inputs_give_equal_independent_immutable_results():
+    a, b = addr(), addr()
+    assert a == b and hash(a) == hash(b) and a is not b
+    pa, pb = np_.plan(a), np_.plan(b)
+    assert pa == pb and hash(pa) == hash(pb)
+    assert type(pa.targets) is tuple and all(type(t) is tuple for t in pa.targets)
+    assert type(pa.claims) is tuple
+    for obj, field in ((a, "head_dir"), (pa, "targets"), (pa, "claims"), (pa, "address"), (pa.claims[0], "path")):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(obj, field, None)
+    assert not hasattr(pa, "__dict__") and not hasattr(a, "__dict__")
+
+
+def test_t4_inputs_alone_determine_the_plan_in_a_fresh_interpreter():
+    """Same plan, byte for byte, from another process with a different
+    environment, cwd, hash seed and clock."""
+    p = np_.plan(addr(head_dir="/srv/east", base="b"))
+    code = textwrap.dedent("""
+        import json
+        from keri.cli.services import node_planning as m
+        p = m.plan(m.NodeAddress(head_dir="/srv/east", name="witness", base="b", alias="east",
+                                 http_port=5631, tcp_port=5632))
+        print(json.dumps([p.targets, p.run_dir, p.node_lock,
+                          [[c.kind, c.path, c.mode.value, c.identity] for c in p.claims]]))
+    """)
+    env = dict(os.environ, PYTHONHASHSEED="12345", KLI_HEAD_DIR="/elsewhere", KLI_NODE="/elsewhere.json")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                         cwd=os.environ["TMPDIR"], check=True).stdout
+    mine = json.loads(json.dumps([p.targets, p.run_dir, p.node_lock,
+                                  [[c.kind, c.path, c.mode.value, c.identity] for c in p.claims]]))
+    assert json.loads(out) == mine
+
+
+# ---------------------------------------------------------------------------
+# T7 direct A: privacy and layering
+# ---------------------------------------------------------------------------
+
+def test_t7_no_path_bearing_repr_streams_or_logs(capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    a = addr(base=SENTINEL[:8] + "b", alias="al" + SENTINEL, name="nm" + SENTINEL)
+    p = np_.plan(a)
+    for text in (repr(a), str(a), repr(p), str(p), f"{p!r}", repr([p, a])):
+        assert SENTINEL not in text and "/virtual" not in text, text
+    out, err = capsys.readouterr()
+    assert out == "" and err == "" and caplog.records == []
+    for bad in (dict(head_dir="/v/" + SENTINEL + "/../x"), dict(name="-" + SENTINEL), dict(http_port=70000)):
+        with pytest.raises((ValueError, TypeError)) as info:
+            addr(**bad)
+        assert SENTINEL not in str(info.value) + repr(info.value) and "70000" not in str(info.value)
+    out, err = capsys.readouterr()
+    assert out == "" and err == "" and caplog.records == []
+
+
+def test_t7_direct_a_works_with_common_commands_store_and_renderer_poisoned():
+    code = textwrap.dedent("""
+        import sys
+        POISON = ("keri.cli.common", "keri.cli.commands", "keri.cli.kli", "keri.db", "keri.app",
+                  "keri.vdr", "keri.core", "keri.peer", "keri.cli.services.planning",
+                  "keri.cli.services.runtime", "keri.cli.services.storage", "argparse", "lmdb")
+        class Poison:
+            def find_spec(self, name, path=None, target=None):
+                if name.startswith(POISON):
+                    raise ImportError("poisoned " + name)
+        sys.meta_path.insert(0, Poison())
+        from keri.cli.services import node_planning as m
+        p = m.plan(m.NodeAddress(head_dir="/virtual/east", name="witness", base="", alias="east",
+                                 http_port=5631, tcp_port=None))
+        assert p.targets[2] == ("cf", "/virtual/east/keri/cf/witness.json")
+        loaded = sorted(n for n in sys.modules if n.startswith("keri"))
+        assert not [n for n in loaded if n.startswith(POISON)], loaded
+        print(",".join(n for n in loaded if n.startswith("keri.cli")))
+    """)
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=os.environ["TMPDIR"])
+    assert res.returncode == 0, res.stderr
+    assert set(res.stdout.strip().split(",")) == {
+        "keri.cli", "keri.cli.services", "keri.cli.services.locking",
+        "keri.cli.services.node_planning", "keri.cli.services.types"}
+
+
+def test_t7_module_imports_only_stdlib_and_the_two_service_modules():
+    import ast
+    tree = ast.parse(open(np_.__file__, encoding="utf-8").read())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(("." * node.level) + (node.module or ""))
+    assert imported <= {"dataclasses", "posixpath", "re", ".locking", ".types"}, imported
+    assert "logging" not in imported and "os" not in imported

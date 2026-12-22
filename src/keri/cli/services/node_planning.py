@@ -1,0 +1,161 @@
+# -*- encoding: utf-8 -*-
+"""
+keri.cli.services.node_planning module
+
+ADR-011 Step (b) Part A (P6-ADR011-step-b.md): a pure, immutable node
+address, the lexical plan of the five node stores below its head directory,
+and the prospective order of their WRITE claims.
+
+Everything here is a function of its inputs alone. It does not query, open,
+create or lock any path; it reads no environment, clock, PID or randomness;
+it constructs no store, lease or lock root; it logs nothing. A plan is a
+description of future exclusivity, never an admission: symlinks, case
+aliases, permissions and ownership stay unknown, and a plan is never handed
+directly to a lease or a runtime.
+
+Errors are TypeError for a wrong native type and ValueError for a domain
+violation, with fixed messages that never contain an input value. Reprs
+never show a path or a path component.
+"""
+import posixpath
+import re
+from dataclasses import dataclass
+
+from .locking import lock_identity
+from .types import AccessMode, ResourceClaim
+
+_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
+_COMPONENT_MAX = 128
+_HEAD_MIN, _HEAD_MAX = 2, 4096
+_PORT_MIN, _PORT_MAX = 1, 65535
+_HEAD_FORBIDDEN = frozenset("~\\\u2028\u2029")  # "$" stays literal: nothing is ever expanded
+
+# (kind, store tail below the head, leaf from "name" or "alias", suffix),
+# in target-table order: Keeper, Baser, Configer, Reger, Mailboxer.
+# Noter (keri/not) and RegBaser (keri/acdc/reg) stay reserved and absent.
+_LAYOUT = (
+    ("ks", ("keri", "ks"), "name", ""),
+    ("db", ("keri", "db"), "name", ""),
+    ("cf", ("keri", "cf"), "name", ".json"),
+    ("reg", ("keri", "reg"), "alias", ""),
+    ("mbx", ("keri", "mbx"), "alias", ""),
+)
+_RUN_DIR = "run"
+_NODE_LOCK = "node.lock"
+
+
+def _unsafe_head_char(ch):
+    o = ord(ch)
+    return (ch in _HEAD_FORBIDDEN or o < 0x20 or 0x7F <= o <= 0x9F or 0xD800 <= o <= 0xDFFF)
+
+
+def _check_head(head):
+    if type(head) is not str:
+        raise TypeError("head_dir must be a str")
+    if not (_HEAD_MIN <= len(head) <= _HEAD_MAX):
+        raise ValueError("head_dir must be 2 to 4096 characters")
+    if (not head.startswith("/") or head == "/" or "//" in head
+            or posixpath.normpath(head) != head):
+        raise ValueError("head_dir must be a normalized absolute path other than /")
+    if any(_unsafe_head_char(ch) for ch in head):
+        raise ValueError("head_dir contains a forbidden character")
+
+
+def _check_component(field, value, *, empty_ok=False):
+    if type(value) is not str:
+        raise TypeError(f"{field} must be a str")
+    if value == "" and empty_ok:
+        return
+    if len(value) > _COMPONENT_MAX or not _COMPONENT.fullmatch(value):
+        raise ValueError(f"{field} must be one safe path component")
+
+
+def _check_port(field, value, *, none_ok=False):
+    if value is None and none_ok:
+        return
+    if type(value) is not int:
+        raise TypeError(f"{field} must be an int")
+    if not (_PORT_MIN <= value <= _PORT_MAX):
+        raise ValueError(f"{field} must be 1 to 65535")
+
+
+def _validate(a):
+    """Type checks for every field first, then domain checks, in field order."""
+    for field in ("head_dir", "name", "base", "alias"):
+        if type(getattr(a, field)) is not str:
+            raise TypeError(f"{field} must be a str")
+    _check_port("http_port", a.http_port)
+    _check_port("tcp_port", a.tcp_port, none_ok=True)
+    _check_head(a.head_dir)
+    _check_component("name", a.name)
+    _check_component("base", a.base, empty_ok=True)
+    _check_component("alias", a.alias)
+    if a.tcp_port is not None and a.tcp_port == a.http_port:
+        raise ValueError("http_port and tcp_port must differ")
+
+
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
+class NodeAddress:
+    """Validated, immutable address of one node: its head directory R, the
+    keystore name and base, the registry/mailbox alias, and the loopback
+    HTTP port with an optional TCP port (None disables TCP)."""
+    head_dir: str
+    name: str
+    base: str
+    alias: str
+    http_port: int
+    tcp_port: int | None
+
+    def __post_init__(self):
+        _validate(self)
+
+    def __repr__(self):
+        return "NodeAddress(<redacted>)"
+
+
+@dataclass(frozen=True, kw_only=True, slots=True, repr=False)
+class NodePlan:
+    """Lexical plan for one validated address: the five (kind, path) targets
+    in table order, R/run, the rank-zero R/run/node.lock string and five
+    rank-one WRITE claims in ascending identity-byte order."""
+    address: NodeAddress
+    targets: tuple
+    run_dir: str
+    node_lock: str
+    claims: tuple
+
+    def __repr__(self):
+        return f"NodePlan(<redacted>, targets={len(self.targets)}, claims={len(self.claims)})"
+
+
+def _join(*parts):
+    """Lexical POSIX join of a validated head and safe components; an empty
+    base component is omitted. No normalization, expansion or lookup."""
+    return "/".join(p for p in parts if p != "")
+
+
+def _targets(a):
+    leaves = {"name": a.name, "alias": a.alias}
+    return tuple((kind, _join(a.head_dir, *tail, a.base, leaves[leaf] + suffix))
+                 for kind, tail, leaf, suffix in _LAYOUT)
+
+
+def _claims(targets):
+    """WRITE claims for (kind, path) candidates, identity from the path alone,
+    sorted by identity as ASCII bytes. Duplicate paths or identities fail."""
+    claims = tuple(ResourceClaim(kind=kind, path=path, mode=AccessMode.WRITE, identity=lock_identity(path=path))
+                   for kind, path in targets)
+    if len({c.path for c in claims}) != len(claims) or len({c.identity for c in claims}) != len(claims):
+        raise ValueError("duplicate claim path or identity")
+    return tuple(sorted(claims, key=lambda c: c.identity.encode("ascii")))
+
+
+def plan(address):
+    """Lexical NodePlan for a validated NodeAddress. Pure: no I/O or effects."""
+    if type(address) is not NodeAddress:
+        raise TypeError("plan requires a NodeAddress")
+    _validate(address)
+    targets = _targets(address)
+    run_dir = _join(address.head_dir, _RUN_DIR)
+    return NodePlan(address=address, targets=targets, run_dir=run_dir,
+                    node_lock=_join(run_dir, _NODE_LOCK), claims=_claims(targets))
