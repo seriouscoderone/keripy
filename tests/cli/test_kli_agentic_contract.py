@@ -265,7 +265,13 @@ ICP = ("--transferable", "--icount", "1", "--isith", "1", "--ncount", "1", "--ns
 
 
 class heads_at:
-    """In-process: point every store class at an installation's heads."""
+    """In-process: point every store class at an installation's heads, and
+    on exit leave each class exactly as found: a value the class owned is
+    put back, an inherited one is deleted so the class inherits again (a
+    later patch of LMDBer or Filer must still reach Baser and the rest)."""
+
+    ATTRS = ("HeadDirPath", "AltHeadDirPath")
+    MISSING = object()
 
     def __init__(self, ks):
         self.ks = ks
@@ -277,13 +283,43 @@ class heads_at:
         self.saved = []
         for klas in (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
                      storing.Mailboxer):
-            self.saved.append((klas, klas.HeadDirPath, klas.AltHeadDirPath))
+            self.saved.append((klas, {a: vars(klas).get(a, self.MISSING) for a in self.ATTRS}))
             klas.HeadDirPath, klas.AltHeadDirPath = self.ks.primary, self.ks.alt
         return self
 
     def __exit__(self, *exc):
-        for klas, head, alt in self.saved:
-            klas.HeadDirPath, klas.AltHeadDirPath = head, alt
+        for klas, own in self.saved:
+            for attr, value in own.items():
+                if value is self.MISSING:
+                    delattr(klas, attr)
+                else:
+                    setattr(klas, attr, value)
+
+
+def test_heads_at_restores_class_attributes_exactly(tmp_path):
+    """heads_at must leave every store class as it found it: a subclass
+    that inherited HeadDirPath must inherit it again, so later patches of
+    the base class (LMDBer, Filer) still reach it (reviewer W-61 M1)."""
+    from hio.base import filing
+    from keri.app import configing, keeping, notifying, storing
+    from keri.db import basing, dbing
+    from keri.vdr import eventing as veventing
+    classes = (keeping.Keeper, basing.Baser, veventing.Reger, configing.Configer, notifying.Noter,
+               storing.Mailboxer)
+    owned = {k: {a: a in vars(k) for a in ("HeadDirPath", "AltHeadDirPath")} for k in classes}
+    values = {k: (k.HeadDirPath, k.AltHeadDirPath) for k in classes}
+    with heads_at(Install(tmp_path / "i")):
+        pass
+    assert {k: {a: a in vars(k) for a in ("HeadDirPath", "AltHeadDirPath")} for k in classes} == owned
+    assert {k: (k.HeadDirPath, k.AltHeadDirPath) for k in classes} == values
+    saved = dbing.LMDBer.HeadDirPath
+    try:
+        dbing.LMDBer.HeadDirPath = "/elsewhere"
+        if not owned[basing.Baser]["HeadDirPath"]:
+            assert basing.Baser.HeadDirPath == "/elsewhere"     # still follows its base
+    finally:
+        dbing.LMDBer.HeadDirPath = saved
+    assert filing.Filer.HeadDirPath is not None
 
 
 def seed(ks):
