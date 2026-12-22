@@ -54,7 +54,8 @@ newline. stderr stays empty; warnings travel inside the envelope. The schema is
 - `ok` is true for exit 0 and 10 only. On success `error` is null; on failure
   `data` is null and `error` is set.
 - `data` matches the `result_schema` that the command itself publishes (see
-  [Introspection](#introspection)). A preview's `data` matches it too.
+  [Introspection](#introspection)). A preview's `data` matches it too, and
+  also matches the shared preview shape `urn:keri:kli:preview:1`.
 - `warnings` is a list of `{code, message}` objects, for example
   `SECRET_ON_ARGV` when a passcode was given with `--passcode`, or
   `OPTION_UNUSED` when `vc export` is given `--alias`.
@@ -136,8 +137,10 @@ What the suite checks for each of the 12:
   and not a permission.
 - A token is used once. Replaying it after it was applied is refused (5, or 3
   when its target is gone) and changes nothing.
+- The preview's `data` validates against both the shared preview schema
+  `urn:keri:kli:preview:1` and the command's own `result_schema`.
 
-A command without a preview (for example `vc export`) answers `--dry-run` with
+A command without a preview (`sign` and `vc export`) answers `--dry-run` with
 2 `PREVIEW_UNSUPPORTED`.
 
 ## Secrets
@@ -196,11 +199,18 @@ variables), `input_schema`, `result_schema`, `item_schema`, `formats`,
 same command. Entries validate against `urn:keri:kli:command:1`.
 
 The schemas are packaged with kli and resolved locally; nothing is fetched.
-`urn:keri:kli:preview:1` is the generic preview shape. Its list of anchor
-stores (`keeper`, `kel`, `tel`, `contacts`, `escrow`) is older than the
-contacts, escrow, notification and schema-import previews, which name
-`contact`, `baser-escrows`, `notices` and `schema`. Validate a preview against
-the command's own `result_schema`.
+`urn:keri:kli:preview:1` is the generic preview shape, and every preview's
+`data` validates against it. An anchor's `store` is one of `keeper`, `kel`,
+`tel`, `contacts`, `escrow`, `contact`, `baser-escrows`, `notices` or
+`schema`: the contacts previews name `contact`, `escrow clear` names
+`baser-escrows`, the notification previews name `notices` and
+`vc schema import_` names `schema`. Any other store, or an extra anchor field,
+fails the schema. The command's own `result_schema` describes its preview
+more exactly.
+
+Every option a command's parser requires, other than one that can come from
+an environment variable (such as `--name` from `KLI_KEYSTORE_NAME`), is listed
+in its `input_schema.required`, and the suite checks the two agree exactly.
 
 ## Upgraded commands
 
@@ -228,16 +238,11 @@ Held back and still legacy: `witness start`, `witness demo` and
 
 ### Known gaps
 
-- For 9 (command, flag) pairs, the command requires an option that its
-  `input_schema.required` does not list: `--alias` for `aid`, `event`,
-  `incept`, `interact`, `rotate`, `contacts rename` and `contacts replace`;
-  `--value` for `contacts find`; `--prefix` for `contacts replace`. Leaving
-  any of them out is still 2 (`MISSING_ARGUMENT`) with nothing changed, in
-  both modes, but the command reads the keystore before it notices. A
-  published requirement is refused earlier, as `INVALID_ARGUMENT`, before any
-  store or input file is opened.
-- The generic preview schema's anchor-store list, described under
-  [Introspection](#introspection).
+- Leaving out a required option is 2 `INVALID_ARGUMENT`, refused before any
+  store or input file is opened, in both modes. The error does not yet name
+  the missing option: `error.argument` is null and the human message is the
+  generic "an argument value is invalid". Read `input_schema.required` from
+  `--describe` to see what is needed.
 
 ## The contract suite
 
@@ -257,10 +262,10 @@ there too, and the test fails if any store opens outside it.
 | T1 | every upgraded command in JSON mode with color forced: one envelope, valid, exit agreement, empty stderr, no ANSI; NDJSON paging; human mode on a pipe |
 | T2 | approval commands without approval (8, before the lease); encrypted keystores with stdin closed and prompts poisoned (8); unsupported modes (2) |
 | T3 | a pending OOBI that never resolves: 7 within the deadline, stores kept, nothing re-created; SIGINT is 130 |
-| T4 | `--dry-run` on all 12 approval commands: 10, byte-identical stores, deterministic token, applied once, never replayed |
+| T4 | `--dry-run` on all 12 approval commands: 10, byte-identical stores, deterministic token, applied once, never replayed; every preview's `data` validates against the shared preview schema and the command's `result_schema`, each added store label appears in the preview that emits it, and an unknown store or extra anchor field is rejected |
 | T5 | passcode sentinels through env, file, descriptor and argv, plus wrong and unsafe files; generated salts and passcodes |
 | T6 | a keystore held by another process: 6 within `--lock-timeout`, nothing changed, other keystores free |
-| T7 | `--describe`, `kli schema` and `kli capabilities` agree; results match `result_schema`; required inputs match the parser, with the frozen exceptions above; every missing required input is 2 in both modes, and a published one opens no store or input file (checked with open and store-open sentinels, plus a control that shows them firing) |
+| T7 | `--describe`, `kli schema` and `kli capabilities` agree, with a recomputed `catalog_revision`; results match `result_schema`; required inputs match the parser exactly; each of the 17 required inputs, left out alone, is 2 `INVALID_ARGUMENT` in both modes with no prompt, lease, change, or store or input file opened (checked with open and store-open sentinels, plus a control that shows them firing); the same commands still work with `--name` taken from `KLI_KEYSTORE_NAME` |
 | T8 | no library module imports `keri.cli`; held commands stay legacy; sidecars and schemas ship as package data |
 | T9 | `rotate`, `interact` and `incept` results equal the accepted key state and stored event; `event` shows the same |
 

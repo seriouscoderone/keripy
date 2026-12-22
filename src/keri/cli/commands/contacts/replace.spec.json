@@ -55,7 +55,10 @@
         "type": "boolean"
       }
     },
-    "required": []
+    "required": [
+      "alias",
+      "prefix"
+    ]
   },
   "parameters": [
     {

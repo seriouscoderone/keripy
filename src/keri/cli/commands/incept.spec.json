@@ -115,7 +115,9 @@
         "type": "boolean"
       }
     },
-    "required": []
+    "required": [
+      "alias"
+    ]
   },
   "parameters": [
     {

@@ -21,11 +21,13 @@ T2 closed stdin never prompts: missing input is 8 before any effect, an
    unsupported capability is 2.
 T3 bounded waits: --timeout ends a pending wait as 7, accepted state is
    kept and not replayed; SIGINT is 130.
-T4 every --dry-run is 10 and leaves every store byte-identical.
+T4 every --dry-run is 10, leaves every store byte-identical, and its data
+   validates against the shared preview-v1 schema and the command's own.
 T5 secret sentinels never reach stdout or stderr.
 T6 a held keystore is 6 (retryable) within --lock-timeout, nothing changed.
 T7 --describe, kli schema and kli capabilities agree; published required
-   inputs agree with what the parser enforces (frozen exceptions only).
+   inputs agree exactly with what the parser enforces, and a missing one is
+   2 before any store or input file is opened.
 T8 library modules never import keri.cli; held commands stay legacy.
 T9 results carry the accepted KEL: sn, SAID and keys equal the stored event.
 """
@@ -245,6 +247,15 @@ def _validator(kind):
 @pytest.fixture(scope="module")
 def envelope_schema():
     return _validator("envelope")
+
+
+@pytest.fixture(scope="module")
+def preview_schema():
+    return _validator("preview")
+
+
+def preview_errors(validator, data):
+    return sorted(e.message for e in validator.iter_errors(data))
 
 
 def make_template(root):
@@ -507,7 +518,7 @@ def test_t1_cases_cover_every_upgraded_command(template):
 
 
 @pytest.mark.parametrize("path", list(T1_CASES), ids=ids(T1_CASES))
-def test_t1_one_envelope_on_stdout_exit_agreement_no_ansi(ks, envelope_schema, path):
+def test_t1_one_envelope_on_stdout_exit_agreement_no_ansi(ks, envelope_schema, preview_schema, path):
     build, expected = T1_CASES[path]
     prepare(ks, path)
     argv = build(ks)
@@ -522,6 +533,8 @@ def test_t1_one_envelope_on_stdout_exit_agreement_no_ansi(ks, envelope_schema, p
     assert env["ok"] is (res.rc in (0, 10))
     if env["ok"]:
         assert env["error"] is None and published_result_errors(path, env["data"]) == []
+        if res.rc == 10:                                        # a preview: the shared shape too
+            assert preview_errors(preview_schema, env["data"]) == []
     else:
         assert env["data"] is None and env["error"]["category"] == EXIT_TABLE[res.rc]
 
@@ -560,7 +573,7 @@ def test_t1_human_mode_on_a_pipe_has_no_ansi(ks):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", list(APPROVALS), ids=ids(APPROVALS))
-def test_t2_t4_approval_preview_token_and_no_replay(ks, envelope_schema, path):
+def test_t2_t4_approval_preview_token_and_no_replay(ks, envelope_schema, preview_schema, path):
     build, replay_rc, replay_code = APPROVALS[path]
     prepare(ks, path)
     argv = build(ks)
@@ -579,6 +592,7 @@ def test_t2_t4_approval_preview_token_and_no_replay(ks, envelope_schema, path):
     assert res.rc == 10 and preview["ok"] and preview["meta"]["dry_run"] is True
     assert TOKEN.fullmatch(preview["data"]["confirm_token"]) and preview["data"]["plan"]
     assert published_result_errors(path, preview["data"]) == []
+    assert preview_errors(preview_schema, preview["data"]) == []
     assert ks.snapshot() == before                              # T4: byte-identical stores
     again = ks.run("--output", "json", *argv, "--dry-run", env=env).envelope()["data"]
     assert again["confirm_token"] == preview["data"]["confirm_token"]   # deterministic over the same state
@@ -613,13 +627,75 @@ def test_t2_encrypted_keystore_with_closed_stdin_is_8_without_a_prompt(ks):
     (("--output", "ndjson", "aid", *K, "--alias", ALIAS), "UNSUPPORTED_CAPABILITY"),
     (("--output", "json", "oobi", "resolve", *K, "--oobi-alias", "x", "--oobi", QUEUED), "UNSUPPORTED_CAPABILITY"),
     (("--output", "json", "vc", "export", *K, "--alias", ALIAS, "--dry-run"), "PREVIEW_UNSUPPORTED"),
-], ids=["ndjson-on-json-only", "json-on-legacy", "preview-on-no-preview"])
+    (("--output", "json", "sign", *K, "--alias", ALIAS, "--text", "hello", "--dry-run"), "PREVIEW_UNSUPPORTED"),
+], ids=["ndjson-on-json-only", "json-on-legacy", "preview-on-no-preview", "preview-on-sign"])
 def test_t2_unsupported_capability_is_2_before_any_effect(ks, argv, code):
     before = ks.snapshot()
     res = ks.run(*argv)
     err = res.envelope()["error"]
     assert res.rc == 2 and err["code"] == code and err["category"] == "usage"
     assert ks.snapshot() == before
+
+
+# The anchor store labels the shared preview accepts (ADR-004 line 93). The
+# first five are the original values; W-65 (W-63 Part 2) appended the four
+# labels the upgraded services already emitted: contacts.py (contact),
+# operations.py (baser-escrows, notices) and credentials.py (schema).
+OLD_STORES = ("keeper", "kel", "tel", "contacts", "escrow")
+ADDED_STORES = {"contact": {("contacts", "delete"), ("contacts", "rename"), ("contacts", "replace")},
+                "baser-escrows": {("escrow", "clear")},
+                "notices": {("notifications", "mark"), ("notifications", "rem")},
+                "schema": {("vc", "schema", "import_")}}
+PREVIEW_PATHS = sorted(p for p, (_, rc) in T1_CASES.items() if rc == 10)
+
+
+def test_t4_every_preview_validates_against_the_shared_schema_and_uses_its_labels(ks, preview_schema):
+    """All twelve upgraded previews, as emitted: their data validates against
+    the packaged preview-v1 schema and each command's own result schema, and
+    together they carry each added store label from the command that emits
+    it. Against the parent's five-label enum the same data fails."""
+    assert len(PREVIEW_PATHS) == 12
+    write_schema(ks)
+    local = [p for p in PREVIEW_PATHS if p != ("oobi", "clean")]
+    results = ks.batch([("--output", "json", *T1_CASES[p][0](ks)) for p in local])
+    queue_oobi(ks)                       # a queued OOBI refuses local changes: oobi clean last
+    results += ks.batch([("--output", "json", *T1_CASES[("oobi", "clean")][0](ks))])
+    previews = {}
+    for path, (code, out, err, *_) in zip(local + [("oobi", "clean")], results):
+        env = json.loads(out)
+        assert code == 10 and err == "" and env["meta"]["dry_run"] is True, (path, out)
+        assert preview_errors(preview_schema, env["data"]) == [], path
+        assert published_result_errors(path, env["data"]) == [], path
+        previews[path] = env["data"]
+    emitted = {}
+    for path, data in previews.items():
+        for anchor in data["plan"]["anchors"]:
+            emitted.setdefault(anchor["store"], set()).add(path)
+    for label, paths in ADDED_STORES.items():
+        assert emitted.get(label) == paths, (label, emitted.get(label))
+    assert set(emitted) <= set(OLD_STORES) | set(ADDED_STORES)
+
+    from importlib import resources
+    import jsonschema
+    raw = json.loads(resources.files("keri.cli.common.schemas").joinpath("preview-v1.schema.json").read_text())
+    assert raw["$defs"]["anchor"]["properties"]["store"]["enum"] == [*OLD_STORES, *ADDED_STORES]
+    parent = json.loads(json.dumps(raw))
+    parent["$defs"]["anchor"]["properties"]["store"]["enum"] = list(OLD_STORES)
+    parent_validator = jsonschema.Draft202012Validator(parent)
+    for label, paths in ADDED_STORES.items():
+        for path in paths:
+            assert any(f"'{label}' is not one of" in m for m in preview_errors(parent_validator, previews[path]))
+
+    sample = previews[("rotate",)]
+    for label in (*OLD_STORES, *ADDED_STORES):                  # every value, old and added, is accepted
+        data = json.loads(json.dumps(sample))
+        data["plan"]["anchors"][0]["store"] = label
+        assert preview_errors(preview_schema, data) == [], label
+    for mutate in (lambda a: a.__setitem__("store", "bogus"), lambda a: a.__setitem__("store", "Contact"),
+                   lambda a: a.__setitem__("extra", 1)):        # an unknown store or an extra anchor field fails
+        data = json.loads(json.dumps(sample))
+        mutate(data["plan"]["anchors"][0])
+        assert preview_errors(preview_schema, data) != []
 
 
 # ---------------------------------------------------------------------------
@@ -801,15 +877,24 @@ def test_t7_describe_schema_and_capabilities_agree(template):
         assert sorted(e.message for e in command_schema.iter_errors(cmd)) == [], path
     assert sorted(e.message for e in _validator("capabilities").iter_errors(caps)) == []
     assert caps["exit_codes"] == {str(k): v for k, v in EXIT_TABLE.items()}
+    # the revision is recomputed over the installed catalog (W-65 changed it)
+    from keri.cli.common import catalog
+    canonical = json.dumps({"platform": caps["platform"], "commands": caps["commands"],
+                            "exit_codes": caps["exit_codes"], "contract_version": "1"},
+                           sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    assert caps["catalog_revision"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    assert caps["catalog_revision"] == catalog.catalog_revision()
+    [(code, out, err, *_)] = template.batch([("--output", "json", "schema")])
+    assert code == 0 and err == "" and json.loads(out)["data"] == caps
 
 
 # Required options the parser enforces but the published input schema does
-# not list yet (W-61: architect #3277, the D-ADR002-SIDECAR-REQUIRED
-# follow-up). Each is still refused with 2 before any effect (checked below).
-# Frozen: a new omission fails, and so does a fix that does not remove its
-# entry. vc schema import_ --schema left this set in W-61: its omission was
-# an INTERNAL_ERROR (1) instead of a usage error.
-UNPUBLISHED_REQUIRED = frozenset({
+# not list: none. The nine pairs below were frozen here by W-61 (architect
+# #3277, D-ADR002-SIDECAR-REQUIRED) and refused by the command's own check
+# after a keystore read; W-65 (W-63 Part 2) published them, so intake now
+# refuses each before any store or input file is opened.
+UNPUBLISHED_REQUIRED = frozenset()
+FORMERLY_UNPUBLISHED = frozenset({
     (("aid",), "alias"), (("event",), "alias"), (("incept",), "alias"), (("interact",), "alias"),
     (("rotate",), "alias"), (("contacts", "find"), "value"), (("contacts", "rename"), "alias"),
     (("contacts", "replace"), "alias"), (("contacts", "replace"), "prefix"),
@@ -833,17 +918,21 @@ def test_t7_published_required_inputs_agree_with_the_parser(template):
         unpublished |= {(path, f) for f in enforced - published}
         overpublished |= {(path, f) for f in published - enforced}
     assert overpublished == set()
-    assert unpublished == UNPUBLISHED_REQUIRED, sorted(unpublished ^ UNPUBLISHED_REQUIRED)
+    assert unpublished == UNPUBLISHED_REQUIRED == frozenset(), sorted(unpublished)
 
 
 def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
+    """Every published requirement of every upgraded command, omitted alone
+    from an otherwise valid invocation (each contacts replace field on its
+    own), in both modes through real dispatch: 2 INVALID_ARGUMENT from
+    intake, no prompt, lease, change, or store, configuration or input file
+    opened under the installation."""
     prepare(ks, ())
     caps = upgraded(capabilities(ks))
     cases = []
     for path, cmd in sorted(caps.items()):
         flags = {p["name"]: p["flags"] for p in cmd["parameters"]}
-        required = set(cmd["input_schema"].get("required", [])) | {f for p, f in UNPUBLISHED_REQUIRED if p == path}
-        for field in sorted(required):
+        for field in sorted(cmd["input_schema"].get("required", [])):
             argv = list(T1_CASES[path][0](ks))
             for flag in flags[field]:
                 if flag in argv:
@@ -851,32 +940,50 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
                     del argv[i:i + 2]
             assert not set(flags[field]) & set(argv)
             cases.append((path, field, argv))
-    assert len(cases) == 17
+    assert len(cases) == 17 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, _ in cases}
+    poison = os.path.join(ks.work, "prompted")
     before, leases = ks.snapshot(), ks.leases()
-    results = ks.batch([("--output", "json", *argv) for _, _, argv in cases] + [argv for _, _, argv in cases])
+    results = ks.batch([("--output", "json", *argv) for _, _, argv in cases] + [argv for _, _, argv in cases],
+                       env=dict(KLI_CONTRACT_POISON=poison))
     for (path, field, _), (code, out, err, *_) in zip(cases, results):
         env = json.loads(out)
-        assert code == 2 and env["meta"]["exit_code"] == 2 and env["error"]["category"] == "usage", (path, field)
-        assert err == ""
-        published = (path, field) not in UNPUBLISHED_REQUIRED
-        assert env["error"]["code"] == ("INVALID_ARGUMENT" if published else "MISSING_ARGUMENT"), (path, field)
+        assert code == 2 and err == "", (path, field, err)
+        assert env["ok"] is False and env["data"] is None and env["meta"]["exit_code"] == 2, (path, field)
+        assert (env["error"]["code"], env["error"]["category"]) == ("INVALID_ARGUMENT", "usage"), (path, field)
     for (path, field, _), (code, out, err, *_) in zip(cases, results[len(cases):]):
-        assert code == 2 and out == "" and "INTERNAL_ERROR" not in err, (path, field, err)    # human mode
+        assert code == 2 and out == "" and "INVALID_ARGUMENT" in err, (path, field, err)    # human mode
+        assert "INTERNAL_ERROR" not in err
     for (path, field, _), (code, out, err, opened, files, _) in zip(cases + cases, results):
-        if (path, field) not in UNPUBLISHED_REQUIRED:
-            # a published requirement is refused when intake validates the
-            # input against the sidecar: no store, configuration or input file
-            # (such as --schema) under the installation is opened
-            assert opened == [] and files == [], (path, field, opened, files)
-        else:
-            # a frozen omission is refused by the command's own check after it
-            # opened the keystore: a read, and nothing changed (below)
-            assert opened and all(os.sep + os.path.join("keri", "ks") + os.sep in p for p in opened), (path, field)
-    assert ks.snapshot() == before and ks.leases() == leases                                  # nothing changed
+        # intake validates the input against the sidecar: no store,
+        # configuration or input file (such as --schema) is opened
+        assert opened == [] and files == [], (path, field, opened, files)
+    assert ks.snapshot() == before and ks.leases() == leases and not os.path.exists(poison)
     control = ("--output", "json", *T1_CASES[("vc", "schema", "import_")][0](ks))
     [(code, _, _, opened, files, _)] = ks.batch([control])
     schema_path = os.path.realpath(os.path.join(ks.work, "schema.json"))
     assert code == 10 and schema_path in files and opened             # the sentinels do see real reads
+
+
+def test_t7_formerly_unpublished_commands_still_succeed_with_the_env_backed_name(ks):
+    """The nine published requirements refuse only their omission: each of
+    the eight commands, given its requirements and the keystore name from
+    KLI_KEYSTORE_NAME instead of --name, still reaches its store and ends
+    as its T1 invocation does."""
+    paths = sorted({p for p, _ in FORMERLY_UNPUBLISHED})
+    assert len(paths) == 8
+    argvs = []
+    for path in paths:
+        argv = list(T1_CASES[path][0](ks))
+        i = argv.index("--name")
+        del argv[i:i + 2]
+        argvs.append(("--output", "json", *argv))
+    before = ks.snapshot()
+    results = ks.batch(argvs, env=dict(KLI_KEYSTORE_NAME=NAME))
+    for path, (code, out, err, opened, _, _) in zip(paths, results):
+        env = json.loads(out)
+        assert code == T1_CASES[path][1] and err == "" and env["ok"], (path, out)
+        assert opened, path
+    assert ks.snapshot() == before                              # reads and previews only
 
 
 # ---------------------------------------------------------------------------
