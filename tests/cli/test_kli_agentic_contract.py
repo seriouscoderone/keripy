@@ -924,36 +924,52 @@ def test_t7_published_required_inputs_agree_with_the_parser(template):
 def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
     """Every published requirement of every upgraded command, omitted alone
     from an otherwise valid invocation (each contacts replace field on its
-    own), in both modes through real dispatch: 2 INVALID_ARGUMENT from
-    intake, no prompt, lease, change, or store, configuration or input file
-    opened under the installation."""
+    own), and every requirement of each command that has several, omitted
+    together, in both modes through real dispatch: 2 INVALID_ARGUMENT from
+    intake naming the canonical flag of the first missing requirement in
+    schema order (W-67, architect #3427), no prompt, lease, change, or store,
+    configuration or input file opened under the installation."""
     prepare(ks, ())
     caps = upgraded(capabilities(ks))
-    cases = []
-    for path, cmd in sorted(caps.items()):
-        flags = {p["name"]: p["flags"] for p in cmd["parameters"]}
-        for field in sorted(cmd["input_schema"].get("required", [])):
-            argv = list(T1_CASES[path][0](ks))
+
+    def omit(path, flags, fields):
+        argv = list(T1_CASES[path][0](ks))
+        for field in fields:
             for flag in flags[field]:
                 if flag in argv:
                     i = argv.index(flag)
                     del argv[i:i + 2]
             assert not set(flags[field]) & set(argv)
-            cases.append((path, field, argv))
-    assert len(cases) == 17 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, _ in cases}
+        return argv
+
+    cases, several = [], []
+    for path, cmd in sorted(caps.items()):
+        flags = {p["name"]: p["flags"] for p in cmd["parameters"]}
+        required = cmd["input_schema"].get("required", [])
+        for field in sorted(required):
+            cases.append((path, field, omit(path, flags, [field]), flags[field][0]))
+        if len(required) > 1:
+            several.append((path, "+".join(required), omit(path, flags, required), flags[required[0]][0]))
+    assert len(cases) == 17 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
+    assert [(p, f, flag) for p, f, _, flag in several] == [
+        (("contacts", "replace"), "alias+prefix", "--alias"), (("sign",), "alias+text", "--alias"),
+        (("verify",), "prefix+text+signature", "--prefix")]
+    cases += several
     poison = os.path.join(ks.work, "prompted")
     before, leases = ks.snapshot(), ks.leases()
-    results = ks.batch([("--output", "json", *argv) for _, _, argv in cases] + [argv for _, _, argv in cases],
+    results = ks.batch([("--output", "json", *argv) for _, _, argv, _ in cases] + [argv for _, _, argv, _ in cases],
                        env=dict(KLI_CONTRACT_POISON=poison))
-    for (path, field, _), (code, out, err, *_) in zip(cases, results):
+    for (path, field, _, flag), (code, out, err, *_) in zip(cases, results):
         env = json.loads(out)
         assert code == 2 and err == "", (path, field, err)
         assert env["ok"] is False and env["data"] is None and env["meta"]["exit_code"] == 2, (path, field)
         assert (env["error"]["code"], env["error"]["category"]) == ("INVALID_ARGUMENT", "usage"), (path, field)
-    for (path, field, _), (code, out, err, *_) in zip(cases, results[len(cases):]):
+        assert env["error"]["details"]["argument"] == flag, (path, field, env["error"])
+    for (path, field, _, flag), (code, out, err, *_) in zip(cases, results[len(cases):]):
         assert code == 2 and out == "" and "INVALID_ARGUMENT" in err, (path, field, err)    # human mode
+        assert f"[INVALID_ARGUMENT]: an argument value is invalid ({flag})" in err, (path, field, err)
         assert "INTERNAL_ERROR" not in err
-    for (path, field, _), (code, out, err, opened, files, _) in zip(cases + cases, results):
+    for (path, field, *_), (code, out, err, opened, files, _) in zip(cases + cases, results):
         # intake validates the input against the sidecar: no store,
         # configuration or input file (such as --schema) is opened
         assert opened == [] and files == [], (path, field, opened, files)

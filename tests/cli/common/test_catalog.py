@@ -436,3 +436,83 @@ def test_r_upgraded_and_legacy_disagree_only_on_upgraded_paths():
     assert legacy.parse_args(["--name", "a", "--name", "b", "--alias", "x", "new"]).name == "b"
     with pytest.raises(err.KliError):
         upgraded.parse_known_args(["--name", "a", "--name", "b"])
+
+
+# ---------------------------------------------------------------------------
+# Section Q: a missing required input names its public flag (W-67,
+# D-CATALOG-REQUIRED-ARG, architect #3427). The first absent required key in
+# schema order maps to the parameter's canonical flag; a key with no declared
+# flag maps to nothing. The validator's text is never read and no input value
+# is ever echoed.
+# ---------------------------------------------------------------------------
+
+REQ_MARKER = "ZZ-req-value-W67"
+
+
+def _required_spec(required, **props):
+    spec = _repeat_spec()
+    schema = spec["input_schema"]
+    schema["properties"].update(props)
+    schema["required"] = list(required)
+    return spec
+
+
+def _missing(spec, values):
+    with pytest.raises(err.KliError) as info:
+        cat.validate_input(spec, values)
+    e = info.value
+    assert e.code == "INVALID_ARGUMENT" and e.exit_code == 2 and e.category.value == "usage"
+    assert e.message == err.public_message("INVALID_ARGUMENT")
+    assert REQ_MARKER not in str(e) + repr(vars(e))
+    return e.argument
+
+
+def test_q_a_single_missing_required_input_names_its_canonical_flag():
+    spec = _required_spec(["name"])
+    assert _missing(spec, {"sig": [REQ_MARKER]}) == "--name"
+    assert cat.validate_input(spec, {"name": REQ_MARKER}) == {"name": REQ_MARKER}
+
+
+def test_q_several_missing_name_the_first_absent_in_schema_order_not_parameter_order():
+    spec = _required_spec(["sig", "verbose", "name"])        # parameters declare name, verbose, sig
+    assert _missing(spec, {}) == "--signature"
+    assert _missing(spec, {"sig": [REQ_MARKER]}) == "--verbose"
+    assert _missing(spec, {"sig": [REQ_MARKER], "verbose": True}) == "--name"
+    assert _missing(spec, {"verbose": False, "many": [REQ_MARKER]}) == "--signature"
+
+
+def test_q_a_required_key_without_a_declared_flag_names_nothing():
+    assert _missing(_required_spec(["new"]), {"name": REQ_MARKER}) is None          # positional
+    ghost = _required_spec(["ghost"], ghost={"type": "string"})                      # no parameter
+    assert _missing(ghost, {"name": REQ_MARKER}) is None
+    assert _missing(_required_spec(["ghost", "name"], ghost={"type": "string"}), {}) is None
+
+
+def test_q_the_flag_comes_from_the_schema_not_the_validator_text():
+    # jsonschema words this "\"it's\" is a required property"; a text parser
+    # would misread the quoting, the schema key is exact
+    spec = _required_spec(["it's"], **{"it's": {"type": "string"}})
+    spec["parameters"].append({"name": "it's", "flags": ["--its"], "arity": "1", "secret": False, "env": []})
+    assert _missing(spec, {"name": REQ_MARKER}) == "--its"
+
+
+def test_q_errors_other_than_required_keep_their_argument():
+    spec = _required_spec(["name"])
+    assert _missing(spec, {"name": 1}) == "--name"                                   # wrong type at a path
+    assert _missing(spec, {"name": REQ_MARKER, REQ_MARKER: 1}) is None               # unknown property
+
+
+@pytest.mark.parametrize("path,present,expected", [
+    (("verify",), (), "--prefix"),
+    (("verify",), ("prefix",), "--text"),
+    (("verify",), ("prefix", "text"), "--signature"),
+    (("contacts", "replace"), (), "--alias"),
+    (("contacts", "replace"), ("alias",), "--prefix"),
+    (("sign",), (), "--alias"),
+    (("vc", "schema", "import_"), (), "--schema"),
+    (("contacts", "rename"), (), "--alias"),
+])
+def test_q_installed_descriptors_name_the_first_missing_flag(path, present, expected):
+    spec = cat.describe(path)
+    values = {k: REQ_MARKER for k in present}
+    assert _missing(spec, values) == expected

@@ -211,6 +211,12 @@ more exactly.
 Every option a command's parser requires, other than one that can come from
 an environment variable (such as `--name` from `KLI_KEYSTORE_NAME`), is listed
 in its `input_schema.required`, and the suite checks the two agree exactly.
+Leaving one out is 2 `INVALID_ARGUMENT`, refused before any store or input
+file is opened, in both modes. `error.details.argument` is the option's
+canonical flag (the first in its `flags`), and human mode adds it to the
+message: `kli: error [INVALID_ARGUMENT]: an argument value is invalid
+(--alias)`. When several are missing, the error names the first one in
+`input_schema.required` order.
 
 ## Upgraded commands
 
@@ -236,14 +242,6 @@ Held back and still legacy: `witness start`, `witness demo` and
 `multisig demo`. There is no `--head-dir` or `--node` option and no
 `kli node` command yet.
 
-### Known gaps
-
-- Leaving out a required option is 2 `INVALID_ARGUMENT`, refused before any
-  store or input file is opened, in both modes. The error does not yet name
-  the missing option: `error.argument` is null and the human message is the
-  generic "an argument value is invalid". Read `input_schema.required` from
-  `--describe` to see what is needed.
-
 ## The contract suite
 
 `tests/cli/test_kli_agentic_contract.py` checks all of this against real
@@ -265,7 +263,7 @@ there too, and the test fails if any store opens outside it.
 | T4 | `--dry-run` on all 12 approval commands: 10, byte-identical stores, deterministic token, applied once, never replayed; every preview's `data` validates against the shared preview schema and the command's `result_schema`, each added store label appears in the preview that emits it, and an unknown store or extra anchor field is rejected |
 | T5 | passcode sentinels through env, file, descriptor and argv, plus wrong and unsafe files; generated salts and passcodes |
 | T6 | a keystore held by another process: 6 within `--lock-timeout`, nothing changed, other keystores free |
-| T7 | `--describe`, `kli schema` and `kli capabilities` agree, with a recomputed `catalog_revision`; results match `result_schema`; required inputs match the parser exactly; each of the 17 required inputs, left out alone, is 2 `INVALID_ARGUMENT` in both modes with no prompt, lease, change, or store or input file opened (checked with open and store-open sentinels, plus a control that shows them firing); the same commands still work with `--name` taken from `KLI_KEYSTORE_NAME` |
+| T7 | `--describe`, `kli schema` and `kli capabilities` agree, with a recomputed `catalog_revision`; results match `result_schema`; required inputs match the parser exactly; each of the 17 required inputs, left out alone, and all of a command's required inputs left out together, is 2 `INVALID_ARGUMENT` naming the first missing flag in both modes, with no prompt, lease, change, or store or input file opened (checked with open and store-open sentinels, plus a control that shows them firing); the same commands still work with `--name` taken from `KLI_KEYSTORE_NAME` |
 | T8 | no library module imports `keri.cli`; held commands stay legacy; sidecars and schemas ship as package data |
 | T9 | `rotate`, `interact` and `incept` results equal the accepted key state and stored event; `event` shows the same |
 

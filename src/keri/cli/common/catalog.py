@@ -533,7 +533,12 @@ def normalize_input(spec, namespace):
 
 def validate_input(spec, values):
     """Validate normalized public input against the descriptor's input
-    schema (ADR-002 §6); violations are usage errors naming the flag."""
+    schema (ADR-002 §6); violations are usage errors naming the flag.
+
+    A missing requirement at the root names the canonical flag of the first
+    absent key in the schema's own required order; a key with no declared
+    flag names nothing. The validator's message is never read and no input
+    value is echoed (W-67, architect #3427)."""
     schema = spec["input_schema"]
     if schema is None:
         raise errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command")
@@ -544,10 +549,20 @@ def validate_input(spec, values):
         argument = None
         if ve.path:
             argument = flags_by_name.get(str(ve.path[0]))
-        elif ve.validator == "additionalProperties":
-            argument = None
+        elif ve.validator == "required":
+            argument = _missing_flag(spec, ve.validator_value, values)
         raise errors.usage_error("INVALID_ARGUMENT", argument=argument) from None
     return values
+
+
+def _missing_flag(spec, required, values):
+    """Canonical flag of the first key in `required` absent from `values`,
+    or None when that key is no flagged parameter."""
+    absent = next((key for key in required if key not in values), None)
+    for p in spec["parameters"]:
+        if p["name"] == absent:
+            return p["flags"][0] if p["flags"] else None
+    return None
 
 
 def _canonical(obj):
