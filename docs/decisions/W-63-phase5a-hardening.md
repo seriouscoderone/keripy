@@ -41,23 +41,38 @@ cleanup, new locks, changes to other primitives or production VDR edits.
    Inspect raw proems. Seed two old copies with distinct proems and prove
    replay adds none and deletes neither. Demonstrate cross-key suppression
    and duplicate growth on the parent. Verify the read and append share a writer.
-2. Use temporary real Reger/Tevery and signed events with the W-59 helpers
-   (test_eventing.py:1194–1340). In separate fixtures queue an sn=1 revocation
-   in `oots` missing its sn=0 issuance with valid anchor evidence, and one
-   in `taes` with predecessor present and a recorded KEL couple that does
-   not seal it. Count physical rows by prefix, sn and digest, never via a set.
-   Show growth on the parent. After each of four real retry passes and
-   redelivery expect exactly one pending copy and no accepted sn=1 event.
-   Supply the missing issuance or correct sealing evidence in the fixture.
-   For taes, pin the genuine new sealing couple at the event digest key
-   in the test only (advisor W-59-retry-growth-repro.py:49). The original
-   ancs.put preserves an existing couple. Verify the replacement by readback.
-   Require drain, one matching accepted sn=1 TEL entry and stability on
-   another pass. Retain F-66 missing-couple retention, missing-couple OOO
-   rejection, F-67 digest-specific removal and independent sibling/order tests.
+2. Follow F-72 (W-63-Q1-advisor-response.md and W-63-Q1-repro-fixtures.py,
+   reproduced at 5ff4214a). Use separate temporary issuer and validator
+   Haberies, a real Reger/Tevery and signed KEL replay. For each sn=1
+   revocation count physical rows by prefix, sn and digest initially, after
+   each of four retry passes, then after each of two unchanged redeliveries
+   through processEvent. Require seven counts of one and no accepted sn=1
+   event while pending. Check OutOfOrderError for T1 and MissingAnchorError
+   for T2–T4. Reproduce parent counts of 1,2,4,8,16,17,18 for T1–T3 and
+   1,1,1,1,1,2,3 for T4. The advisor model illustrates counts only.
+   Its pre-read outside the writer does not satisfy Part 1.
+
+   - T1, oots. Deliver the sealing KEL first. Withhold sn=0 issuance until
+     retries finish, then process issuance and run one out-of-order pass.
+   - T2, taes. Accept issuance and supply the correct revocation couple
+     while withholding its KEL interaction. Deliver that interaction after
+     retries and run one anchorless pass.
+   - T3, taes. Accept issuance and use its existing, non-sealing couple for
+     revocation. After retries, anchor revocation, deliver the updated KEL
+     and redeliver revocation via processEvent with the correct couple.
+     Require acceptance with the original stored couple unchanged, then
+     one anchorless pass to remove the stale row. No direct store repair.
+   - T4, taes. Accept issuance and omit the revocation couple entirely.
+     Verify absent ancs and F-66 retention through passes and redeliveries.
+     On the parent, show both redeliveries grow the row count to two
+     then three. After the fix both must leave exactly one row.
+     Keep the existing W-59 missing-couple drain control.
+
+   Require zero matching escrow rows and exactly one matching accepted sn=1
+   TEL entry after each T1–T3 drain, stable on another pass. Preserve W-59
+   missing-couple OOO rejection and F-67 digest-specific sibling removal.
 3. Run the full DB, VDR and CLI suites with isolated roots. Report parent
-   failures,
-   per-pass counts, drain evidence and regression totals.
+   failures, per-pass counts, drain evidence and regression totals.
 
 ## Part 2 • W-65 • dev-commands • ADR-002 and ADR-004
 
