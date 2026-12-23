@@ -28,6 +28,14 @@ until process teardown and the result is never a clean success.
 Outcomes keep only fixed (kind, code) pairs and observation states: no
 exception text, traceback, secret, configuration or stored URL.
 
+Wave D (W-90, P6 "D seam and process boundary", rulings W-90/Q1b-Q1d): only
+inside the detached child, while run_child's execution-local state is set
+(node_control.active()), the same run also publishes PID v2, hands the
+checked node.log to the store-free sink, binds and services the private
+control socket, sends the ready frame through the adapter's sink and keeps
+ticking the graph and control until the parent's matching commit before
+startup retires. A foreground run never sees that state and is unchanged.
+
 Private internal module.
 """
 import json
@@ -41,7 +49,7 @@ from types import MappingProxyType
 
 from hio.base import doing
 
-from . import node_admission, node_coordination, node_witness
+from . import node_admission, node_control, node_coordination, node_witness
 from .types import Observation, ServiceFailure, ServiceOutcome
 
 TOCK = 0.03125                       # directing.py:620-625 cadence
@@ -68,6 +76,7 @@ _STATE = ("invalid_state", "INVALID_STATE")
 _INTERRUPTED = ("interrupted", "INTERRUPTED")
 _INTERNAL = ("internal", "INTERNAL_ERROR")
 _PUBLICATION = ("internal", "PUBLICATION_FAILED")
+_DEADLINE = ("deadline", "OPERATION_TIMEOUT")
 
 _now = time.monotonic
 _sleep = time.sleep
@@ -90,28 +99,53 @@ def _ready_name_ok(name):
             and not name.endswith(".tmp"))
 
 
+def screen(role, expected_aid, duration_s, ready_name):
+    """The pure request checks every node run makes first (also start_node's,
+    before any effect): None, or the refusal pair."""
+    if type(role) is not str:
+        return _INVALID
+    if _DRIVERS.get(role) is None:
+        return _UNSUPPORTED if role in _KNOWN_ROLES else _INVALID
+    if (type(expected_aid) is not str or _AID.fullmatch(expected_aid) is None or not _duration_ok(duration_s)
+            or not _ready_name_ok(ready_name)):
+        return _INVALID
+    return None
+
+
 def run_node(address, *, role, expected_aid, authorized, budget, lock_timeout_s,
              duration_s, ready_name, passcode, select_root, publish, observe):
     """Run one foreground node until its duration ends, a signal or
     cancellation is observed, or it fails. Returns the single terminal
     ServiceOutcome, only after drain. Success data is the stopped object."""
-    if type(role) is not str:
-        return _refused(_INVALID)
-    driver = _DRIVERS.get(role)
-    if driver is None:
-        return _refused(_UNSUPPORTED if role in _KNOWN_ROLES else _INVALID)
-    if (type(expected_aid) is not str or _AID.fullmatch(expected_aid) is None or not _duration_ok(duration_s)
-            or not _ready_name_ok(ready_name) or not callable(publish) or not callable(observe)
-            or not (passcode is None or callable(passcode))):
+    daemon = node_control.active()
+    if daemon is not None:
+        daemon.entered = True
+    outcome = _run_node(daemon, address, role=role, expected_aid=expected_aid, authorized=authorized,
+                        budget=budget, lock_timeout_s=lock_timeout_s, duration_s=duration_s,
+                        ready_name=ready_name, passcode=passcode, select_root=select_root, publish=publish,
+                        observe=observe)
+    if daemon is not None:
+        daemon.finish(outcome)        # failure frame before commit; stopped frames only after clean release
+    return outcome
+
+
+def _run_node(daemon, address, *, role, expected_aid, authorized, budget, lock_timeout_s,
+              duration_s, ready_name, passcode, select_root, publish, observe):
+    pair = screen(role, expected_aid, duration_s, ready_name)
+    if pair is not None:
+        return _refused(pair)
+    if not callable(publish) or not callable(observe) or not (passcode is None or callable(passcode)):
         return _refused(_INVALID)
     if authorized is not True:
         return _refused(_NO_CONSENT)
     if passcode is None:
         return _refused(_NO_PASSCODE)
-    node = _Node(driver, role, address, expected_aid, budget, duration_s, ready_name, passcode, publish, observe)
+    node = _Node(_DRIVERS[role], role, address, expected_aid, budget, duration_s, ready_name, passcode, publish,
+                 observe, daemon)
     outcome = node_coordination.run_session(address, authorized=authorized, budget=budget,
                                             select_root=select_root, preflight=node_admission.preflight,
-                                            work=node.work, guard=node.guard, lock_timeout_s=lock_timeout_s)
+                                            work=node.work, guard=node.guard, lock_timeout_s=lock_timeout_s,
+                                            identity=None if daemon is None else daemon.tokens)
     return node.freeze(outcome)
 
 
@@ -202,7 +236,8 @@ class _Node:
     """One run_node invocation: the work and guard the session calls."""
 
     def __init__(self, driver, role, address, expected_aid, budget, duration_s, ready_name, passcode,
-                 publish, observe):
+                 publish, observe, daemon=None):
+        self.daemon = daemon         # the detached child's state (Wave D), None in the foreground
         self.driver, self.role, self.address = driver, role, address
         self.expected_aid, self.budget, self.duration_s = expected_aid, budget, duration_s
         self.ready_name, self.passcode = ready_name, passcode
@@ -226,7 +261,8 @@ class _Node:
             self.diagnostics.append(code)
 
     def signalled(self):
-        return self.observe() is not None or self.budget.cancel.requested
+        return (self.observe() is not None or self.budget.cancel.requested
+                or (self.daemon is not None and self.daemon.observe()))
 
     def freeze(self, outcome):
         """After cleanup and before serialization: a signal defeats a
@@ -239,17 +275,38 @@ class _Node:
     # -- session callbacks ----------------------------------------------------
 
     def guard(self, session):
-        """Under every lock, before any store opens: no ready destination."""
-        if self.ready_name is None:
-            return
+        """Under every lock, before any store opens: no ready destination,
+        then (detached child only) the log sink and control socket."""
+        if self.ready_name is not None:
+            pair = None
+            try:
+                os.stat(self.ready_name, dir_fd=session.run_fd, follow_symlinks=False)
+                pair = _EXISTS
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pair = _STATE
+            if pair is not None:
+                session.refuse(*pair)
+        if self.daemon is not None:
+            self.attach(session)
+
+    def attach(self, session):
+        """Detached child only, under every lock and before any store opens:
+        the checked node.log goes to the sink, then the control socket is
+        registered and bound."""
+        def state():
+            if self.daemon.stopping or session.state == "draining":
+                return "draining"
+            return "ready" if session.state == "ready" else "starting"
+
         pair = None
         try:
-            os.stat(self.ready_name, dir_fd=session.run_fd, follow_symlinks=False)
-            pair = _EXISTS
-        except FileNotFoundError:
-            pass
+            self.daemon.attach(session.run_fd, session.generation, register=session.register, state=state)
+        except node_control.ControlError as err:
+            pair = err.pair
         except OSError:
-            pair = _STATE
+            pair = _INTERNAL
         if pair is not None:
             session.refuse(*pair)
 
@@ -304,9 +361,23 @@ class _Node:
         if live != {id(doer) for doer in graph.doers}:
             session.refuse(*_INTERNAL)
 
+    def serve(self, session):
+        """Detached child only: one bounded control and channel step; a lost
+        sink leaves output custody uncertain, which is internal."""
+        if self.daemon is None:
+            return
+        alive = True
+        try:
+            alive = self.daemon.serve()
+        except node_control.ControlError:
+            alive = False
+        if not alive:
+            session.refuse(*_INTERNAL)
+
     def tick(self, session, graph, doist):
         doist.recur()
         self.alive(session, graph, doist)
+        self.serve(session)                  # once per tick, even when a recurrence overran the tock
         while not doist.timer.expired:
             if self.signalled():
                 session.refuse(*_INTERRUPTED)
@@ -343,6 +414,8 @@ class _Node:
         if failed:
             session.refuse(*_PUBLICATION)
         self.check(session, startup=True)    # startup retires only after publication
+        if self.daemon is not None:
+            self.handoff(session, graph, doist, origin)
         due = _now() + _CHECK_EVERY
         while self.duration_s is None or _now() - origin < self.duration_s:
             self.tick(session, graph, doist)
@@ -353,6 +426,34 @@ class _Node:
                 session.refuse(*_INTERRUPTED)
         return {"schema_version": "1", "kind": "keri.node.stopped", "role": self.role,
                 "generation": session.generation, "aid": graph.aid, "reason": "duration-expired"}
+
+    def handoff(self, session, graph, doist, origin):
+        """Detached child only (W-90/Q1c): keep ticking the graph and the
+        bounded control socket until the parent's matching commit, then
+        recheck liveness, cancellation, the startup deadline and the duration
+        before confirming. Expiry, cancellation or a lost parent drains."""
+        while True:
+            self.tick(session, graph, doist)
+            self.check(session, startup=True)
+            if self.duration_s is not None and _now() - origin >= self.duration_s:
+                session.refuse(*_DEADLINE)
+            generation = self.daemon.commit_requested()
+            if generation is None:
+                continue
+            if generation != session.generation:
+                session.refuse(*_STATE)
+            self.alive(session, graph, doist)
+            self.check(session, startup=True)
+            if self.duration_s is not None and _now() - origin >= self.duration_s:
+                session.refuse(*_DEADLINE)
+            failed = False
+            try:
+                self.daemon.confirm(generation)
+            except node_control.ControlError:
+                failed = True
+            if failed:
+                session.refuse(*_INTERNAL)
+            return
 
     def ready(self, session, graph):
         pair = None
@@ -477,7 +578,11 @@ class _Node:
             quiet = _remaining(doist, owners) == 0
         for close in reversed(stack):
             attempt(close)
-        evidence = quiet and all(sock.fileno() == -1 for sock in sockets) and not (_socket_census() - census)
+        extra = _socket_census() - census
+        if self.daemon is not None:
+            mine = self.daemon.control_fds()             # control clients outlive the graph by design
+            extra = {entry for entry in extra if entry[0] not in mine}
+        evidence = quiet and all(sock.fileno() == -1 for sock in sockets) and not extra
         if evidence:
             if self.started:
                 session.network = "complete"

@@ -62,6 +62,11 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _GENERATION = re.compile(r"[0-9a-f]{32}")
 _STATES = ("starting", "ready", "draining", "stopped")
 _FIELDS = frozenset(("schema_version", "pid", "generation", "state"))
+# Wave D PID v2 (P6 22ba121a "Identity, metadata and cooperative control"):
+# only the detached child publishes it; foreground and b2 publish only v1.
+_FIELDS_V2 = _FIELDS | frozenset(("start_time", "boot_id"))
+_TOKEN = re.compile(r"[\x21-\x7e](?:[\x20-\x7e]{0,126}[\x21-\x7e])?")
+_HEAD_MAX = 4096
 _DENIED = (errno.EACCES, errno.EPERM)
 _NOT_DIR = (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM)
 
@@ -253,10 +258,13 @@ def _parse(data):
         record = json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise _Stop(_CHANGED) from None
-    if type(record) is not dict or set(record) != _FIELDS:
+    if type(record) is not dict or set(record) not in (_FIELDS, _FIELDS_V2):
         raise _Stop(_CHANGED)
     pid, generation, state = record["pid"], record["generation"], record["state"]
-    if (type(record["schema_version"]) is not str or record["schema_version"] != "1"
+    version = "1" if set(record) == _FIELDS else "2"
+    if version == "2" and not (_token(record["start_time"]) and _token(record["boot_id"])):
+        raise _Stop(_CHANGED)
+    if (type(record["schema_version"]) is not str or record["schema_version"] != version
             or type(pid) is not int or pid <= 0
             or type(generation) is not str or not _GENERATION.fullmatch(generation)
             or type(state) is not str or state not in _STATES):
@@ -264,11 +272,48 @@ def _parse(data):
     return record
 
 
+def _token(value):
+    """A PID v2 identity token: 1-128 printable ASCII, no surrounding space."""
+    return type(value) is str and len(value) <= 128 and _TOKEN.fullmatch(value) is not None
+
+
+def _read_meta(run_fd):
+    """(key, record) of the present node.json, or None when absent. Unsafe
+    kind, owner, mode or link count refuses as unsafe; a record that is not
+    one of the closed shapes refuses as invalid state."""
+    try:
+        entry = os.stat(_META, dir_fd=run_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _Stop(_UNSAFE_PATH) from None
+    if not _private_file(entry):
+        raise _Stop(_UNSAFE_PATH)
+    try:
+        fd = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=run_fd)
+    except OSError:
+        raise _Stop(_UNSAFE_PATH) from None
+    try:
+        st = os.fstat(fd)
+        if _key(st) != _key(entry) or not _private_file(st):
+            raise _Stop(_CHANGED)
+        data = b""
+        while len(data) <= _META_MAX:
+            chunk = os.read(fd, _META_MAX + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    return _key(entry), _parse(data)
+
+
 class _Run:
     """State of one invocation. Built after validation and consent, used once."""
 
-    def __init__(self, nplan, budget, select_root, lock_timeout_s, pairs=_PAIRS):
+    def __init__(self, nplan, budget, select_root, lock_timeout_s, pairs=_PAIRS, identity=None):
         self.pairs = pairs
+        self.identity = identity      # (start_time, boot_id): the detached child publishes PID v2
         self.plan = nplan
         self.budget = budget
         self.select_root = select_root
@@ -556,34 +601,8 @@ class _Run:
             return None
 
     def read_meta(self):
-        """(key, record) of the present node.json, or None when absent.
-        Unsafe kind, owner, mode or link count refuses as unsafe; a record
-        that is not the closed schema refuses as invalid state."""
-        try:
-            entry = os.stat(_META, dir_fd=self.run_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            raise _Stop(_UNSAFE_PATH) from None
-        if not _private_file(entry):
-            raise _Stop(_UNSAFE_PATH)
-        try:
-            fd = os.open(_META, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.run_fd)
-        except OSError:
-            raise _Stop(_UNSAFE_PATH) from None
-        try:
-            st = os.fstat(fd)
-            if _key(st) != _key(entry) or not _private_file(st):
-                raise _Stop(_CHANGED)
-            data = b""
-            while len(data) <= _META_MAX:
-                chunk = os.read(fd, _META_MAX + 1 - len(data))
-                if not chunk:
-                    break
-                data += chunk
-        finally:
-            os.close(fd)
-        return _key(entry), _parse(data)
+        """(key, record) of the present node.json, or None when absent."""
+        return _read_meta(self.run_fd)
 
     def publish(self, state):
         """Write the closed record to a fresh exclusive temporary, sync it,
@@ -596,8 +615,10 @@ class _Run:
             if prior is None or prior[0] != self.published or prior[1]["generation"] != self.generation:
                 raise _Stop(_CHANGED)                              # not ours any more: preserve it
             expect = self.published
-        data = json.dumps({"schema_version": "1", "pid": os.getpid(), "generation": self.generation,
-                           "state": state}, separators=(",", ":")).encode("utf-8")
+        record = {"schema_version": "1", "pid": os.getpid(), "generation": self.generation, "state": state}
+        if self.identity is not None:
+            record.update(schema_version="2", start_time=self.identity[0], boot_id=self.identity[1])
+        data = json.dumps(record, separators=(",", ":")).encode("utf-8")
         name = f".node.json.{self.generation}.{self.seq}.tmp"
         self.seq += 1
         self.uncertain = True
@@ -841,7 +862,8 @@ def _admissible(address, authorized, budget, select_root, preflight, lock_timeou
     return nplan
 
 
-def run_session(address, *, authorized, budget, select_root, preflight, work, guard=None, lock_timeout_s=None):
+def run_session(address, *, authorized, budget, select_root, preflight, work, guard=None, lock_timeout_s=None,
+                identity=None):
     """Admit one existing node graph exactly as probe_existing does, then call
     work(session) under the same locks, claims and generation. work returns the
     success value (a mapping, or None) or raises through session.refuse. The
@@ -849,10 +871,121 @@ def run_session(address, *, authorized, budget, select_root, preflight, work, gu
     which keeps every custody until process teardown and is never a clean
     result. guard(session), when given, runs under every lock after the
     starting record and before the first store opens. Returns the single
-    terminal ServiceOutcome."""
+    terminal ServiceOutcome. identity, given only by the detached child
+    (Wave D), is its frozen (start_time, boot_id): the record is then PID v2."""
     if not callable(work) or not (guard is None or callable(guard)):
+        return _refused(_INVALID_INPUT)
+    if identity is not None and not (type(identity) is tuple and len(identity) == 2
+                                     and all(_token(t) for t in identity)):
         return _refused(_INVALID_INPUT)
     nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s)
     if isinstance(nplan, ServiceOutcome):
         return nplan
-    return _Run(nplan, budget, select_root, lock_timeout_s, pairs=_RUN_PAIRS).execute(preflight, work, guard)
+    return _Run(nplan, budget, select_root, lock_timeout_s, pairs=_RUN_PAIRS,
+                identity=identity).execute(preflight, work, guard)
+
+
+# ---------------------------------------------------------------------------
+# Wave D: a store-free, claim-free view of R/run for status, stop and start
+# ---------------------------------------------------------------------------
+
+class RunRefused(Exception):
+    """inspect_run's typed refusal: .pair is a fixed (kind, code) pair."""
+
+    def __init__(self, pair):
+        super().__init__(pair[1])
+        self.pair = pair
+
+
+def _head_ok(head_dir):
+    return (type(head_dir) is str and head_dir.startswith("/") and head_dir != "/" and len(head_dir) <= _HEAD_MAX
+            and not any(ord(c) < 0x20 or ord(c) == 0x7f for c in head_dir)
+            and os.path.normpath(head_dir) == head_dir and not head_dir.startswith("//"))
+
+
+def _probe_lock(run_fd):
+    """missing, free or busy: the existing stable node.lock probed shared and
+    nonblocking, released immediately. Never creates it."""
+    try:
+        fd = os.open(_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=run_fd)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        raise RunRefused(_UNSAFE_LOCK) from None
+    try:
+        st = os.fstat(fd)
+        entry = os.stat(_LOCK, dir_fd=run_fd, follow_symlinks=False)
+        if not _private_file(st) or _key(st) != _key(entry):
+            raise RunRefused(_UNSAFE_LOCK)
+        try:
+            _flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as ex:
+            if ex.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                return "busy"
+            raise RunRefused(_UNSAFE_LOCK) from None
+        _flock(fd, fcntl.LOCK_UN)
+        return "free"
+    except OSError:
+        raise RunRefused(_UNSAFE_LOCK) from None
+    finally:
+        os.close(fd)
+
+
+class RunView:
+    """The pinned R/run descriptor chain plus one observation of the node lock,
+    the node.json record and the entry names. Holds no lock."""
+
+    def __init__(self, head_dir, fds, keys):
+        self.head_dir = head_dir
+        self.fds, self.keys = fds, keys
+        self.lock = None             # missing, free or busy
+        self.meta = None             # (key, record), None when absent, or "malformed"
+        self.entries = ()
+
+    @property
+    def run_fd(self):
+        return self.fds[-1]
+
+    def refresh(self):
+        self.lock = _probe_lock(self.run_fd)
+        try:
+            self.meta = _read_meta(self.run_fd)
+        except _Stop as stop:
+            if (stop.kind, stop.code) == _UNSAFE_PATH:
+                raise RunRefused(_UNSAFE_PATH) from None
+            self.meta = "malformed"
+        self.entries = tuple(sorted(_listdir(self.run_fd)))
+        return self
+
+    def unchanged(self):
+        """The path still names the retained directories."""
+        try:
+            fds, keys = _walk(self.head_dir + "/run", owned_from=len(self.keys) - 3, unsafe=_CHANGED,
+                              missing=_CHANGED)
+        except _Stop:
+            return False
+        _close_all(fds)
+        return keys == self.keys and [_key(os.fstat(fd)) for fd in self.fds] == self.keys
+
+    def close(self):
+        fds, self.fds = self.fds, []
+        _close_all(fds)
+
+
+def inspect_run(head_dir):
+    """Validate R/run under an explicit absolute head with the same safe walk
+    as a run (no creation, no installation claims), then observe it once.
+    Raises RunRefused for invalid, unsafe or missing paths."""
+    if not _head_ok(head_dir):
+        raise RunRefused(_INVALID_INPUT)
+    owned_from = len([p for p in head_dir.split("/") if p]) - 1
+    try:
+        fds, keys = _walk(head_dir + "/run", owned_from=owned_from, unsafe=_UNSAFE_PATH, missing=_MISSING)
+    except _Stop as stop:
+        raise RunRefused((stop.kind, stop.code)) from None
+    view = RunView(head_dir, fds, keys)
+    try:
+        return view.refresh()
+    except BaseException:
+        view.close()
+        raise
