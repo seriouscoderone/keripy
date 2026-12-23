@@ -13,6 +13,13 @@ bounded R/run/node.json PID/generation record (starting, then draining, then
 removal), the cleanup stack of closers registered by the caller's preflight
 inspection, and the single terminal ServiceOutcome.
 
+run_session (ADR-011 Wave C, P6-ADR011-step-c-and-daemon.md at 22ba121a,
+"Continuous admission and setup") reuses the same private session for the
+foreground node: identical validation, consent, lock order, claims, readonly
+admission and cleanup custody, then hands the admitted session to one work
+callable that keeps the same generation from starting publication through
+drain. probe_existing is unchanged in behavior.
+
 Private internal module. It never renders, exits, logs, installs a signal
 handler, starts a thread, signals a recorded PID, opens a store itself or
 returns a path, handle, capability or readiness claim. Checks against other
@@ -87,6 +94,16 @@ _INTERRUPTED = ("interrupted", "INTERRUPTED")
 _INTERNAL = ("internal", "INTERNAL_ERROR")
 _CLEANUP = ("internal", "CLEANUP_FAILED")
 
+# The continuous node (run_session) adds only existing public pairs: an
+# unsupported role, failed keystore authentication, an existing ready file and
+# a failed ready publication.
+_RUN_PAIRS = _PAIRS | frozenset({
+    ("invalid_input", "UNSUPPORTED_CAPABILITY"),
+    ("authentication", "KEYSTORE_AUTH_FAILED"),
+    ("invalid_state", "DESTINATION_EXISTS"),
+    ("internal", "PUBLICATION_FAILED"),
+})
+
 
 class _Stop(Exception):
     """Private terminal stop carrying one fixed (kind, code) pair from the
@@ -115,14 +132,14 @@ class _ObservedLease(Lease):
         return result
 
 
-def _observation(local="unchanged", cleanup="complete"):
-    return Observation(local=local, network="not-started", cleanup=cleanup, stage="bootstrap",
+def _observation(local="unchanged", cleanup="complete", network="not-started"):
+    return Observation(local=local, network=network, cleanup=cleanup, stage="bootstrap",
                        aid=None, sn=None, said=None)
 
 
-def _refused(pair, local="unchanged", cleanup="complete"):
+def _refused(pair, local="unchanged", cleanup="complete", network="not-started"):
     return ServiceOutcome(value=None, failure=ServiceFailure(kind=pair[0], code=pair[1]),
-                          observation=_observation(local, cleanup))
+                          observation=_observation(local, cleanup, network))
 
 
 def _valid_timeout(value):
@@ -250,7 +267,8 @@ def _parse(data):
 class _Run:
     """State of one invocation. Built after validation and consent, used once."""
 
-    def __init__(self, nplan, budget, select_root, lock_timeout_s):
+    def __init__(self, nplan, budget, select_root, lock_timeout_s, pairs=_PAIRS):
+        self.pairs = pairs
         self.plan = nplan
         self.budget = budget
         self.select_root = select_root
@@ -275,6 +293,9 @@ class _Run:
         self.cleanup_failed = False
         self.cleanup_unknown = False
         self.finished = False
+        self.state = None            # the last node.json state this run published
+        self.hold = False            # unresolved active owners: keep custody until process teardown
+        self.network = "not-started"
 
     # -- callbacks handed to the preflight inspection ----------------------
 
@@ -287,7 +308,7 @@ class _Run:
 
     def refuse(self, kind, code, *, cleanup_failed=False):
         """Never returns: raises the private stop for a table pair."""
-        if (kind, code) not in _PAIRS or type(cleanup_failed) is not bool:
+        if (kind, code) not in self.pairs or type(cleanup_failed) is not bool:
             raise _Stop(_INTERNAL, cleanup_failed=cleanup_failed is True)
         raise _Stop((kind, code), cleanup_failed=cleanup_failed)
 
@@ -309,7 +330,7 @@ class _Run:
 
     # -- the whole admission, in order ---------------------------------------
 
-    def body(self, preflight):
+    def body(self, preflight, guard=None):
         self.check()
         self.root = self.choose_root()
         self.check()
@@ -328,6 +349,9 @@ class _Run:
         self.check()
         self.publish("starting")
         self.checkpoint()
+        if guard is not None:
+            guard(self)               # under every lock, before any store opens
+            self.checkpoint()
         for kind, _path in self.plan.targets:
             self.check()
             self.checkpoint()
@@ -603,6 +627,7 @@ class _Run:
             _rename(name, _META, src_dir_fd=self.run_fd, dst_dir_fd=self.run_fd)
             self.temps.remove(temp)
             self.published = _key(st)
+            self.state = state
             if state == "starting" and expect is not None:
                 self.created = True       # the verified stale record is gone for good (architect #3831)
         finally:
@@ -661,8 +686,16 @@ class _Run:
                 self.cleanup_failed = True
                 pending.append(exc)
 
-        if self.published is not None:
+        if self.published is not None and self.state != "draining":
             attempt(lambda: self.publish("draining"))
+        if self.hold:
+            # Active owners could not be shown quiescent: stores, record, lease and
+            # node lock stay held until process teardown, never a clean result.
+            self.cleanup_failed = True
+            self.finished = True
+            if pending:
+                raise pending[0]
+            return
         for close in reversed(self.closers):
             def step(close=close):
                 try:
@@ -733,11 +766,14 @@ class _Run:
             pair = _INTERNAL
         return _Stop(pair, cleanup_failed=cleanup)
 
-    def execute(self, preflight):
+    def execute(self, preflight, work=None, guard=None):
         stop = None
+        value = None
         try:
             try:
-                self.body(preflight)
+                self.body(preflight, guard)
+                if work is not None:
+                    value = work(self)
             except _Stop as caught:
                 stop = caught
             except Exception as exc:  # noqa: BLE001 - mapped by type, no text kept
@@ -750,9 +786,9 @@ class _Run:
                         stop = _Stop(_CHANGED)
         finally:
             self.cleanup()
-        return self.outcome(stop)
+        return self.outcome(stop, value, work is not None)
 
-    def outcome(self, stop):
+    def outcome(self, stop, value=None, continuous=False):
         if self.cleanup_failed:
             cleanup = "failed"
         elif self.cleanup_unknown or self.retained:
@@ -767,9 +803,12 @@ class _Run:
             local = "unchanged"
         if stop is None:
             if cleanup == "complete":
-                return ServiceOutcome(value={"checked": True}, failure=None, observation=_observation(local, cleanup))
+                if not continuous:
+                    value = {"checked": True}
+                return ServiceOutcome(value=value, failure=None,
+                                      observation=_observation(local, cleanup, self.network))
             stop = _Stop(_CLEANUP)
-        return _refused((stop.kind, stop.code), local, cleanup)
+        return _refused((stop.kind, stop.code), local, cleanup, self.network)
 
 
 def probe_existing(address, *, authorized, budget, select_root, preflight, lock_timeout_s=None):
@@ -777,6 +816,15 @@ def probe_existing(address, *, authorized, budget, select_root, preflight, lock_
     lease, then release everything. Returns a ServiceOutcome whose value is
     exactly {"checked": True} on success, otherwise a fixed failure pair.
     Nothing is invoked and no I/O happens before validation and consent."""
+    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s)
+    if isinstance(nplan, ServiceOutcome):
+        return nplan
+    return _Run(nplan, budget, select_root, lock_timeout_s).execute(preflight)
+
+
+def _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s):
+    """The plan, or the refusal ServiceOutcome: nothing is invoked and no I/O
+    happens before validation and consent."""
     if (type(budget) is not ExecutionBudget or not callable(select_root) or not callable(preflight)
             or not _valid_timeout(lock_timeout_s)):
         return _refused(_INVALID_INPUT)
@@ -790,4 +838,21 @@ def probe_existing(address, *, authorized, budget, select_root, preflight, lock_
         return _refused(_INTERRUPTED)
     if _now() >= budget.deadline:
         return _refused(_DEADLINE)
-    return _Run(nplan, budget, select_root, lock_timeout_s).execute(preflight)
+    return nplan
+
+
+def run_session(address, *, authorized, budget, select_root, preflight, work, guard=None, lock_timeout_s=None):
+    """Admit one existing node graph exactly as probe_existing does, then call
+    work(session) under the same locks, claims and generation. work returns the
+    success value (a mapping, or None) or raises through session.refuse. The
+    session releases nothing until work returns, unless work set session.hold,
+    which keeps every custody until process teardown and is never a clean
+    result. guard(session), when given, runs under every lock after the
+    starting record and before the first store opens. Returns the single
+    terminal ServiceOutcome."""
+    if not callable(work) or not (guard is None or callable(guard)):
+        return _refused(_INVALID_INPUT)
+    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s)
+    if isinstance(nplan, ServiceOutcome):
+        return nplan
+    return _Run(nplan, budget, select_root, lock_timeout_s, pairs=_RUN_PAIRS).execute(preflight, work, guard)

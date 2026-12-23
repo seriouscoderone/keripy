@@ -20,7 +20,18 @@ reads no environment and holds no state between calls. It never creates,
 repairs, stamps, migrates or retries writable. Failures are reported through
 refuse(kind, code) with fixed codes, called outside any exception handler;
 unexpected errors propagate unchanged for the coordinator's internal handling.
+
+The continuous node (ADR-011 Wave C, P6-ADR011-step-c-and-daemon.md at
+22ba121a, "Continuous admission and setup") uses four further inspection
+methods, only after all five members were admitted: check_profile validates
+the provisioned profile while every store is still readonly; config_view
+reads the held CF descriptor once into an empty-configuration view;
+close_probes closes the four readonly probes; open_writable opens fresh
+writable exact-existing stores under H1, comparing leaf and data identities
+immediately before and after each open. None of them is used by the finite
+probe, whose behavior is unchanged.
 """
+import json
 import errno
 import os
 import stat
@@ -274,6 +285,72 @@ class _Survey:
         snap[path + "/" + _LOCK] = None if lst is None else _identity(lst, links=True)
 
 
+def _without_content(snap):
+    """A snapshot without data.mdb size and mtime: authorized writes may change
+    them. Device, inode, mode, owner and link count stay compared."""
+    return {path: (ident[:5] if path.endswith("/" + _DATA) and ident is not None else ident)
+            for path, ident in snap.items()}
+
+
+def _duplicate_free(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError("nonfinite number")
+
+
+def _empty_object(raw):
+    """True only for strict UTF-8 JSON text that is exactly one empty object,
+    without a byte order mark, duplicates or anything after it but whitespace."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return False
+    try:
+        text = raw.decode("utf-8", errors="strict")
+        value = json.loads(text, object_pairs_hook=_duplicate_free, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    return type(value) is dict and not value
+
+
+class _ConfigView:
+    """Snapshot stand-in for an empty Configer: opened, not temp, get() a fresh
+    empty mapping. close(clear=False) is idempotent and invalidates the view.
+    It holds no descriptor and reads nothing."""
+
+    __slots__ = ("_open", "uses")
+
+    def __init__(self):
+        self._open = True
+        self.uses = []
+
+    @property
+    def opened(self):
+        self.uses.append("opened")
+        return self._open
+
+    @property
+    def temp(self):
+        self.uses.append("temp")
+        return False
+
+    def get(self):
+        self.uses.append("get")
+        if not self._open:
+            raise RuntimeError("configuration view is closed")
+        return {}
+
+    def close(self, clear=False):
+        self.uses.append("close")
+        if clear is not False:
+            raise ValueError("configuration view never clears")
+        self._open = False
+        return True
+
+
 def _distinct(snap):
     """Every distinct path in the walk is a distinct physical object."""
     seen = {}
@@ -316,7 +393,12 @@ class _Inspection:
     each kind opens once, in plan order, and the first refusal ends it."""
 
     __slots__ = ("_head", "_base", "_leaves", "_targets", "_survey", "_snap",
-                 "_register", "_refuse", "_next", "_baser", "_finished")
+                 "_register", "_refuse", "_next", "_baser", "_finished",
+                 "_admitted", "_probes", "_cf", "_cf_read", "_closed", "_writable", "_stores")
+
+    _CF_MAX = 65536                                      # the empty configuration view reads at most this
+    _GLOBALS = ("aeid", "pidx", "algo", "salt", "tier")  # Manager globals that must already be stored
+    _SIGNER = "__signatory__"                            # the hidden Signator's key in db.hbys
 
     def __init__(self, head, base, leaves, targets, survey, snap, register, refuse):
         self._head, self._base, self._leaves, self._targets = head, base, leaves, targets
@@ -325,6 +407,13 @@ class _Inspection:
         self._next = 0
         self._baser = None
         self._finished = False
+        self._admitted = False       # all five members admitted, no refusal
+        self._probes = {}            # kind: (readonly store, its registered closer)
+        self._cf = None              # (descriptor, entry identity) of the checked CF file
+        self._cf_read = False
+        self._closed = False         # the readonly probes are closed
+        self._writable = False       # writable stores are open: content of data.mdb may change
+        self._stores = None
 
     def __repr__(self):
         return f"NodeInspection(<redacted>, opened={self._next})"
@@ -347,6 +436,8 @@ class _Inspection:
             key = dict(self._targets)[pin] + "/" + _LOCK
             if self._snap[key] is None and now[key] is not None:
                 self._snap = {**self._snap, key: now[key]}
+        if self._writable:
+            return _without_content(now) != _without_content(self._snap)
         return now != self._snap
 
     def recheck(self):
@@ -371,7 +462,139 @@ class _Inspection:
             raise
         if self._next == len(KINDS):
             self._finished = True
+            self._admitted = True
             self._baser = None
+
+    # -- continuous node (Wave C) ---------------------------------------------
+
+    def _continuous(self, closed=False):
+        if not self._admitted or self._closed is not closed or self._writable:
+            raise _CallbackContract("continuous step out of order")
+
+    def check_profile(self, expected_aid, alias):
+        """While every store is still readonly: the C2 witness profile. Refuses
+        invalid_state for anything incomplete or ambiguous. Returns None."""
+        self._continuous()
+        ks, db = self._probes["ks"][0], self._probes["db"][0]
+        if not self._profile(ks, db, expected_aid, alias):
+            self._stop(_STATE)
+
+    @staticmethod
+    def _material(ks, pre):
+        """Parameters, key sequence and every current private key are stored."""
+        if ks.prms.get(keys=pre) is None:
+            return False
+        sit = ks.sits.get(keys=pre)
+        if sit is None or not sit.new.pubs:
+            return False
+        return all(ks.getVal(ks.pris.sdb, pub.encode("utf-8")) is not None for pub in sit.new.pubs)
+
+    def _profile(self, ks, db, expected_aid, alias):
+        from ...core.coring import Prefixer
+        for key in self._GLOBALS:                # keeping.py:758-785: no default may be written
+            if ks.gbls.get(key) in (None, ""):
+                return False
+        spre = db.hbys.get(self._SIGNER)         # the Signator incepts when absent: it must exist
+        if not spre or db.states.get(keys=spre) is None or not self._material(ks, spre):
+            return False
+        pre = db.names.get(keys=("", alias))
+        if pre != expected_aid:
+            return False
+        records = list(db.habs.getTopItemIter())
+        if [(keys, rec.hid) for keys, rec in records] != [((pre,), pre)]:
+            return False                         # exactly one local habitat: the witness
+        rec = records[0][1]
+        if rec.mid is not None or rec.sid is not None or rec.name != alias:
+            return False
+        state = db.states.get(keys=pre)
+        if state is None or state.i != pre or state.n or state.k != [pre]:
+            return False
+        if Prefixer(qb64=pre).transferable:
+            return False
+        return self._material(ks, pre)
+
+    def config_view(self):
+        """Read the held CF descriptor once (65536 bytes and one more), recheck
+        its identity, size and mtime, and require an empty JSON object.
+        Returns the snapshot view; refuses invalid_state otherwise."""
+        self._continuous()
+        if self._cf_read or self._cf is None:
+            raise _CallbackContract("configuration already read")
+        self._cf_read = True
+        fd, ident = self._cf
+        chunks, total = [], 0
+        while total <= self._CF_MAX:
+            chunk = os.pread(fd, self._CF_MAX + 1 - total, total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+        st = os.fstat(fd)
+        if total > self._CF_MAX or _identity(st, content=True, links=True) != ident or st.st_size != total:
+            self._stop(_STATE)
+        if self._drifted():
+            self._stop(_STATE)
+        if not _empty_object(raw):
+            self._stop(_STATE)
+        return _ConfigView()
+
+    def close_probes(self):
+        """Close the four readonly probes, each verified, before any writable
+        open. The descriptor-held CF stays. Returns None."""
+        self._continuous()
+        if not self._cf_read:
+            raise _CallbackContract("configuration not read")
+        for kind in reversed(tuple(_STORES)):
+            self._probes[kind][1]()
+        self._closed = True
+
+    def open_writable(self):
+        """Fresh persistent instances, each registered before its
+        reopen(exact="existing", readonly=False), the actual Baser injected
+        into Reger. Leaf and data.mdb identities are compared immediately
+        before and after each open (H1). Returns {kind: store}."""
+        self._continuous(closed=True)
+        self._writable = True
+        stores = {}
+        for kind in _STORES:
+            klas, leaf, _handle, _returns_true = _STORES[kind]
+            path = dict(self._targets)[kind]
+            kwa = dict(name=self._leaves[leaf], base=self._base, headDirPath=self._head, temp=False, reopen=False)
+            if kind == "reg":
+                kwa["db"] = stores["db"]
+            store = klas(**kwa)
+            self._register(_store_closer(store))
+            before = self._h1(path)
+            failure = None
+            try:
+                store.reopen(exact="existing", readonly=False)
+            except (kering.ExactTargetMissingError, kering.ExactTargetUnsafeError,
+                    kering.ExactTargetChangedError, kering.ExactTargetVersionError,
+                    lmdb.ReadonlyError, lmdb.NotFoundError):
+                failure = _STATE
+            if failure is None and (self._h1(path) != before or before is None
+                                    or not (store.opened and store.env is not None)):
+                failure = _STATE
+            if failure is None and self._drifted(pin=kind):
+                failure = _STATE
+            if failure is not None:
+                self._stop(failure)
+            stores[kind] = store
+        self._stores = stores
+        return dict(stores)
+
+    @staticmethod
+    def _h1(path):
+        """(dev, ino) of the leaf directory and its data.mdb, never followed."""
+        try:
+            leaf = os.stat(path, follow_symlinks=False)
+            data = os.stat(os.path.join(path, _DATA), follow_symlinks=False)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(leaf.st_mode) or not stat.S_ISREG(data.st_mode):
+            return None
+        return (leaf.st_dev, leaf.st_ino, data.st_dev, data.st_ino)
 
     def _open_cf(self):
         path = dict(self._targets)["cf"]
@@ -391,6 +614,7 @@ class _Inspection:
                 os.close(fd)
                 raise
             got["fd"] = fd
+            self._cf = (fd, ident)
 
         try:
             now = self._survey.run(cf_hook=hook)
@@ -409,7 +633,9 @@ class _Inspection:
         if kind == "reg":
             kwa["db"] = self._baser              # KEL context only; it does not select the path
         store = klas(**kwa)
-        self._register(_store_closer(store))
+        closer = _store_closer(store)
+        self._register(closer)
+        self._probes[kind] = (store, closer)
         failure = None
         cleanup_failed = False
         ret = None
