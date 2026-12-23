@@ -13,6 +13,7 @@ such as /tmp. Every fixture directory is created fresh and removed after each
 test. No fixture is a node file and no test touches a store or ~/.keri.
 """
 import builtins
+import contextlib
 import errno
 import hashlib
 import importlib.resources
@@ -38,6 +39,9 @@ import referencing  # noqa: F401
 from keri.cli.common import catalog
 from keri.cli.common import node_addressing as na
 from keri.cli.common.errors import Category, KliError
+
+_REAL_FSTAT = os.fstat                                   # the unguarded functions (W-75/Q1 regression)
+_REAL_OPEN = builtins.open
 
 R = na.resolve_address
 
@@ -676,10 +680,16 @@ class _Denied(Exception):
     pass
 
 
-@pytest.fixture
-def deny_filesystem(monkeypatch):
-    """Deny every filesystem read entry point and resource lookup; record
-    each attempt so the positive control can prove the guard fires."""
+@contextlib.contextmanager
+def denied_filesystem(monkeypatch):
+    """Deny every filesystem read entry point and resource lookup for the
+    duration of the with-block only, recording each attempt so the positive
+    control can prove the guard fires.
+
+    The guard is armed and lifted inside the test body, never across a pytest
+    phase boundary: pytest's own capture calls os.fstat between setup and call
+    (pytest 9.2.0, FDCapture.snap), so a guard left armed by a fixture would
+    deny pytest itself (W-75/Q1)."""
     tripped = []
 
     def guard(name):
@@ -688,12 +698,13 @@ def deny_filesystem(monkeypatch):
             raise _Denied(name)
         return deny
 
-    for name in ("open", "stat", "lstat", "fstat", "read", "listdir", "scandir", "access", "readlink"):
-        monkeypatch.setattr(os, name, guard("os." + name))
-    monkeypatch.setattr(builtins, "open", guard("open"))
-    monkeypatch.setattr(io, "open", guard("io.open"))
-    monkeypatch.setattr(importlib.resources, "files", guard("resources.files"))
-    return tripped
+    with monkeypatch.context() as patch:
+        for name in ("open", "stat", "lstat", "fstat", "read", "listdir", "scandir", "access", "readlink"):
+            patch.setattr(os, name, guard("os." + name))
+        patch.setattr(builtins, "open", guard("open"))
+        patch.setattr(io, "open", guard("io.open"))
+        patch.setattr(importlib.resources, "files", guard("resources.files"))
+        yield tripped
 
 
 def _outcome(argv, environ):
@@ -703,24 +714,35 @@ def _outcome(argv, environ):
         return None, err
 
 
-def test_t6_no_profile_path_resolves_with_every_filesystem_read_denied(deny_filesystem, monkeypatch):
-    try:
+def test_t6_no_profile_path_resolves_with_every_filesystem_read_denied(monkeypatch):
+    with denied_filesystem(monkeypatch) as tripped:
         got, err = _outcome(("--alias", "east", "--base", "", "--no-tcp"), {"KLI_HEAD_DIR": "/virtual/east"})
         _, missing = _outcome(("--alias", "east"), {})
-    finally:
-        monkeypatch.undo()                                # lift the guard before any assertion or report
-    assert deny_filesystem == [] and err is None, (deny_filesystem, type(err))
+    assert os.fstat is _REAL_FSTAT                        # lifted before any assertion or report
+    assert tripped == [] and err is None, (tripped, type(err))
     assert got["head_dir"] == "/virtual/east"
     assert isinstance(missing, KliError) and missing.code == "INVALID_ARGUMENT"
 
 
-def test_t6_positive_control_the_denial_fires_for_a_selected_profile(deny_filesystem, monkeypatch):
-    try:
+def test_t6_positive_control_the_denial_fires_for_a_selected_profile(monkeypatch):
+    with denied_filesystem(monkeypatch) as tripped:
         got, err = _outcome(BASE + ("--node", "/virtual/profile.json"), {})
-    finally:
-        monkeypatch.undo()
-    assert deny_filesystem, "the filesystem guard never fired"
+    assert os.fstat is _REAL_FSTAT
+    assert tripped, "the filesystem guard never fired"
     assert got is None and isinstance(err, KliError) and err.exit_code in (1, 4)   # fail closed
+
+
+def test_t6_denial_guard_never_spans_a_pytest_phase(monkeypatch):
+    """Regression for W-75/Q1: the guard is not active when the test body
+    starts (so pytest's setup capture ran unguarded) and is fully lifted after
+    the with-block, even when the block raises."""
+    assert os.fstat is _REAL_FSTAT and builtins.open is _REAL_OPEN
+    with pytest.raises(RuntimeError):
+        with denied_filesystem(monkeypatch):
+            assert os.fstat is not _REAL_FSTAT
+            raise RuntimeError("leave the block abnormally")
+    assert os.fstat is _REAL_FSTAT and builtins.open is _REAL_OPEN
+    assert os.fstat(sys.stdout.fileno()) is not None      # what pytest's capture does next
 
 
 def test_t6_profile_reads_are_limited_to_the_profile_ancestors_and_packaged_schema(pdir):
