@@ -744,7 +744,11 @@ class TCPMessenger(doing.DoDoer):
                                      version=self.version)
 
         clientDoer = clienting.ClientDoer(client=client)
-        self.extend([clientDoer, doing.doify(self.msgDo)])
+        try:
+            self.extend([clientDoer, doing.doify(self.msgDo)])
+        except BaseException:
+            client.close()
+            raise
 
         while True:
             while not self.msgs:
@@ -819,7 +823,11 @@ class TCPStreamMessenger(doing.DoDoer):
                                      version=self.version)
 
         clientDoer = clienting.ClientDoer(client=client)
-        self.extend([clientDoer, doing.doify(self.msgDo)])
+        try:
+            self.extend([clientDoer, doing.doify(self.msgDo)])
+        except BaseException:
+            client.close()
+            raise
 
         while True:
             while not self.msgs:

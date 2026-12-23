@@ -13,21 +13,29 @@ Covered: Clienter.request construction (DNS, no socket), extend (socket at
 enter), publication, prune, no-response exit, closeClients, a failed enter and
 an interruption between extend and publication (httping.py:263-364);
 Respondant.postman (storing.py:165); Poster.sendDirect and forward
-(forwarding.py:179-236), removal and a raising messenger exit; and
-TCPMessenger's failed second enter (agenting.py:747).
+(forwarding.py:179-236), removal and a raising messenger exit; and the
+receiptDo extension of TCPMessenger and TCPStreamMessenger (agenting.py), on
+success and on every failure path.
 
-Two proved findings are pinned as characterizations and returned for a new
-scoped decision (W-82 evidence), never fixed here:
+W-82 proved two findings (W-82 evidence). F1 stays a characterization, never
+fixed here; F2 is fixed by Wave A2 (W-84 packet, W-85) and pinned as a
+regression:
 
 - **F1:** ``closeClients`` while the Clienter is still scheduled is not
   terminal. The still-scheduled ClientDoer reopens and connects a fresh socket
   on its next service, because hio ``tcp.Client.accept`` reopens when ``cs``
   is None. That socket is unpublished and only the DoDoer exit chain closes it.
-- **F2:** a failed second enter in ``TCPMessenger.receiptDo`` drops the entered
-  first ClientDoer from ``.doers`` and ``.deeds`` while its socket is open. The
-  socket stays open for as long as the failure's traceback is retained, and
-  closes only through CPython refcount finalization, never through an owner
-  walk."""
+- **F2:** a failed second enter in ``receiptDo`` of either TCP messenger drops
+  the entered first ClientDoer from ``.doers`` and ``.deeds`` while its socket
+  is open. Before A2 the socket stayed open for as long as the failure's
+  traceback was retained and closed only through CPython refcount
+  finalization, never through an owner walk. A2 guards the extension and
+  closes the client directly before the failure leaves ``receiptDo``. The
+  regression holds the traceback with cyclic GC disabled and requires the
+  socket closed at once, for ordinary, interrupting and terminating failures,
+  GeneratorExit at the generator boundary and a failing close. A failed first
+  enter is already closed by the ClientDoer's own exit; A2's close repeats it
+  harmlessly. Socket releases are counted by real descriptor closes, not by calls."""
 
 import contextlib
 import gc
@@ -338,8 +346,7 @@ def test_r7_a_no_response_client_is_never_pruned_and_closes_only_at_exit(box, tr
         doist.exit()
     assert sock.fileno() == -1 and tracker.opened() == []
     assert [c for c, _, _ in clienter.clients] == [client]          # still published: exit never depublishes
-    peer.service()
-    assert peer.eofs() == [True]
+    assert _pump(None, [peer], lambda: peer.eofs() == [True])        # the remote end saw the close
 
 
 def test_r7_close_clients_after_scheduling_stops_closes_every_published_socket(box, tracker, peers):
@@ -360,8 +367,7 @@ def test_r7_close_clients_after_scheduling_stops_closes_every_published_socket(b
     doist.exit()                                                    # exit after close reopens nothing
     assert tracker.opened() == [] and len(tracker.theirs()) == 2
     for p in (answered, silent):
-        p.service()
-        assert p.eofs() == [True]
+        assert _pump(None, [p], lambda: p.eofs() == [True])
 
 
 def test_r7_f1_close_clients_while_still_scheduled_reopens_an_unpublished_socket(box, tracker, peers):
@@ -495,8 +501,7 @@ def test_r8_send_direct_closed_while_waiting_keeps_its_messenger_until_poster_ex
     finally:
         doist.exit()                                                 # Poster.exit closes it in a normal chain
     assert tracker.opened() == []
-    peer.service()
-    assert peer.eofs() == [True]
+    assert _pump(None, [peer], lambda: peer.eofs() == [True])
 
 
 def test_r8_forward_closed_while_waiting_removes_its_messenger_in_finally(box, tracker, peers):
@@ -571,62 +576,270 @@ def test_r8_respondant_owns_its_postman_and_postman_messengers_close_with_it(box
     assert sock.fileno() == -1 and tracker.opened() == []
 
 
-def _tcp_messenger(hab, other, peer):
-    return agenting.TCPMessenger(hab=hab, wit=other.pre, url=peer.url("tcp"))
+TCP_CLASSES = (agenting.TCPMessenger, agenting.TCPStreamMessenger)
+tcp_classes = pytest.mark.parametrize("klas", TCP_CLASSES, ids=lambda k: k.__name__)
 
 
-def test_r8_tcp_messenger_extend_enters_both_deeds_and_exit_closes_the_socket(box, tracker, peers):
+def _tcp_messenger(klas, hab, other, peer):
+    return klas(hab=hab, wit=other.pre, url=peer.url("tcp"))
+
+
+class Clients:
+    """Every hio TCP Client built while armed, every Client.close call and every real release.
+
+    ``calls`` records, per Client.close call, whether the client held a socket
+    (``cs``) at the call. hio's idempotent ``Client.reopen`` begins with its own
+    close while ``cs`` is still None, so that call is recorded as False. A
+    release is a ``socket.close`` on a socket that was open at the call, so a
+    guarded repeated close is a call but not a release, and refcount
+    finalization (which never calls ``socket.close``) is not counted. ``fail``
+    is raised once, after the real close of a live client."""
+
+    def __init__(self, monkeypatch):
+        self.made, self.calls, self.releases, self.fail = [], [], [], None
+        init, close, sclose = tclienting.Client.__init__, tclienting.Client.close, socket.socket.close
+
+        def made(this, *pa, **kwa):
+            init(this, *pa, **kwa)
+            self.made.append(this)
+
+        def closing(this):
+            live = this.cs is not None
+            self.calls.append(live)
+            result = close(this)
+            if live and self.fail is not None:                         # one shot, after the real close
+                fail, self.fail = self.fail, None
+                raise fail
+            return result
+
+        def released(this):
+            if this.fileno() != -1:
+                self.releases.append(this)
+            return sclose(this)
+        monkeypatch.setattr(tclienting.Client, "__init__", made)
+        monkeypatch.setattr(tclienting.Client, "close", closing)
+        monkeypatch.setattr(socket.socket, "close", released)
+
+    def released(self, sock):
+        return sum(1 for s in self.releases if s is sock)
+
+
+def _fail_second_enter(messenger, tracker, raised, seen):
+    """Replace msgDo: at its first advance record the open tracked sockets, then raise before yielding."""
+    def failing(tymth=None, tock=0.0, **opts):
+        seen.append([s for s in tracker.theirs() if s.fileno() != -1])
+        raise raised.pop()
+        yield
+    messenger.msgDo = failing
+
+
+def _assert_closed_now(client, sock, tracker, clients):
+    """Immediate closure, checked while the failure and its traceback are still held."""
+    assert sock.fileno() == -1, f"entered client socket still open after the failure: fd {sock.fileno()}"
+    assert client.cs is None
+    assert tracker.opened() == [] and clients.released(sock) == 1
+
+
+@tcp_classes
+def test_r8_tcp_messenger_extend_enters_both_deeds_and_exit_closes_the_socket(box, tracker, peers, monkeypatch,
+                                                                              klas):
     hby, hab, other = _hab(box)
     peer = peers(respond=False)
-    messenger = _tcp_messenger(hab, other, peer)
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
     doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
     doist.enter()
     try:
         assert tracker.theirs() == []
         doist.recur()                                                # receiptDo resumes and extends
         (sock,) = tracker.theirs()
+        (client,) = clients.made
+        assert client.cs is sock and True not in clients.calls       # success never takes the error branch
         kinds = [type(d).__name__ for d in messenger.doers]
         assert kinds == ["method", "ClientDoer", "method"] and len(_deed_doers(messenger)) == 3
-        messenger.msgs.append(bytearray(hab.replay()))
-        assert _pump(doist, [peer], lambda: len(messenger.sent) == 1)
-        assert sock.fileno() != -1
+        msg = bytearray(hab.replay())
+        messenger.msgs.append(msg)
+        assert _pump(doist, [peer], lambda: len(messenger.sent) == 1 and len(peer.conns) == 1
+                     and len(peer.conns[0].buf) >= len(msg))
+        assert list(messenger.sent) == [msg] and bytes(peer.conns[0].buf) == bytes(msg)   # real loopback delivery
+        assert sock.fileno() != -1 and True not in clients.calls and clients.released(sock) == 0
     finally:
         doist.exit()
-    assert sock.fileno() == -1 and tracker.opened() == []
+    assert sock.fileno() == -1 and tracker.opened() == [] and clients.released(sock) == 1
 
 
-def test_r8_f2_tcp_messenger_failed_second_enter_drops_the_open_first_deed(box, tracker, peers):
-    """F2 (proved, returned for a scoped decision): only finalization closes the dropped deed."""
+@tcp_classes
+@pytest.mark.parametrize("retain", ["exception", "traceback"])
+def test_r8_f2_failed_second_enter_closes_the_entered_client_before_the_failure_leaves(box, tracker, peers,
+                                                                                      monkeypatch, klas, retain):
+    """F2 regression (A2): no finalization, owner walk or exit is needed to close the entered client."""
     hby, hab, other = _hab(box)
     peer = peers(respond=False)
-    messenger = _tcp_messenger(hab, other, peer)
-
-    def failing(tymth=None, tock=0.0, **opts):
-        raise RuntimeError("w82 second enter")
-        yield
-    messenger.msgDo = failing
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
+    injected = RuntimeError("w85 second enter")
+    seen = []
+    _fail_second_enter(messenger, tracker, [injected], seen)
     doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
     doist.enter()
     enabled = gc.isenabled()
     gc.disable()                                                     # refcount only, no cycle collection
     try:
-        held = None
+        held = tb = None
         try:
             doist.recur()
         except RuntimeError as ex:
-            held = ex                                                # an owner keeping its primary failure
-        assert held is not None
-        (sock,) = tracker.theirs()
-        assert sock.fileno() != -1                                   # entered and open
+            held, tb = ex, ex.__traceback__                          # an owner keeping its primary failure
+        assert held is injected and tb is not None
+        del injected
+        if retain == "traceback":
+            del held                                                 # only the traceback is retained
+        (client,) = clients.made
+        assert len(seen) == 1 and len(seen[0]) == 1                  # exactly one socket open at the msgDo advance
+        (sock,) = seen[0]
+        assert tracker.theirs() == [sock]
         assert [type(d).__name__ for d in messenger.doers] == ["method"]
-        assert _deed_doers(messenger) == []                          # not in .doers or .deeds: no walk reaches it
-        tb = held.__traceback__
-        del held
-        assert sock.fileno() != -1                                   # the retained traceback keeps it alive
-        del tb
-        assert sock.fileno() == -1                                   # CPython refcount finalization closed it
+        assert _deed_doers(messenger) == []                          # never published: no owner walk reaches it
+        _assert_closed_now(client, sock, tracker, clients)
+        assert tb is not None
+    finally:
+        if enabled:
+            gc.enable()
+        doist.exit()
+    assert tracker.opened() == [] and clients.released(sock) == 1
+
+
+class Halt(BaseException):
+    """A direct BaseException subclass, neither Exception nor an interpreter signal."""
+
+
+@tcp_classes
+@pytest.mark.parametrize("kind", [Halt, KeyboardInterrupt, SystemExit], ids=lambda k: k.__name__)
+def test_r8_a2_interruption_and_termination_propagate_unchanged_after_the_close(box, tracker, peers,
+                                                                                monkeypatch, klas, kind):
+    hby, hab, other = _hab(box)
+    peer = peers(respond=False)
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
+    injected = kind("w85 interrupted")
+    seen = []
+    _fail_second_enter(messenger, tracker, [injected], seen)
+    doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
+    doist.enter()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(kind) as info:
+            doist.recur()
+        assert info.value is injected and info.value.__traceback__ is not None
+        (client,) = clients.made
+        (sock,) = seen[0]
+        _assert_closed_now(client, sock, tracker, clients)
     finally:
         if enabled:
             gc.enable()
         doist.exit()
     assert tracker.opened() == []
+
+
+@tcp_classes
+def test_r8_a2_generator_exit_at_the_receiptdo_boundary_propagates_after_the_close(box, tracker, peers,
+                                                                                   monkeypatch, klas):
+    """Drive receiptDo's own generator: the DoDoer's GeneratorExit handling cannot mask it here."""
+    hby, hab, other = _hab(box)
+    peer = peers(respond=False)
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
+    injected = GeneratorExit("w85 generator exit")
+    seen = []
+    _fail_second_enter(messenger, tracker, [injected], seen)
+    doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
+    doist.enter()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        (dog,) = [dog for dog, _, doer in messenger.deeds if doer is messenger.doers[0]]
+        assert messenger.doers[0].__name__ == "receiptDo"           # doify's copy of receiptDo
+        with pytest.raises(GeneratorExit) as info:
+            dog.send(doist.tyme)
+        assert info.value is injected
+        (client,) = clients.made
+        (sock,) = seen[0]
+        _assert_closed_now(client, sock, tracker, clients)
+    finally:
+        if enabled:
+            gc.enable()
+        doist.exit()
+    assert tracker.opened() == []
+
+
+@tcp_classes
+def test_r8_a2_a_failing_close_propagates_with_the_original_failure_chained(box, tracker, peers, monkeypatch,
+                                                                            klas):
+    hby, hab, other = _hab(box)
+    peer = peers(respond=False)
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
+    injected, closeFailed = RuntimeError("w85 second enter"), OSError("w85 close failed")
+    clients.fail = closeFailed
+    seen = []
+    _fail_second_enter(messenger, tracker, [injected], seen)
+    doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
+    doist.enter()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(OSError) as info:
+            doist.recur()
+        assert info.value is closeFailed and info.value.__context__ is injected       # both observable
+        (client,) = clients.made
+        (sock,) = seen[0]
+        assert clients.calls.count(True) == 1
+        _assert_closed_now(client, sock, tracker, clients)            # the real close ran before the failure
+    finally:
+        if enabled:
+            gc.enable()
+        doist.exit()
+    assert tracker.opened() == []
+
+
+@tcp_classes
+def test_r8_a2_failed_first_enter_is_closed_by_its_own_exit_and_the_a2_close_is_a_harmless_repeat(
+        box, tracker, peers, monkeypatch, klas):
+    """hio Doer.do runs exit in finally, so ClientDoer closes its own client when its enter fails."""
+    hby, hab, other = _hab(box)
+    peer = peers(respond=False)
+    clients = Clients(monkeypatch)
+    messenger = _tcp_messenger(klas, hab, other, peer)
+    injected, advanced = RuntimeError("w85 first enter"), []
+    enter = tclienting.ClientDoer.enter
+
+    def failingEnter(this, **kwa):
+        enter(this, **kwa)                                           # the socket is open
+        raise injected
+    monkeypatch.setattr(tclienting.ClientDoer, "enter", failingEnter)
+    msgDo = messenger.msgDo
+
+    def recording(tymth=None, tock=0.0, **opts):
+        advanced.append(True)
+        yield from msgDo(tymth=tymth, tock=tock, **opts)
+    messenger.msgDo = recording
+    doist = doing.Doist(tock=TOCK, real=True, doers=[messenger])
+    doist.enter()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError) as info:
+            doist.recur()
+        assert info.value is injected and advanced == []             # the second doer never entered
+        (client,) = clients.made
+        (sock,) = tracker.theirs()
+        # reopen's own close (no socket yet), ClientDoer's exit (the release), A2's guarded repeat (a no-op)
+        assert clients.calls == [False, True, False]
+        _assert_closed_now(client, sock, tracker, clients)            # one real release, not two
+        assert [type(d).__name__ for d in messenger.doers] == ["method"] and _deed_doers(messenger) == []
+    finally:
+        if enabled:
+            gc.enable()
+        doist.exit()
+    assert tracker.opened() == [] and clients.released(sock) == 1
