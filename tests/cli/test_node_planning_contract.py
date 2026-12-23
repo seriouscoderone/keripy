@@ -537,7 +537,12 @@ def test_t5_catalog_revision_flags_and_routes_are_unchanged_with_poisoned_select
 
 
 def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import_each_other():
+    """Step (b2) amendment (W-77/Q2, architect #3894, supervisor #3899): the two
+    b2 services are the only production importers of node_planning. Nothing in
+    production imports node_addressing or either b2 service, and neither b2
+    service imports the other."""
     src = pathlib.Path(np_.__file__).resolve().parents[3]          # .../src
+    parts = ("node_addressing", "node_planning", "node_coordination", "node_admission")
     importers = {}
     for path in (src / "keri").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -547,10 +552,13 @@ def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import
                 names = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""] + [a.name for a in node.names]
-            hits = {n for n in names for part in ("node_addressing", "node_planning") if part in n}
+            hits = {part for n in names for part in parts if part in n}
             if hits:
                 importers.setdefault(path.relative_to(src).as_posix(), set()).update(hits)
-    assert importers == {}, importers
+    assert importers == {
+        "keri/cli/services/node_coordination.py": {"node_planning"},
+        "keri/cli/services/node_admission.py": {"node_planning"},
+    }, importers
 
 
 def test_t7_cli_entry_points_and_discovery_never_load_either_part():
