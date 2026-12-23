@@ -101,6 +101,18 @@ _MESSAGES = {
     "CATALOG_INVALID": "the installed command catalog is invalid",
     "PREVIEW_UNSUPPORTED": "this command cannot produce a zero-mutation preview yet",
     "STALE_CONFIRMATION": "the confirmation does not match the current public plan; no changes were made",
+    # Stored node failures that kli node run's finalize_outcome reaches (W-89,
+    # architect #4162/#4163). Fixed, valid for every caller that stores the
+    # code; no claim about rollback, publication or retry.
+    "INVALID_STATE": "the existing state does not allow this operation",
+    "DESTINATION_EXISTS": "the destination already exists",
+    "PUBLICATION_FAILED": "publishing a required report failed",
+    "KEYSTORE_AUTH_FAILED": "the keystore could not be opened with the supplied passcode",
+    "KEYSTORE_BUSY": "another process holds a required lock",
+    "INVALID_PERMISSIONS": "a required file or directory is not safely owned and protected",
+    "LOCK_UNSAFE": "a lock file or lock directory is not safely owned and protected",
+    "KEYSTORE_NOT_FOUND": "a required keystore or store does not exist",
+    "INPUT_REQUIRED": "a required input is missing",
 }
 
 _SUGGESTIONS = {

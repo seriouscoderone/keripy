@@ -331,3 +331,88 @@ def test_diagnostic_record_lists_installed_keri_frames_with_line_numbers():
         lines = err.diagnostic_record(exc)
     assert any(line.startswith("exception: keri.cli.common.errors.KliError") for line in lines)
     assert all(":" in line for line in lines if line.startswith("at "))
+
+
+# ---------------------------------------------------------------------------
+# W-89 (architect #4162/#4163): fixed templates for the node failure codes
+# that kli node run's finalize_outcome can reach
+# ---------------------------------------------------------------------------
+
+# The codes run_session/run_node can store (node_coordination._RUN_PAIRS)
+# that had no template at aa49a55f and so rendered as the INTERNAL_ERROR text.
+NODE_TEMPLATES = {
+    "INVALID_STATE": "the existing state does not allow this operation",
+    "DESTINATION_EXISTS": "the destination already exists",
+    "PUBLICATION_FAILED": "publishing a required report failed",
+    "KEYSTORE_AUTH_FAILED": "the keystore could not be opened with the supplied passcode",
+    "KEYSTORE_BUSY": "another process holds a required lock",
+    "INVALID_PERMISSIONS": "a required file or directory is not safely owned and protected",
+    "LOCK_UNSAFE": "a lock file or lock directory is not safely owned and protected",
+    "KEYSTORE_NOT_FOUND": "a required keystore or store does not exist",
+    "INPUT_REQUIRED": "a required input is missing",
+}
+
+# Stored codes deliberately left without a template, each unreachable through
+# finalize_outcome from kli node run: the adapter always passes
+# authorized=True (its own consent refusal carries text), and
+# INPUT_FILE_NOT_FOUND is declared in the pair table but never stored.
+NODE_UNREACHABLE = {"CONFIRMATION_REQUIRED", "INPUT_FILE_NOT_FOUND"}
+
+# No claim about rollback, publication absence, retry or what was (not) done.
+CLAIMS = ("roll", "no outcome", "not published", "unpublished", "retry", "again", "was not", "were not",
+          "unchanged", "applied", "no change", "nothing")
+
+
+def _node_pairs():
+    from keri.cli.services import node_coordination
+    return sorted(node_coordination._RUN_PAIRS)
+
+
+def test_every_node_failure_code_has_a_template_except_the_unreachable_ones():
+    stored = {code for _, code in _node_pairs()}
+    assert stored - set(err._MESSAGES) == NODE_UNREACHABLE
+    assert set(NODE_TEMPLATES) <= stored and not set(NODE_TEMPLATES) & NODE_UNREACHABLE
+
+
+@pytest.mark.parametrize("code", sorted(NODE_TEMPLATES))
+def test_a_node_code_template_is_fixed_redacted_text(code):
+    text = err.public_message(code)
+    assert text == NODE_TEMPLATES[code] != err.public_message("INTERNAL_ERROR")
+    assert text.isascii() and text == text.strip() and text[0].islower() and not text.endswith(".")
+    assert not any(c in text for c in "{}%<>") and "\n" not in text
+    assert not [claim for claim in CLAIMS if claim in text.lower()], text
+
+
+@pytest.mark.parametrize("kind,code", [p for p in _node_pairs() if p[1] in NODE_TEMPLATES])
+def test_each_reachable_node_failure_finalizes_to_its_template(kind, code):
+    obs = svc.Observation(local="changed", network="complete", cleanup="complete", stage="bootstrap",
+                          aid=None, sn=None, said=None)
+    failure = svc.ServiceFailure(kind=kind, code=code, public_details={"argument": "--http"})
+    outcome = svc.ServiceOutcome(value=None, failure=failure, observation=obs)
+    data, warnings, error = err.finalize_outcome(outcome, public_flags=("--http",))
+    assert data is None and warnings == ()
+    assert error.code == code and error.message == NODE_TEMPLATES[code]
+    assert error.category == err.KIND_TO_CATEGORY[kind] and error.exit_code == err.EXIT_CODES[error.category]
+    assert error.argument == "--http" and error.observation == obs          # details and partial_state kept
+    data, warnings, error = err.finalize_outcome(outcome, cleanup_failed=True, public_flags=("--http",))
+    assert error.code == code and error.message == NODE_TEMPLATES[code] and error.retryable is False
+    assert error.observation.cleanup == "failed" and [w["code"] for w in warnings] == ["CLEANUP_FAILED"]
+
+
+def test_an_unknown_stored_code_still_finalizes_to_the_internal_text_with_its_own_code():
+    failure = svc.ServiceFailure(kind="invalid_state", code="NOT_A_REGISTERED_CODE", public_details={})
+    outcome = svc.ServiceOutcome(value=None, failure=failure, observation=_pristine())
+    _, _, error = err.finalize_outcome(outcome)
+    assert error.code == "NOT_A_REGISTERED_CODE" and error.exit_code == 5
+    assert error.message == err.public_message("INTERNAL_ERROR")
+
+
+def test_shared_callers_with_their_own_texts_keep_them():
+    from keri.cli.common import dryrun, node_addressing, node_options, secrets
+    for code in ("KEYSTORE_AUTH_FAILED", "KEYSTORE_NOT_FOUND", "INPUT_REQUIRED"):
+        assert secrets._error(code, err.Category.AUTH).message == secrets._MESSAGES[code]   # first in the chain
+    assert node_addressing._MESSAGES["INVALID_STATE"] == "the selected node profile changed while it was being read"
+    assert node_addressing._MESSAGES["INVALID_PERMISSIONS"].startswith("the selected node profile file")
+    assert node_options.confirmation_required().message == "running a node needs explicit consent"
+    assert dryrun.stale_confirmation().message == err.public_message("STALE_CONFIRMATION")
+    assert secrets._error("SECRET_MALFORMED", err.Category.USAGE).message == secrets._MESSAGES["SECRET_MALFORMED"]
