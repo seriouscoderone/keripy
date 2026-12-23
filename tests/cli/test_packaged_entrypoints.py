@@ -133,7 +133,7 @@ def test_r_installed_capabilities_and_schema_run_cleanly(built):
     env = json.loads(r.stdout)
     assert env["ok"] is True and env["command"] == "kli capabilities"
     paths = [" ".join(d["path"]) for d in env["data"]["commands"]]
-    assert "status" in paths and "klid" not in paths and len(paths) == 99
+    assert "status" in paths and "klid" not in paths and len(paths) == 100 and "node run" in paths
     r = _installed_kli(built, ["schema", "status", "--output", "json"])
     assert r.returncode == 0, (r.stdout[:200], r.stderr[-400:])
     assert json.loads(r.stdout)["ok"] is True

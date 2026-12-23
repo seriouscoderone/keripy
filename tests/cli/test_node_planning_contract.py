@@ -48,7 +48,7 @@ SENTINEL = "zzJoinSentinelW75"
 
 # Public catalog revision at the common parent 14ab4735 (and at the W-74 and
 # W-73 parents): Step (b) adds no command, flag, route or schema URN.
-PARENT_CATALOG_REVISION = "1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888"
+PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"  # Wave C Join: W-87 fa08d341 reviewed digest
 
 
 # ---------------------------------------------------------------------------
@@ -526,23 +526,26 @@ def test_t5_catalog_revision_flags_and_routes_are_unchanged_with_poisoned_select
     assert not [path for path in opened if SENTINEL in path]
     seen_flags = {}
     for d in caps["commands"]:
-        assert "node" not in d["path"], d["path"]
         flags = {f for p in d["parameters"] for f in p["flags"]}
         env = {e for p in d["parameters"] for e in p["env"]}
-        assert not {"--node", "--head-dir", "--no-tcp"} & flags, d["path"]
-        assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
+        if tuple(d["path"]) != ("node", "run"):                         # Wave C: the only node leaf
+            assert "node" not in d["path"], d["path"]
+            assert not {"--node", "--head-dir", "--no-tcp"} & flags, d["path"]
+            assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
         if {"--http", "--tcp"} & flags:
             seen_flags[tuple(d["path"])] = d["status"]
-    assert seen_flags == {("witness", "start"): "legacy"}                  # unchanged, still held
+    assert seen_flags == {("witness", "start"): "legacy", ("node", "run"): "upgraded"}   # witness start still held
 
 
 def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import_each_other():
-    """Step (b2) amendment (W-77/Q2, architect #3894, supervisor #3899): the two
-    b2 services are the only production importers of node_planning. Nothing in
-    production imports node_addressing or either b2 service, and neither b2
-    service imports the other."""
+    """Step (b2) amendment (W-77/Q2, architect #3894, supervisor #3899), Wave C
+    Join edges (W-88; W-87 #4070, W-86): the b2 services import only
+    node_planning and not each other; node_options is the one adapter-side
+    importer of the parts; node_runtime alone imports both b2 services and the
+    witness driver; only the node run adapter imports node_runtime."""
     src = pathlib.Path(np_.__file__).resolve().parents[3]          # .../src
-    parts = ("node_addressing", "node_planning", "node_coordination", "node_admission")
+    parts = ("node_addressing", "node_planning", "node_coordination", "node_admission", "node_runtime",
+             "node_witness")
     importers = {}
     for path in (src / "keri").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -558,6 +561,9 @@ def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import
     assert importers == {
         "keri/cli/services/node_coordination.py": {"node_planning"},
         "keri/cli/services/node_admission.py": {"node_planning"},
+        "keri/cli/common/node_options.py": {"node_addressing", "node_planning"},
+        "keri/cli/services/node_runtime.py": {"node_admission", "node_coordination", "node_witness"},
+        "keri/cli/commands/node/run.py": {"node_runtime"},
     }, importers
 
 

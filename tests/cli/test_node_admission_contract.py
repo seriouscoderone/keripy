@@ -85,7 +85,7 @@ KINDS = ("ks", "db", "cf", "reg", "mbx")
 STORE_KINDS = ("ks", "db", "reg", "mbx")
 CLASSES = {"ks": Keeper, "db": Baser, "reg": Reger, "mbx": Mailboxer}
 SENTINEL = "zzJoinSentinelW79"
-PARENT_CATALOG_REVISION = "1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888"
+PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"  # Wave C Join: W-87 fa08d341 reviewed digest
 SRC = pathlib.Path(node_planning.__file__).resolve().parents[3]           # .../src
 
 
@@ -941,12 +941,13 @@ def test_t5_catalog_and_routes_are_unchanged_with_poisoned_node_selectors(monkey
     assert caps["catalog_revision"] == catalog.catalog_revision() == PARENT_CATALOG_REVISION
     held = {}
     for d in caps["commands"]:
-        assert "node" not in d["path"]
         flags = {f for p in d["parameters"] for f in p["flags"]}
-        assert not {"--node", "--head-dir", "--no-tcp"} & flags
+        if tuple(d["path"]) != ("node", "run"):                         # Wave C: the only node leaf
+            assert "node" not in d["path"]
+            assert not {"--node", "--head-dir", "--no-tcp"} & flags
         if {"--http", "--tcp"} & flags:
             held[tuple(d["path"])] = d["status"]
-    assert held == {("witness", "start"): "legacy"}
+    assert held == {("witness", "start"): "legacy", ("node", "run"): "upgraded"}
 
 
 def test_t5_cli_entry_points_never_load_the_b2_modules():
@@ -1010,9 +1011,11 @@ def _importers():
 
 
 def test_t7_exact_production_import_edges_after_the_merge():
-    assert _importers() == {
+    assert _importers() == {                                         # Wave C Join (W-88)
         "keri/cli/services/node_coordination.py": {"node_planning"},
         "keri/cli/services/node_admission.py": {"node_planning"},
+        "keri/cli/common/node_options.py": {"node_addressing", "node_planning"},
+        "keri/cli/services/node_runtime.py": {"node_admission", "node_coordination"},
     }
 
 

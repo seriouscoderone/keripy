@@ -438,6 +438,10 @@ T1_CASES = {
     ("init",): (lambda ks: ("init", "--name", "fresh", "--nopasscode", "--dry-run"), 10),
     ("interact",): (lambda ks: ("interact", *K, "--alias", ALIAS, "--dry-run"), 10),
     ("list",): (lambda ks: ("list", *K), 0),
+    # node run refuses for missing consent (no --yes) before any input or effect; the head is
+    # an absent path under this run's scratch work directory
+    ("node", "run"): (lambda ks: ("node", "run", "--head-dir", os.path.join(ks.work, "w88-t1-head"), "--alias",
+                                  ALIAS, "--expected-aid", ks.aid), 8),
     ("notifications", "list"): (lambda ks: ("notifications", "list", *K, "--alias", ALIAS), 0),
     ("notifications", "mark"): (lambda ks: ("notifications", "mark", *K, "--alias", ALIAS, "--all", "--dry-run"),
                                 10),
@@ -950,7 +954,7 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
             cases.append((path, field, omit(path, flags, [field]), flags[field][0]))
         if len(required) > 1:
             several.append((path, "+".join(required), omit(path, flags, required), flags[required[0]][0]))
-    assert len(cases) == 17 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
+    assert len(cases) == 18 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
     assert [(p, f, flag) for p, f, _, flag in several] == [
         (("contacts", "replace"), "alias+prefix", "--alias"), (("sign",), "alias+text", "--alias"),
         (("verify",), "prefix+text+signature", "--prefix")]
@@ -1039,12 +1043,12 @@ def test_t8_library_modules_never_import_keri_cli():
     assert offenders == []
 
 
-def test_t8_held_commands_stay_legacy_and_no_node_runtime_ships(ks):
+def test_t8_held_commands_stay_legacy_and_node_run_is_the_only_node_command(ks):
     caps = capabilities(ks)
     status = {tuple(c["path"]): c["status"] for c in caps["commands"]}
     for held in (("witness", "start"), ("witness", "demo"), ("multisig", "demo")):
         assert status[held] == "legacy"
-    assert not any(p[0] == "node" for p in status)
+    assert sorted(p for p in status if p[0] == "node") == [("node", "run")] and status[("node", "run")] == "upgraded"
     res = ks.run("--output", "json", "--head-dir", ks.primary, "version")
     assert res.rc == 2 and res.envelope()["error"]["category"] == "usage"
 
