@@ -426,3 +426,88 @@ def test_b_artifact_carries_the_node_package_descriptor_and_both_node_schemas(ar
     for rel in ("keri/cli/commands/node/run.spec.json", "keri/cli/common/schemas/node-ready-v1.schema.json",
                 "keri/cli/common/schemas/node-run-result-v1.schema.json"):
         assert got.get(rel) == _sha(SRC / rel), (artifact, rel)
+
+
+# ---------------------------------------------------------------------------
+# W-91: the installed wheel carries the three ADR-011 D leaves (start, status,
+# stop) with their closed D2 result shapes, the detached child's fixed
+# launcher, and an inert discovery path. The node_daemon service belongs to
+# W-90 and the installed start → status → stop chain to the W-92 Join.
+# ---------------------------------------------------------------------------
+
+D_LEAVES = (("node", "start"), ("node", "status"), ("node", "stop"))
+NODE_PACKAGE = ("__init__.py", "run.py", "run.spec.json", "start.py", "start.spec.json", "status.py",
+                "status.spec.json", "stop.py", "stop.spec.json")
+
+_NODE_D_CHILD = ("import importlib, json, sys\n"
+                 "from keri.cli.common import catalog, node_options\n"
+                 "specs, modules = {}, {}\n"
+                 "for leaf in ('start', 'status', 'stop'):\n"
+                 "    spec = catalog.describe(('node', leaf))\n"
+                 "    validator = node_options.result_validator(spec)\n"
+                 "    assert validator.schema == spec['result_schema']\n"
+                 "    specs[leaf] = spec\n"
+                 "for leaf in ('run', 'start', 'status', 'stop'):\n"
+                 "    modules[leaf] = importlib.import_module('keri.cli.commands.node.' + leaf).__file__\n"
+                 "launch = sys.modules['keri.cli.commands.node.run'].LAUNCH\n"
+                 "heavy = sorted(m for m in sys.modules if m.startswith(('keri.cli.services.node', 'keri.app',\n"
+                 "               'keri.db', 'hio.base', 'lmdb')) or m.endswith('node_addressing'))\n"
+                 "print(json.dumps({'specs': specs, 'modules': modules, 'launch': launch, 'heavy': heavy,\n"
+                 "                  'revision': catalog.catalog_revision()}))\n")
+
+
+@pytest.mark.parametrize("label", ["wheel", "rebuilt"])
+def test_i_installed_wheel_carries_the_d_leaves_and_their_closed_results(installs, label):
+    from keri.cli.commands.node import run as run_module
+    from keri.cli.common import catalog as cat
+    venv = installs["venvs"][label]
+    cwd = installs["cwd"]
+    cwd.mkdir(exist_ok=True)
+    r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", _NODE_D_CHILD], capture_output=True, text=True,
+                       timeout=180, cwd=str(cwd), stdin=subprocess.DEVNULL, env=_cold_env(cwd))
+    assert r.returncode == 0, r.stderr[-800:]
+    out = json.loads(r.stdout)
+    assert out["heavy"] == [] and out["launch"] == run_module.LAUNCH
+    assert out["revision"] == cat.catalog_revision()
+    for path in D_LEAVES:
+        assert out["specs"][path[1]] == cat.describe(path)
+        described, _ = _cold_kli(venv, ["node", path[1], "--describe", "--output", "json"], cwd)
+        assert described["data"] == cat.describe(path)
+    for module in out["modules"].values():
+        resolved = pathlib.Path(module).resolve()
+        assert resolved.is_relative_to(venv.resolve()) and not resolved.is_relative_to(ROOT.resolve()), module
+    group, _ = _cold_kli(venv, ["schema", "node", "--output", "json"], cwd)
+    assert group["data"] == cat.schema_data(("node",))
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_carries_the_three_d_descriptors(artifacts, artifact):
+    got = artifacts[artifact]
+    for path in D_LEAVES:
+        rel = f"keri/cli/commands/node/{path[1]}.spec.json"
+        assert got.get(rel) == _sha(SRC / rel), (artifact, rel)
+
+
+def _node_package_members(kind, path):
+    prefix = "keri/cli/commands/node/"
+    if kind == "sdist":
+        with tarfile.open(path) as t:
+            members = {}
+            for m in t.getmembers():
+                parts = pathlib.Path(m.name).parts
+                rel = "/".join(parts[2:]) if len(parts) > 2 and parts[1] == "src" else ""
+                if m.isfile() and rel.startswith(prefix):
+                    members[rel[len(prefix):]] = _sha(t.extractfile(m).read())
+            return members
+    with zipfile.ZipFile(path) as z:
+        return {n[len(prefix):]: _sha(z.read(n)) for n in z.namelist() if n.startswith(prefix)}
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_node_package_is_exactly_the_four_leaves(installs, artifact):
+    """The exact-source wheel, sdist and rebuilt wheel carry the node package's
+    four leaf modules and descriptors, byte-identical, and nothing else."""
+    members = _node_package_members(artifact, installs["paths"][artifact])
+    assert sorted(members) == sorted(NODE_PACKAGE), (artifact, sorted(members))
+    for name, digest in members.items():
+        assert digest == _sha(SRC / "keri/cli/commands/node" / name), (artifact, name)

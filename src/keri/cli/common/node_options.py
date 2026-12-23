@@ -25,6 +25,23 @@ never load it.
 
 Nothing here prints a value, path or exception text. A secret is held only
 by a ``Passcode`` capability.
+
+Wave D (W-91; the packet's "D seam and process boundary", W-90/Q1 as
+amended #4268–4271) adds three leaves through the same branch and order:
+
+- ``kli node start`` takes exactly the run inputs and returns the committed
+  ready report of a detached child (``NodeRunRequest`` with the start path).
+- ``kli node status`` and ``kli node stop`` are control-only: an explicit
+  absolute ``--head-dir``, ``--startup-timeout``, and for stop ``--yes``
+  and ``--generation`` (``NodeControlRequest``). They take no profile,
+  environment selection, address, lock timeout or secret source.
+
+The detached child enters this same branch for ``node run`` inside
+``child(context)``, which binds the S-owned ``child_context()`` of that one
+dispatch: the budget's origin and deadline come from the parent's begin
+frame, the ready report goes only to the parent, the private secret pipe is
+the sole passcode source and is closed right after the resolver reads it,
+and a parent cancel marks the fresh token without inventing a signal.
 """
 import contextvars
 import hashlib
@@ -34,6 +51,8 @@ import os
 import re
 import signal
 import threading
+import time
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
@@ -43,6 +62,11 @@ from . import errors
 from .errors import Category, KliError
 
 RUN_PATH = ("node", "run")
+START_PATH = ("node", "start")
+STATUS_PATH = ("node", "status")
+STOP_PATH = ("node", "stop")
+SERVICE_PATHS = (RUN_PATH, START_PATH)            # the run inputs: address, role, AID, consent, timings
+CONTROL_PATHS = (STATUS_PATH, STOP_PATH)          # an explicit --head-dir only
 DEFAULT_ROLE = "witness"
 ROLES = frozenset({"witness"})
 # W-80 C: standalone requests the packet refuses (watching.py, mailbox polling,
@@ -51,9 +75,13 @@ UNSUPPORTED_ROLES = frozenset({"watcher", "observer", "mailbox", "backer", "regi
                                "query"})
 DEFAULT_STARTUP_TIMEOUT = 30.0
 
-# Runtime controls the entrypoint strips (common/runtime.py) that a node run accepts.
-_ALLOWED_CONTROLS = frozenset({"--lock-timeout", "--non-interactive", "--passcode-file", "--passcode-fd"})
+# Runtime controls the entrypoint strips (common/runtime.py) that each node leaf accepts.
+_SERVICE_CONTROLS = frozenset({"--lock-timeout", "--non-interactive", "--passcode-file", "--passcode-fd"})
+_ALLOWED_CONTROLS = MappingProxyType({RUN_PATH: _SERVICE_CONTROLS, START_PATH: _SERVICE_CONTROLS,
+                                      STATUS_PATH: frozenset({"--non-interactive"}),
+                                      STOP_PATH: frozenset({"--non-interactive"})})
 _SINGLE_CONTROLS = frozenset({"--lock-timeout", "--non-interactive"})
+_HEX32 = re.compile(r"[0-9a-f]{32}")
 _ADDRESS_PARAMETERS = ("node", "head_dir", "name", "base", "alias", "http", "tcp", "no_tcp")
 _SELECTOR_PARAMETERS = ("node", "head_dir")
 _RESERVED_READY = frozenset({"node.lock", "node.json", "node.log", "control"})
@@ -73,9 +101,16 @@ SCHEMAS = MappingProxyType({
                 "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
 })
 
-_REFUSED_TEXT = "this control is not accepted by kli node run"
-_PASSCODE_TEXT = "kli node run reads the passcode only from --passcode-file or --passcode-fd"
-_TIMEOUT_TEXT = "kli node run is bounded by --startup-timeout; the generic timeout does not apply"
+_REFUSED_TEXT = MappingProxyType({path: f"this control is not accepted by kli node {path[1]}"
+                                  for path in SERVICE_PATHS + CONTROL_PATHS})
+_PASSCODE_TEXT = MappingProxyType({
+    RUN_PATH: "kli node run reads the passcode only from --passcode-file or --passcode-fd",
+    START_PATH: "kli node start reads the passcode only from --passcode-file or --passcode-fd",
+    STATUS_PATH: "kli node status takes no passcode",
+    STOP_PATH: "kli node stop takes no passcode"})
+_TIMEOUT_TEXT = MappingProxyType({path: f"kli node {path[1]} is bounded by --startup-timeout; "
+                                        "the generic timeout does not apply"
+                                  for path in SERVICE_PATHS + CONTROL_PATHS})
 _DUPLICATE_TEXT = "this option may be given only once"
 
 
@@ -87,14 +122,18 @@ def _invalid(argument=None, message=None):
     return errors.usage_error("INVALID_ARGUMENT", argument=argument, message=message)
 
 
-def _refused(argument, message=_REFUSED_TEXT):
-    return KliError("UNSUPPORTED_CAPABILITY", Category.USAGE, message, argument=argument,
-                    suggested_action="remove it; kli node run --help lists the accepted options")
+def _refused(argument, message=None, *, path=RUN_PATH):
+    return KliError("UNSUPPORTED_CAPABILITY", Category.USAGE, _REFUSED_TEXT[path] if message is None else message,
+                    argument=argument,
+                    suggested_action=f"remove it; kli node {path[1]} --help lists the accepted options")
 
 
-def confirmation_required():
-    return KliError("CONFIRMATION_REQUIRED", Category.INPUT_REQUIRED,
-                    "running a node needs explicit consent",
+def confirmation_required(path=RUN_PATH):
+    if path == STOP_PATH:
+        return KliError("CONFIRMATION_REQUIRED", Category.INPUT_REQUIRED, "stopping a node needs explicit consent",
+                        argument="--yes", suggested_action="re-run with --yes after checking --generation")
+    text = "starting a node needs explicit consent" if path == START_PATH else "running a node needs explicit consent"
+    return KliError("CONFIRMATION_REQUIRED", Category.INPUT_REQUIRED, text,
                     argument="--yes", suggested_action="re-run with --yes after checking --expected-aid")
 
 
@@ -132,25 +171,49 @@ class NodeRunRequest:
         return "NodeRunRequest(<redacted>)"
 
 
-def check_controls(flags, environ):
-    """Refuse the stripped runtime controls and ambient selections a node run
+@dataclass(frozen=True, repr=False)
+class NodeControlRequest:
+    """Validated, immutable inputs of one ``kli node status`` or ``kli node
+    stop``: the explicit absolute head directory and the bound, and for stop
+    the targeted generation. ``lock_timeout_s`` is always None (no lock is
+    waited for); it is kept so the budget and the binding treat both request
+    kinds alike."""
+    path: tuple
+    parsed: MappingProxyType
+    head_dir: str
+    startup_timeout_s: float
+    generation: str | None
+    lock_timeout_s: None = None
+
+    def __repr__(self):
+        return "NodeControlRequest(<redacted>)"
+
+
+def check_controls(flags, environ, path=RUN_PATH):
+    """Refuse the stripped runtime controls and ambient selections a node leaf
     does not take, before any value is used (W-80 C: no --once, generic
     --timeout or selected KLI_TIMEOUT, no ambient passcode, no other secret
-    slot, no repeated lock timeout)."""
+    slot, no repeated lock timeout; D: status and stop take no lock timeout
+    and no secret source at all)."""
     from .runtime import TIMEOUT_ENV
     from .secrets import SLOTS
+    allowed = _ALLOWED_CONTROLS[path]
     seen = set()
     for name in flags.controls:
-        if name not in _ALLOWED_CONTROLS:
-            raise _refused(name, _TIMEOUT_TEXT if name == "--timeout" else _REFUSED_TEXT)
+        if name not in allowed:
+            raise _refused(name, _TIMEOUT_TEXT[path] if name == "--timeout" else None, path=path)
         if name in _SINGLE_CONTROLS and name in seen:
             raise _invalid(name, _DUPLICATE_TEXT)
         seen.add(name)
     if TIMEOUT_ENV in environ:
-        raise _refused(TIMEOUT_ENV, _TIMEOUT_TEXT)
+        raise _refused(TIMEOUT_ENV, _TIMEOUT_TEXT[path], path=path)
     passcode_env = SLOTS["passcode"]["env"]
     if passcode_env in environ:
-        raise _refused(passcode_env, _PASSCODE_TEXT)
+        raise _refused(passcode_env, _PASSCODE_TEXT[path], path=path)
+    if path in CONTROL_PATHS:
+        if flags.secret_flags:                          # unreachable after the control walk; fail closed anyway
+            raise _refused("--" + sorted(flags.secret_flags)[0], _PASSCODE_TEXT[path], path=path)
+        return
     sources = [flag for flag in ("passcode-file", "passcode-fd") if flag in flags.secret_flags]
     if len(sources) > 1:
         raise KliError("SECRET_SOURCE_CONFLICT", Category.USAGE, "a secret may be supplied through one source only",
@@ -209,6 +272,23 @@ def _seconds(raw, flag, *, positive):
     return value
 
 
+def safe_head_dir(value):
+    """The run/start head-directory rule, for the explicit status/stop
+    selector: a normalized absolute POSIX path of 2..4096 characters outside
+    "/", with no empty, "." or ".." component, trailing separator, control or
+    line-separator character, backslash, lone surrogate or tilde. Nothing is
+    expanded and nothing is looked up. (The same rule as the private address
+    parser, which status and stop never load.)"""
+    if type(value) is not str or not 2 <= len(value) <= 4096:
+        return False
+    if not value.startswith("/") or value.endswith("/") or "//" in value or "\\" in value or "~" in value:
+        return False
+    for ch in value:
+        if "\ud800" <= ch <= "\udfff" or ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc":
+            return False
+    return all(part not in ("", ".", "..") for part in value[1:].split("/"))
+
+
 def check_ready_name(name):
     """A safe single basename for the optional ready file: no separator, no
     leading dot, none of the run directory's own names (compared case
@@ -223,22 +303,31 @@ def check_ready_name(name):
 
 
 def admit(prepared, flags, environ):
-    """Every decision that needs no input. Returns a NodeRunRequest."""
+    """Every decision that needs no input. Returns a NodeRunRequest for run
+    and start, a NodeControlRequest for status and stop."""
     from . import catalog
-    if tuple(prepared.path) != RUN_PATH:
+    path = tuple(prepared.path)
+    if path not in SERVICE_PATHS + CONTROL_PATHS:
         raise errors.internal_error("CATALOG_INVALID")      # no rules for an unshipped node path
     spec = prepared.spec
-    check_controls(flags, environ)
+    if not isinstance(spec, dict) or spec.get("path") != list(path) or spec != catalog.describe(path):
+        raise errors.internal_error("CATALOG_INVALID")      # a descriptor of another leaf, or a forged one
+    child = _CHILD.get()
+    if child is not None:
+        child.check_admission(path, flags)
+    check_controls(flags, environ, path)
     occurrences = _walk(spec, prepared.tokens)
     parsed = dict(prepared.parsed)
     if {name: value for name, value in occurrences} != parsed:
         raise _internal()                                    # the parse and the ordered tokens disagree
+    if path in CONTROL_PATHS:
+        return _admit_control(path, spec, prepared, parsed)
 
     role = parsed.get("role", DEFAULT_ROLE)
     if type(role) is not str or not _ROLE_TOKEN.fullmatch(role):
         raise _invalid("--role")
     if role in UNSUPPORTED_ROLES:
-        raise _refused("--role", "this node role is not supported by kli node run")
+        raise _refused("--role", f"this node role is not supported by kli node {path[1]}", path=path)
     if role not in ROLES:
         raise _invalid("--role")
     # syntax of every option, and the published requirement (--expected-aid),
@@ -258,7 +347,7 @@ def admit(prepared, flags, environ):
     if lock_timeout is not None and (not math.isfinite(lock_timeout) or lock_timeout < 0):
         raise _invalid("--lock-timeout")
     if parsed.get("yes") is not True:
-        raise confirmation_required()
+        raise confirmation_required(path)
 
     params = _parameters(spec)
     address = []
@@ -271,10 +360,33 @@ def admit(prepared, flags, environ):
         for env_name in params[name]["env"]:
             if env_name in environ:
                 selector_env[env_name] = environ[env_name]
-    return NodeRunRequest(path=RUN_PATH, parsed=prepared.parsed, role=role, expected_aid=parsed["expected_aid"],
+    return NodeRunRequest(path=path, parsed=prepared.parsed, role=role, expected_aid=parsed["expected_aid"],
                           startup_timeout_s=startup, duration_s=duration, ready_name=ready_name,
                           lock_timeout_s=lock_timeout, address_tokens=tuple(address),
                           selector_env=MappingProxyType(selector_env))
+
+
+def _admit_control(path, spec, prepared, parsed):
+    """status and stop: the explicit absolute head directory (the
+    descriptor's pattern; no profile, environment or address), the bound,
+    and for stop the lowercase hex32 generation and consent."""
+    from . import catalog
+    catalog.validate_input(spec, parsed)                 # head_dir (and generation) required, syntax of each
+    head_dir = parsed["head_dir"]
+    if not safe_head_dir(head_dir):
+        raise _invalid("--head-dir")
+    startup = DEFAULT_STARTUP_TIMEOUT
+    if "startup_timeout" in parsed:
+        startup = _seconds(parsed["startup_timeout"], "--startup-timeout", positive=True)
+    generation = None
+    if path == STOP_PATH:
+        generation = parsed["generation"]
+        if type(generation) is not str or not _HEX32.fullmatch(generation):
+            raise _invalid("--generation")
+        if parsed.get("yes") is not True:
+            raise confirmation_required(path)
+    return NodeControlRequest(path=path, parsed=prepared.parsed, head_dir=head_dir, startup_timeout_s=startup,
+                              generation=generation)
 
 
 # ---------------------------------------------------------------------------
@@ -283,9 +395,129 @@ def admit(prepared, flags, environ):
 
 def startup_budget(started, request):
     """The run's one budget: from the original main monotonic start through
-    every ready flush, shared cancellation."""
+    every ready flush, shared cancellation. In a detached child the parent's
+    begin frame is authoritative: its origin and deadline, a fresh token."""
     from ..services.types import Cancellation, ExecutionBudget
+    child = _CHILD.get()
+    if child is not None:
+        return child.budget(request)
     return ExecutionBudget(started=started, deadline=started + request.startup_timeout_s, cancel=Cancellation())
+
+
+# ---------------------------------------------------------------------------
+# The detached child's dispatch context (W-90/Q1 as amended #4268–4271)
+# ---------------------------------------------------------------------------
+
+def _seconds_value(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+class ChildBinding:
+    """The M-local view of the S ``child_context()`` for one child dispatch
+    of ``kli node run``. N/run.py's launcher takes the context once inside
+    run_child's invoke and enters ``child(context)`` around kli.main. Custody
+    of the secret pipe passes to this binding: it is closed exactly once,
+    right after the resolver reads it, or when the binding ends."""
+
+    __slots__ = ("started", "deadline", "secret_fd", "_publish", "_observe", "_cancel", "_admitted",
+                 "_budgeted", "_secret_open")
+
+    def __init__(self, context):
+        self._secret_open = False
+        secret_fd = getattr(context, "secret_fd", None)
+        if type(secret_fd) is int and secret_fd > 2:
+            self._secret_open = True                 # custody is ours from here, even if the rest is refused
+        self.secret_fd = secret_fd
+        started, deadline = getattr(context, "started", None), getattr(context, "deadline", None)
+        publish, observe = getattr(context, "publish", None), getattr(context, "observe", None)
+        if (not self._secret_open or not _seconds_value(started) or not _seconds_value(deadline)
+                or not started < deadline or started > time.monotonic() or not callable(publish)
+                or not callable(observe)):
+            self.close_secret()
+            raise _internal()
+        self.started, self.deadline = float(started), float(deadline)
+        self._publish, self._observe = publish, observe
+        self._cancel = None
+        self._admitted = False
+        self._budgeted = False
+
+    def __repr__(self):
+        return "ChildBinding(<redacted>)"
+
+    def check_admission(self, path, flags):
+        """Only ``node run``, once, non-interactive, with the secret pipe as
+        the sole explicit --passcode-fd."""
+        if self._admitted or tuple(path) != RUN_PATH:
+            raise _internal()
+        self._admitted = True
+        if (not flags.non_interactive or dict(flags.secret_flags) != {"passcode-fd": str(self.secret_fd)}
+                or flags.controls.count("--passcode-fd") != 1 or "--passcode-file" in flags.controls):
+            raise _internal()
+
+    def budget(self, request):
+        from ..services.types import Cancellation, ExecutionBudget
+        if self._budgeted or request.path != RUN_PATH:
+            raise _internal()
+        self._budgeted = True
+        self._cancel = Cancellation()
+        return ExecutionBudget(started=self.started, deadline=self.deadline, cancel=self._cancel)
+
+    def observer(self, observe):
+        """The seam's observe() in the child: a parent cancel or stop marks
+        the fresh token; only a real signal (or None) is ever returned."""
+        cancel = self._cancel
+        if cancel is None:
+            raise _internal()
+
+        def child_observe():
+            try:
+                requested = self._observe()
+            except Exception:
+                requested = True                     # an unreadable channel means drain, never keep serving
+            if requested is not False:
+                cancel.mark()
+            return observe()
+
+        return child_observe
+
+    def publish(self, data):
+        self._publish(data)                          # send only; raises on any failure
+
+    def close_secret(self):
+        if self._secret_open:
+            self._secret_open = False
+            try:
+                os.close(self.secret_fd)
+            except OSError:
+                pass
+
+    @property
+    def secret_open(self):
+        return self._secret_open
+
+
+_CHILD = contextvars.ContextVar("kli_node_child", default=None)
+
+
+@contextmanager
+def child(context):
+    """Bind the S child context to the one dispatch the launcher makes
+    inside run_child's invoke. Reentry is refused; the binding is reset and
+    the secret pipe closed (if still open) on every exit."""
+    if _CHILD.get() is not None:
+        raise _internal()
+    binding = ChildBinding(context)
+    token = _CHILD.set(binding)
+    try:
+        yield binding
+    finally:
+        _CHILD.reset(token)
+        binding.close_secret()
+
+
+def active_child():
+    """The child binding of this dispatch, or None in every foreground call."""
+    return _CHILD.get()
 
 
 class SignalLatch:
@@ -336,7 +568,7 @@ def signal_observer(cancel):
 
 @dataclass(frozen=True, repr=False)
 class Invocation:
-    request: NodeRunRequest
+    request: object             # NodeRunRequest or NodeControlRequest
     observe: object
 
     def __repr__(self):
@@ -348,7 +580,11 @@ _BOUND = contextvars.ContextVar("kli_node_invocation", default=None)
 
 @contextmanager
 def bind(request, *, observe):
-    """Bind the request and the observer to exactly one ``run_cli`` call."""
+    """Bind the request and the observer to exactly one ``run_cli`` call. In
+    a detached child the observer also carries the parent's cancel."""
+    child = _CHILD.get()
+    if child is not None:
+        observe = child.observer(observe)
     token = _BOUND.set(Invocation(request=request, observe=observe))
     try:
         yield
@@ -410,6 +646,55 @@ def packaged_schemas(spec):
     empty = Registry()
     return Schemas(ready=Draft202012Validator(ready, registry=empty),
                    stopped=Draft202012Validator(stopped, registry=empty))
+
+
+# D2: the closed inline result shapes of status and stop. The sidecars carry
+# them; these are the adapters' own copies, and the descriptor must equal
+# them, so a replaced sidecar cannot loosen what the adapter accepts.
+_STATUS_STATES = ("absent", "unknown", "starting", "ready", "draining")
+_HEX32_PATTERN = "^[0-9a-f]{32}(?![\\s\\S])"
+_DRAFT = "https://json-schema.org/draft/2020-12/schema"
+CONTROL_RESULTS = MappingProxyType({
+    STATUS_PATH: {
+        "$schema": _DRAFT, "type": "object", "additionalProperties": False,
+        "required": ["schema_version", "kind", "state", "pid", "generation"],
+        "properties": {"schema_version": {"const": "1"}, "kind": {"const": "keri.node.status"},
+                       "state": {"enum": list(_STATUS_STATES)},
+                       "pid": {"type": ["integer", "null"], "minimum": 1},
+                       "generation": {"type": ["string", "null"], "pattern": _HEX32_PATTERN}},
+        "oneOf": [{"properties": {"state": {"enum": ["absent", "unknown"]}, "pid": {"type": "null"},
+                                  "generation": {"type": "null"}}},
+                  {"properties": {"state": {"enum": ["starting", "ready", "draining"]}, "pid": {"type": "integer"},
+                                  "generation": {"type": "string"}}}]},
+    STOP_PATH: {
+        "$schema": _DRAFT, "type": "object", "additionalProperties": False,
+        "required": ["schema_version", "kind", "generation", "state"],
+        "properties": {"schema_version": {"const": "1"}, "kind": {"const": "keri.node.stop"},
+                       "generation": {"type": "string", "pattern": _HEX32_PATTERN}, "state": {"const": "stopped"}}},
+})
+
+
+def result_validator(spec):
+    """The validator for a D leaf's success data, failing closed before any
+    input or effect: start's result is the packaged ready-v1 document
+    (verified by digest); status and stop carry their closed inline shapes."""
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+    from referencing import Registry
+    path = tuple(spec.get("path", ()))
+    if path == START_PATH:
+        expected = _schema_document(*SCHEMAS["ready"])
+    elif path in CONTROL_RESULTS:
+        expected = CONTROL_RESULTS[path]
+    else:
+        raise _internal()
+    if spec.get("result_schema") != expected or spec.get("item_schema") is not None:
+        raise _internal()
+    try:
+        Draft202012Validator.check_schema(expected)
+    except SchemaError:
+        raise _internal() from None
+    return Draft202012Validator(expected, registry=Registry())
 
 
 # ---------------------------------------------------------------------------
@@ -484,13 +769,20 @@ def read_passcode(flags, budget):
     """The explicit --passcode-file / --passcode-fd source, read once through
     the guarded loaders (4096 bytes, strict framing, the budget's deadline
     and cancellation, no TTY, no output descriptor). No source is None; the
-    environment is never consulted here (check_controls refused it)."""
+    environment is never consulted here (check_controls refused it). In a
+    detached child the source is the private secret pipe, and its original
+    descriptor is closed immediately after the read, whatever the result."""
     from . import secrets
-    values = secrets.runtime_slot_values(flags.secret_flags)
-    if not values:
-        return None
-    value, _ = secrets.resolve_slot("passcode", values, env={}, budget=budget)
-    return None if value is None else Passcode(value)
+    child = _CHILD.get()
+    try:
+        values = secrets.runtime_slot_values(flags.secret_flags)
+        if not values:
+            return None
+        value, _ = secrets.resolve_slot("passcode", values, env={}, budget=budget)
+        return None if value is None else Passcode(value)
+    finally:
+        if child is not None:
+            child.close_secret()
 
 
 # ---------------------------------------------------------------------------
@@ -535,15 +827,18 @@ class ReadySink:
     """``publish(ready)`` for the frozen seam: validate one ready mapping
     against the packaged schema and this invocation, then flush it to the
     selected sink. NDJSON writes one item record, HUMAN one stdout line, and
-    JSON keeps it for the final-only result. Any refusal or write failure
-    raises; a second call raises."""
+    JSON keeps it for the final-only result. In a detached child ``forward``
+    (the child context's send-only publish) replaces the renderer: the
+    report goes only to the start parent, never to the child's stdout. Any
+    refusal or write failure raises; a second call raises."""
 
-    def __init__(self, renderer, *, address, request, validator, pid):
+    def __init__(self, renderer, *, address, request, validator, pid, forward=None):
         self._renderer = renderer
         self._address = address
         self._request = request
         self._validator = validator
         self._pid = pid
+        self._forward = forward
         self._calls = 0
         self.published = None
 
@@ -559,6 +854,10 @@ class ReadySink:
                 or data["ports"] != {"http": address.http_port, "tcp": address.tcp_port}
                 or data["oobis"] != [controller_oobi(address.http_port, data["aid"])]):
             raise _internal()
+        if self._forward is not None:
+            self._forward(_plain(data))       # a fresh plain copy; raises on any send failure
+            self.published = MappingProxyType(data)
+            return
         renderer = self._renderer
         mode = renderer.mode.value
         if mode == "ndjson":
@@ -587,6 +886,69 @@ def render_outcome(renderer, outcome, *, sink, validator, request, public_flags,
         for warning in warnings:
             renderer.diagnostic(f"kli: warning [{warning['code']}]: {warning['message']}")
         if not renderer._write(f"{data['role']} stopped: duration expired, generation {data['generation']}\n"):
+            return errors.EXIT_CODES[Category.INTERNAL]
+        return renderer.result(data)
+    return renderer.result(data, warnings=warnings)
+
+
+# ---------------------------------------------------------------------------
+# D2: the one terminal record of start, status and stop
+# ---------------------------------------------------------------------------
+
+def _human_started(data):
+    tcp = data["ports"]["tcp"]
+    return (f"{data['role']} started: aid {data['aid']} pid {data['pid']} http {data['ports']['http']} "
+            f"tcp {'disabled' if tcp is None else tcp} oobi {data['oobis'][0]} generation {data['generation']}\n")
+
+
+def _human_status(data):
+    if data["pid"] is None:
+        return f"node status: {data['state']}\n"
+    return f"node status: {data['state']}, pid {data['pid']}, generation {data['generation']}\n"
+
+
+def _human_stopped(data):
+    return f"node stopped: generation {data['generation']}\n"
+
+
+def started_check(request, address):
+    """start's success data is the committed child's ready report for exactly
+    this request and address, from a process other than this one."""
+    def check(data):
+        return (data["role"] == request.role and data["aid"] == request.expected_aid and data["pid"] != os.getpid()
+                and data["ports"] == {"http": address.http_port, "tcp": address.tcp_port}
+                and data["oobis"] == [controller_oobi(address.http_port, data["aid"])])
+    return check
+
+
+def stopped_check(request):
+    """stop's success data names exactly the targeted generation."""
+    return lambda data: data["generation"] == request.generation
+
+
+_HUMAN = MappingProxyType({START_PATH: _human_started, STATUS_PATH: _human_status, STOP_PATH: _human_stopped})
+
+
+def render_result(renderer, outcome, *, path, validator, check, public_flags, public_names):
+    """One terminal record for a finished start, status or stop. Success data
+    must satisfy the leaf's closed shape and ``check``; anything else is
+    internal with null data. Failures keep the frozen public mapping."""
+    from ..services.types import ServiceOutcome
+    if not isinstance(outcome, ServiceOutcome):
+        return renderer.error(_internal())
+    data, warnings, error = errors.finalize_outcome(outcome, public_flags=public_flags, public_names=public_names)
+    if error is not None:
+        return renderer.error(error)
+    try:
+        data = _plain(data)
+    except KliError:
+        return renderer.error(_internal())
+    if not isinstance(data, dict) or not validator.is_valid(data) or not check(data):
+        return renderer.error(_internal())
+    if not renderer.mode.machine:
+        for warning in warnings:
+            renderer.diagnostic(f"kli: warning [{warning['code']}]: {warning['message']}")
+        if not renderer._write(_HUMAN[path](data)):
             return errors.EXIT_CODES[Category.INTERNAL]
         return renderer.result(data)
     return renderer.result(data, warnings=warnings)

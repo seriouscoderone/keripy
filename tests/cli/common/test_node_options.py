@@ -241,10 +241,13 @@ def test_a_parse_that_disagrees_with_the_ordered_tokens_is_internal():
 
 
 def test_admission_has_no_rules_for_an_unshipped_node_path():
+    # W-91 (#4223): start ships in D, so the unshipped premise uses a path no
+    # packet reserves; a shipped leaf carrying the run descriptor is forged.
     prep, flags = prepared(*BASE_ARGS)
-    other = dispatching.Prepared(path=("node", "start"), spec=prep.spec, parsed=prep.parsed, module=prep.module,
-                                 tokens=prep.tokens)
-    expect(refusal(no.admit, other, flags, {}), "CATALOG_INVALID", Category.INTERNAL)
+    for path in (("node", "watch"), ("node", "start")):
+        other = dispatching.Prepared(path=path, spec=prep.spec, parsed=prep.parsed, module=prep.module,
+                                     tokens=prep.tokens)
+        expect(refusal(no.admit, other, flags, {}), "CATALOG_INVALID", Category.INTERNAL)
 
 
 # ---------------------------------------------------------------------------
