@@ -1,0 +1,478 @@
+# -*- encoding: utf-8 -*-
+"""
+keri.cli.services.node_admission module
+
+ADR-011 Step (b2) Part 2 (P6-ADR011-step-b2.md): confirm that an already
+provisioned node graph is exactly the one its NodePlan names, then probe each
+store readonly, one at a time, under the coordinator's claims.
+
+preflight(plan, *, register, refuse) inspects metadata only and returns a
+per-call inspection object. Its recheck() compares a fresh walk with the
+preflight snapshot; open_one(kind), called once per kind in plan.targets order,
+opens that one member: the four LMDB stores (W-49 Set S) through
+reopen(exact="existing", readonly=True) on new persistent instances, and the CF
+file as a checked read-only descriptor that is never read. Every CF descriptor
+and constructed store is handed to register() before any further fallible
+work; the coordinator alone closes them, in reverse order.
+
+This module takes no lock, publishes no PID, keeps no deadline of its own,
+reads no environment and holds no state between calls. It never creates,
+repairs, stamps, migrates or retries writable. Failures are reported through
+refuse(kind, code) with fixed codes, called outside any exception handler;
+unexpected errors propagate unchanged for the coordinator's internal handling.
+"""
+import errno
+import os
+import stat
+
+import lmdb
+
+from ... import kering
+from ...app.configing import Configer
+from ...app.keeping import Keeper
+from ...app.storing import Mailboxer
+from ...db.basing import Baser
+from ...vdr.eventing import Reger
+from .locking import lock_identity
+from .node_planning import NodeAddress, NodePlan
+from .storage import canonical_path
+from .types import AccessMode
+
+KINDS = ("ks", "db", "cf", "reg", "mbx")
+
+# kind: (store class, leaf field of the address, named handle proven by the probe,
+#        True when reopen returns True rather than the environment)
+_STORES = {
+    "ks": (Keeper, "name", "gbls", True),
+    "db": (Baser, "name", "habs", False),
+    "reg": (Reger, "alias", "tvts", False),
+    "mbx": (Mailboxer, "alias", "tpcs", False),
+}
+
+_INVALID_INPUT = ("invalid_input", "INVALID_ARGUMENT")
+_MISSING = ("missing_resource", "KEYSTORE_NOT_FOUND")
+_UNSAFE = ("authentication", "INVALID_PERMISSIONS")
+_STATE = ("invalid_state", "INVALID_STATE")
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_CF_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+_GO_WRITE = stat.S_IWGRP | stat.S_IWOTH
+_PRIVATE_DIR = 0o700
+_DATA, _LOCK = "data.mdb", "lock.mdb"
+
+
+class _Refusal(Exception):
+    """Internal carrier of a fixed (kind, code); never leaves this module."""
+
+
+class _StoreCloseUnverified(Exception):
+    """A registered store closer could not prove a complete close."""
+
+
+class _CallbackContract(Exception):
+    """A coordinator callback broke the private seam contract."""
+
+
+# ---------------------------------------------------------------- lexical checks
+
+
+def _check_plan(plan):
+    """Validate the plan against the library before any I/O. Returns
+    (head, base, leaves, targets, rels) where rels maps kind to the target's
+    components below the head. Raises ValueError with a fixed message."""
+    a = plan.address
+    head, base = a.head_dir, a.base
+    targets = plan.targets
+    if (type(targets) is not tuple or len(targets) != len(KINDS)
+            or any(type(t) is not tuple or len(t) != 2 for t in targets)
+            or tuple(kind for kind, _ in targets) != KINDS):
+        raise ValueError("plan targets are not the five planned kinds in order")
+    paths = dict(targets)
+    leaves = {"name": a.name, "alias": a.alias}
+    for kind, (klas, leaf, _, _) in _STORES.items():
+        if paths[kind] != klas.exactPath(head, base, leaves[leaf]):    # ValueError for ~ or unsafe parts
+            raise ValueError("plan target differs from the library exact path")
+    cf = os.path.join(head, Configer.TailDirPath, base, a.name + ".json")
+    if paths["cf"] != cf:
+        raise ValueError("plan CF target differs from the literal CF path")
+    rels = {}
+    for kind, path in targets:
+        if type(path) is not str or not path.startswith(head + "/"):
+            raise ValueError("plan target is not below the head")
+        parts = path[len(head) + 1:].split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise ValueError("plan target has an unsafe component")
+        rels[kind] = tuple(parts)
+    claims = plan.claims
+    if type(claims) is not tuple or len(claims) != len(KINDS):
+        raise ValueError("plan claims are not five")
+    for claim in claims:
+        if (claim.mode is not AccessMode.WRITE or paths.get(claim.kind) != claim.path
+                or claim.identity != lock_identity(path=claim.path)):
+            raise ValueError("plan claim differs from its target")
+    keys = [c.identity.encode("ascii") for c in claims]
+    if keys != sorted(keys) or len(set(keys)) != len(keys) or {c.kind for c in claims} != set(KINDS):
+        raise ValueError("plan claims are not five distinct identities in ASCII order")
+    if plan.run_dir != head + "/run" or plan.node_lock != head + "/run/node.lock":
+        raise ValueError("plan run directory or node lock differs")
+    return head, base, leaves, targets, rels
+
+
+# ---------------------------------------------------------------- the walk
+
+
+def _identity(st, *, content=False, links=False):
+    """What a recheck compares. Directory mtime and nlink are excluded: lock.mdb
+    and run metadata change them. Content fields only where content must not change."""
+    out = (st.st_dev, st.st_ino, st.st_mode, st.st_uid)
+    if links:
+        out += (st.st_nlink,)
+    if content:
+        out += (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _safe_file(st):
+    return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+            and not st.st_mode & _GO_WRITE)
+
+
+def _os_refusal(err):
+    if err.errno == errno.ENOENT:
+        return _MISSING
+    if err.errno == errno.ENAMETOOLONG:
+        return _INVALID_INPUT
+    if err.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.EISDIR):
+        return _UNSAFE
+    return None
+
+
+def _stat(name, parent):
+    """lstat of one exact directory entry: the spelling must be listed exactly,
+    so a case or normalization alias is absent even on a folding filesystem."""
+    try:
+        if name not in os.listdir(parent):
+            raise _Refusal(*_MISSING)
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except OSError as err:
+        refusal = _os_refusal(err)
+        if refusal is None:
+            raise
+        raise _Refusal(*refusal) from None
+
+
+class _Survey:
+    """One walk from / with retained no-follow directory descriptors. Records
+    the identity of every component; all descriptors close in finally."""
+
+    def __init__(self, head, rels):
+        self.head = head
+        self.rels = rels
+
+    def run(self, cf_hook=None):
+        snap = {}
+        fds = []
+        try:
+            euid = os.geteuid()
+            try:
+                root = os.open("/", _DIR_FLAGS)
+            except OSError as err:
+                refusal = _os_refusal(err)
+                if refusal is None:
+                    raise
+                raise _Refusal(*refusal) from None
+            fds.append(root)
+            st = os.fstat(root)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid) or st.st_mode & _GO_WRITE:
+                raise _Refusal(*_UNSAFE)
+            snap["/"] = _identity(st)
+            parent, path = root, ""
+            comps = self.head.strip("/").split("/")
+            for i, comp in enumerate(comps):
+                path += "/" + comp
+                policy = "private" if i == len(comps) - 1 else "ancestor"
+                parent = self._enter(parent, comp, policy, fds, snap, path)
+            head_fd = parent
+            self._enter(head_fd, "run", "private", fds, snap, self.head + "/run")
+            opened = {(): head_fd}
+            for kind in KINDS:
+                rel = self.rels[kind]
+                parent = head_fd
+                for j in range(len(rel) - 1):
+                    key = rel[:j + 1]
+                    if key not in opened:
+                        opened[key] = self._enter(parent, rel[j], "below", fds, snap,
+                                                  self.head + "/" + "/".join(key))
+                    parent = opened[key]
+                path = self.head + "/" + "/".join(rel)
+                if kind == "cf":
+                    st = _stat(rel[-1], parent)
+                    if not _safe_file(st):
+                        raise _Refusal(*_UNSAFE)
+                    snap[path] = _identity(st, content=True, links=True)
+                    if cf_hook is not None:
+                        cf_hook(parent, rel[-1], snap[path])
+                else:
+                    leaf = self._enter(parent, rel[-1], "below", fds, snap, path)
+                    self._files(leaf, path, snap)
+            return snap
+        finally:
+            for fd in reversed(fds):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _enter(parent, name, policy, fds, snap, path):
+        euid = os.geteuid()
+
+        def safe(st):
+            if not stat.S_ISDIR(st.st_mode):
+                return False
+            if policy == "ancestor":
+                return st.st_uid in (0, euid) and not st.st_mode & _GO_WRITE
+            if st.st_uid != euid or st.st_mode & _GO_WRITE:
+                return False
+            return policy != "private" or stat.S_IMODE(st.st_mode) == _PRIVATE_DIR
+
+        lst = _stat(name, parent)
+        if not safe(lst):
+            raise _Refusal(*_UNSAFE)
+        try:
+            fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+        except OSError as err:
+            refusal = _os_refusal(err)
+            if refusal is None:
+                raise
+            raise _Refusal(*refusal) from None
+        fds.append(fd)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino) or not safe(st):
+            raise _Refusal(*_UNSAFE)
+        snap[path] = _identity(st)
+        return fd
+
+    @staticmethod
+    def _files(leaf, path, snap):
+        st = _stat(_DATA, leaf)
+        if not _safe_file(st) or st.st_size <= 0:
+            raise _Refusal(*_UNSAFE)
+        snap[path + "/" + _DATA] = _identity(st, content=True, links=True)
+        try:
+            present = _LOCK in os.listdir(leaf)
+            lst = os.stat(_LOCK, dir_fd=leaf, follow_symlinks=False)
+        except FileNotFoundError:
+            present, lst = False, None
+        except OSError as err:
+            refusal = _os_refusal(err)
+            if refusal is None:
+                raise
+            raise _Refusal(*refusal) from None
+        if lst is not None and (not present or not _safe_file(lst)):
+            raise _Refusal(*_UNSAFE)             # a folding alias the native open could use is never absent
+        snap[path + "/" + _LOCK] = None if lst is None else _identity(lst, links=True)
+
+
+def _distinct(snap):
+    """Every distinct path in the walk is a distinct physical object."""
+    seen = {}
+    for path, ident in snap.items():
+        if ident is None:
+            continue
+        key = ident[:2]
+        if key in seen and seen[key] != path:
+            return False
+        seen[key] = path
+    return True                                  # the five targets are distinct paths, hence distinct objects
+
+
+# ---------------------------------------------------------------- closers
+
+
+def _store_closer(store):
+    def close():
+        result = store.close()
+        if result is not True or store.env is not None or store.opened:
+            raise _StoreCloseUnverified("store close was not verified")
+    return close
+
+
+def _fd_closer(fd):
+    state = {"open": True}
+
+    def close():
+        if state["open"]:
+            os.close(fd)                   # raises on an uncertain close
+            state["open"] = False
+    return close
+
+
+# ---------------------------------------------------------------- the inspection
+
+
+class _Inspection:
+    """Per-invocation inspection. Owns no cleanup stack and cannot be reused:
+    each kind opens once, in plan order, and the first refusal ends it."""
+
+    __slots__ = ("_head", "_base", "_leaves", "_targets", "_survey", "_snap",
+                 "_register", "_refuse", "_next", "_baser", "_finished")
+
+    def __init__(self, head, base, leaves, targets, survey, snap, register, refuse):
+        self._head, self._base, self._leaves, self._targets = head, base, leaves, targets
+        self._survey, self._snap = survey, snap
+        self._register, self._refuse = register, refuse
+        self._next = 0
+        self._baser = None
+        self._finished = False
+
+    def __repr__(self):
+        return f"NodeInspection(<redacted>, opened={self._next})"
+
+    def _stop(self, refusal, cleanup_failed=False):
+        self._finished = True
+        self._baser = None
+        self._refuse(*refusal, cleanup_failed=cleanup_failed)
+        raise _CallbackContract("refuse returned")
+
+    def _drifted(self, *, pin=None):
+        """True when a fresh walk differs from the snapshot. pin names the kind
+        whose own native open just returned: its absent lock.mdb may now be a
+        safe file, which becomes part of the snapshot."""
+        try:
+            now = self._survey.run()
+        except _Refusal:
+            return True
+        if pin is not None:
+            key = dict(self._targets)[pin] + "/" + _LOCK
+            if self._snap[key] is None and now[key] is not None:
+                self._snap = {**self._snap, key: now[key]}
+        return now != self._snap
+
+    def recheck(self):
+        if self._drifted():
+            self._stop(_STATE)
+
+    def open_one(self, kind):
+        if self._finished:
+            raise _CallbackContract("inspection is finished")
+        if self._next >= len(KINDS) or kind != KINDS[self._next]:
+            self._finished = True
+            raise _CallbackContract("open_one out of plan order")
+        self._next += 1
+        try:
+            if kind == "cf":
+                self._open_cf()
+            else:
+                self._open_store(kind)
+        except BaseException:
+            self._finished = True                # a refusal or an unexpected error ends the inspection
+            self._baser = None
+            raise
+        if self._next == len(KINDS):
+            self._finished = True
+            self._baser = None
+
+    def _open_cf(self):
+        path = dict(self._targets)["cf"]
+        refusal = None
+        got = {}
+
+        def hook(parent, name, ident):
+            if ident != self._snap.get(path):
+                raise _Refusal(*_STATE)
+            try:
+                fd = os.open(name, _CF_FLAGS, dir_fd=parent)
+            except OSError:
+                raise _Refusal(*_STATE) from None   # the checked entry changed before the open
+            try:
+                self._register(_fd_closer(fd))
+            except BaseException:
+                os.close(fd)
+                raise
+            got["fd"] = fd
+
+        try:
+            now = self._survey.run(cf_hook=hook)
+        except _Refusal:
+            refusal = _STATE
+        if refusal is None:
+            st = os.fstat(got["fd"])
+            if now != self._snap or not _safe_file(st) or _identity(st, content=True, links=True) != now[path]:
+                refusal = _STATE
+        if refusal is not None:
+            self._stop(refusal)
+
+    def _open_store(self, kind):
+        klas, leaf, handle, returns_true = _STORES[kind]
+        kwa = dict(name=self._leaves[leaf], base=self._base, headDirPath=self._head, temp=False, reopen=False)
+        if kind == "reg":
+            kwa["db"] = self._baser              # KEL context only; it does not select the path
+        store = klas(**kwa)
+        self._register(_store_closer(store))
+        failure = None
+        cleanup_failed = False
+        ret = None
+        try:
+            ret = store.reopen(exact="existing", readonly=True)
+        except kering.ExactTargetMissingError as ex:
+            failure, cleanup_failed = "missing", ex.cleanupFailed
+        except kering.ExactTargetUnsafeError as ex:
+            failure, cleanup_failed = "unsafe", ex.cleanupFailed
+        except (kering.ExactTargetChangedError, kering.ExactTargetVersionError) as ex:
+            failure, cleanup_failed = "state", ex.cleanupFailed
+        except (lmdb.ReadonlyError, lmdb.NotFoundError):
+            if not (store.opened and store.env is not None):
+                raise                            # not the named-setup stage
+            failure = "state"
+        except kering.DatabaseError:
+            if not (kind == "db" and store.opened and store.env is not None):
+                raise                            # not Baser.reload's migration gate
+            failure = "state"
+        drifted = self._drifted(pin=kind)        # pin lock.mdb on return, also after a failure
+        if failure is not None:
+            if drifted or failure == "state":
+                self._stop(_STATE, cleanup_failed)
+            self._stop(_MISSING if failure == "missing" else _UNSAFE, cleanup_failed)
+        path = dict(self._targets)[kind]
+        proven = (drifted is False
+                  and (ret is True if returns_true else (ret is store.env and ret is not None))
+                  and store.opened is True and store.readonly is True and store.exact == "existing"
+                  and store.path == path and store.env is not None and store.env.path() == path
+                  and getattr(store, handle, None) is not None
+                  and type(store.version) is str and store.version != "")
+        if not proven:
+            self._stop(_STATE)
+        if kind == "db":
+            self._baser = store
+        elif kind == "reg":
+            self._baser = None                   # the borrowed Baser is not retained past Reger
+
+
+# ---------------------------------------------------------------- entry
+
+
+def preflight(plan, *, register, refuse):
+    """Inspect the planned graph's metadata and return its inspection object.
+
+    plan is the coordinator's frozen NodePlan. register(close) records a
+    zero-argument closer and returns None; refuse(kind, code, *,
+    cleanup_failed=False) never returns. Nothing is opened for data here."""
+    if type(plan) is not NodePlan or type(plan.address) is not NodeAddress:
+        raise TypeError("preflight requires a NodePlan")
+    if not callable(register) or not callable(refuse):
+        raise TypeError("register and refuse must be callable")
+    head, base, leaves, targets, rels = _check_plan(plan)
+    survey = _Survey(head, rels)
+    refusal = None
+    try:
+        snap = survey.run()
+    except _Refusal as r:
+        refusal = r.args
+    if refusal is None:
+        if not _distinct(snap) or any(canonical_path(path) != path for _, path in targets):
+            refusal = _UNSAFE
+    if refusal is not None:
+        refuse(*refusal)
+        raise _CallbackContract("refuse returned")
+    return _Inspection(head, base, leaves, targets, survey, snap, register, refuse)
