@@ -1,0 +1,582 @@
+# -*- encoding: utf-8 -*-
+"""
+W-87 (ADR-011 C, W-80 packet at keripy-wt-arch 22ba121a), gate T1: the
+``kli node run`` adapter through the real entrypoint.
+
+The service seam ``keri.cli.services.node_runtime.run_node`` belongs to the
+parallel W-86. Here it is always a recording stand-in installed in
+``sys.modules`` (the packet's "boundary unit tests can inject recording
+callables"); the W-88 Join proves the real installed chain. No store, lock,
+listener or service is opened. Profiles and passcode files live in private
+pytest or per-test directories; the real ~/.keri is never named.
+"""
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from types import MappingProxyType, ModuleType
+
+import pytest
+
+from keri.cli import kli
+from keri.cli.common import node_options
+from keri.cli.services.types import ExecutionBudget, Observation, ServiceFailure, ServiceOutcome
+
+AID = "BKxy2sgzfplyr-tgwIxS19f2OchFHtLwPWD3v4oYimBx"
+GEN = "0123456789abcdef0123456789abcdef"
+SECRET = "W87SENTINELpasscodeVALUE"
+SEAM = "keri.cli.services.node_runtime"
+KEYWORDS = {"role", "expected_aid", "authorized", "budget", "lock_timeout_s", "duration_s", "ready_name",
+            "passcode", "select_root", "publish", "observe"}
+ADDR = ("--head-dir", "/srv/nodes/east", "--alias", "east")
+RUN = ("node", "run", *ADDR, "--expected-aid", AID, "--yes")
+
+
+def _obs(local="changed"):
+    return Observation(local=local, network="complete", cleanup="complete", stage="drain", aid=None, sn=None,
+                       said=None)
+
+
+def ready_for(address, aid=AID):
+    return MappingProxyType({"schema_version": "1", "kind": "keri.node.ready", "role": "witness", "pid": os.getpid(),
+                             "generation": GEN, "aid": aid,
+                             "ports": MappingProxyType({"http": address.http_port, "tcp": address.tcp_port}),
+                             "oobis": (f"http://127.0.0.1:{address.http_port}/oobi/{aid}/controller",)})
+
+
+STOPPED = MappingProxyType({"schema_version": "1", "kind": "keri.node.stopped", "role": "witness", "generation": GEN,
+                            "aid": AID, "reason": "duration-expired"})
+
+
+def duration_success(address, kw):
+    kw["publish"](ready_for(address))
+    return ServiceOutcome(value=STOPPED, failure=None, observation=_obs())
+
+
+class Seam:
+    """Recording stand-in for the frozen run_node seam."""
+
+    def __init__(self, behaviour=duration_success):
+        self.calls = []
+        self.behaviour = behaviour
+        self.module = ModuleType(SEAM)
+        self.module.run_node = self.run_node
+
+    def run_node(self, address, **kw):
+        self.calls.append((address, kw, time.monotonic()))
+        return self.behaviour(address, kw)
+
+
+@pytest.fixture
+def seam(monkeypatch):
+    s = Seam()
+    monkeypatch.setitem(sys.modules, SEAM, s.module)
+    return s
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("KLI_"):
+            monkeypatch.delenv(name)
+
+
+@pytest.fixture
+def spies(monkeypatch):
+    seen = []
+    real_resolve, real_read = node_options.resolve_address, node_options.read_passcode
+
+    def resolve(request):
+        seen.append("resolve")
+        return real_resolve(request)
+
+    def read(flags, budget):
+        seen.append("read")
+        return real_read(flags, budget)
+    monkeypatch.setattr(node_options, "resolve_address", resolve)
+    monkeypatch.setattr(node_options, "read_passcode", read)
+    return seen
+
+
+def main(capsys, *argv):
+    code = kli.main(list(argv))
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def records(out):
+    return [json.loads(line) for line in out.splitlines()]
+
+
+def handlers():
+    return {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+
+
+def pipe_with(secret):
+    r, w = os.pipe()
+    os.write(w, (secret + "\n").encode())
+    os.close(w)
+    return r
+
+
+# ---------------------------------------------------------------------------
+# The frozen seam: exact keywords, values and the one budget
+# ---------------------------------------------------------------------------
+
+def test_the_seam_is_called_once_with_its_exact_keywords_and_admitted_values(seam, clean_env, capsys):
+    from keri.app.keeping import Keeper
+    from keri.cli.common.runtime import installation_lock_root
+    from keri.cli.services.node_planning import NodeAddress
+    r = pipe_with(SECRET)
+    try:
+        before = time.monotonic()
+        code, out, err = main(capsys, *RUN, "--output", "json", "--http", "6101", "--tcp", "6102",
+                              "--startup-timeout", "12", "--duration", "3.5", "--ready-file", "ready.json",
+                              "--lock-timeout", "2", "--passcode-fd", str(r))
+    finally:
+        os.close(r)
+    assert code == 0 and err == "", err
+    assert len(seam.calls) == 1
+    address, kw, called = seam.calls[0]
+    assert set(kw) == KEYWORDS
+    assert type(address) is NodeAddress
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/east", "witness", "", "east", 6101, 6102)
+    assert kw["role"] == "witness" and kw["expected_aid"] == AID and kw["authorized"] is True
+    budget = kw["budget"]
+    assert type(budget) is ExecutionBudget and before <= budget.started <= called
+    assert budget.deadline == budget.started + 12 and not budget.cancel.requested
+    assert (kw["lock_timeout_s"], kw["duration_s"], kw["ready_name"]) == (2.0, 3.5, "ready.json")
+    assert isinstance(kw["passcode"], node_options.Passcode) and kw["passcode"].consumed   # discarded after the call
+    assert kw["select_root"]() == installation_lock_root(Keeper)
+    assert kw["observe"]() is None and callable(kw["publish"])
+    assert records(out)[0]["data"] == dict(STOPPED)
+
+
+def test_optional_values_are_none_when_not_given(seam, clean_env, capsys):
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    _, kw, _ = seam.calls[0]
+    assert code == 0 and (kw["lock_timeout_s"], kw["duration_s"], kw["ready_name"], kw["passcode"]) == \
+        (None, None, None, None)
+    assert kw["budget"].deadline - kw["budget"].started == 30.0
+
+
+def test_the_passcode_reaches_only_the_capability(seam, clean_env, capsys):
+    got = []
+
+    def consume(address, kw):
+        got.append(kw["passcode"]())
+        with pytest.raises(RuntimeError):
+            kw["passcode"]()
+        return duration_success(address, kw)
+    seam.behaviour = consume
+    r = pipe_with(SECRET)
+    try:
+        code, out, err = main(capsys, *RUN, "--output", "ndjson", "--passcode-fd", str(r))
+    finally:
+        os.close(r)
+    assert code == 0 and got == [SECRET]
+    assert SECRET not in out and SECRET not in err and SECRET not in repr(seam.calls)
+
+
+# ---------------------------------------------------------------------------
+# Output: NDJSON one item then a contiguous terminal, JSON final only, human
+# ---------------------------------------------------------------------------
+
+def test_ndjson_emits_one_ready_item_then_the_terminal_result(seam, clean_env, capsys):
+    code, out, err = main(capsys, *RUN, "--output", "ndjson")
+    recs = records(out)
+    assert code == 0 and err == ""
+    assert [(r["meta"]["record_type"], r["meta"]["sequence"]) for r in recs] == [("item", 0), ("result", 1)]
+    assert recs[0]["data"]["kind"] == "keri.node.ready" and recs[0]["data"]["oobis"] == \
+        [f"http://127.0.0.1:5631/oobi/{AID}/controller"]
+    assert recs[1]["data"] == dict(STOPPED) and recs[1]["meta"]["exit_code"] == 0
+
+
+def test_json_is_final_only(seam, clean_env, capsys):
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    recs = records(out)
+    assert code == 0 and err == "" and len(recs) == 1 and recs[0]["data"] == dict(STOPPED)
+
+
+def test_human_writes_the_ready_line_then_the_stopped_line(seam, clean_env, capsys):
+    code, out, err = main(capsys, *RUN)
+    lines = out.splitlines()
+    assert code == 0 and err == "" and len(lines) == 2
+    assert lines[0].startswith("witness ready: aid " + AID) and lines[1].startswith("witness stopped:")
+
+
+def test_a_late_failure_after_ready_has_null_data_and_its_own_exit(seam, clean_env, capsys):
+    def late(address, kw):
+        kw["publish"](ready_for(address))
+        return ServiceOutcome(value=None, failure=ServiceFailure(kind="interrupted", code="INTERRUPTED"),
+                              observation=_obs())
+    seam.behaviour = late
+    code, out, err = main(capsys, *RUN, "--output", "ndjson")
+    recs = records(out)
+    assert code == 130 and [r["meta"]["record_type"] for r in recs] == ["item", "result"]
+    assert recs[1]["data"] is None and recs[1]["error"]["code"] == "INTERRUPTED" and recs[1]["ok"] is False
+
+
+def test_a_refused_publication_writes_no_item_and_never_succeeds(seam, clean_env, capsys):
+    raised = []
+
+    def wrong(address, kw):
+        try:
+            kw["publish"](ready_for(address, aid="Bunrelated"))
+        except Exception as exc:  # the runtime drains on a publish raise (W-86 seam answer #4095)
+            raised.append(type(exc).__name__)
+            return ServiceOutcome(value=None, failure=ServiceFailure(kind="internal", code="PUBLICATION_FAILED"),
+                                  observation=_obs())
+        return ServiceOutcome(value=STOPPED, failure=None, observation=_obs())
+    seam.behaviour = wrong
+    code, out, err = main(capsys, *RUN, "--output", "ndjson")
+    recs = records(out)
+    assert raised == ["KliError"] and code == 1 and len(recs) == 1 and recs[0]["ok"] is False
+
+
+def test_success_without_publication_is_internal(seam, clean_env, capsys):
+    seam.behaviour = lambda address, kw: ServiceOutcome(value=STOPPED, failure=None, observation=_obs())
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_an_escaping_exception_is_internal_with_one_terminal_record(seam, clean_env, capsys):
+    def boom(address, kw):
+        kw["publish"](ready_for(address))
+        raise RuntimeError("secret " + SECRET)
+    seam.behaviour = boom
+    code, out, err = main(capsys, *RUN, "--output", "ndjson")
+    recs = records(out)
+    assert code == 1 and [r["meta"]["record_type"] for r in recs] == ["item", "result"]
+    assert SECRET not in out and SECRET not in err
+
+
+def test_handlers_are_restored_after_success_failure_and_escape(seam, clean_env, capsys):
+    before = handlers()
+    main(capsys, *RUN, "--output", "json")
+    assert handlers() == before
+
+    def boom(address, kw):
+        raise RuntimeError("x")
+    seam.behaviour = boom
+    main(capsys, *RUN, "--output", "json")
+    assert handlers() == before
+
+
+def test_a_signal_is_observed_by_the_seam_and_marks_the_shared_cancel(seam, clean_env, capsys):
+    seen = {}
+
+    def signalled(address, kw):
+        kw["publish"](ready_for(address))
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGINT)
+        deadline = time.monotonic() + 5
+        while kw["observe"]() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        seen.update(first=kw["observe"](), cancel=kw["budget"].cancel.requested)
+        return ServiceOutcome(value=None, failure=ServiceFailure(kind="interrupted", code="INTERRUPTED"),
+                              observation=_obs())
+    seam.behaviour = signalled
+    before = handlers()
+    code, out, err = main(capsys, *RUN, "--output", "ndjson")
+    assert seen == {"first": signal.SIGTERM, "cancel": True} and code == 130 and handlers() == before
+
+
+# ---------------------------------------------------------------------------
+# Refusals before any input or effect
+# ---------------------------------------------------------------------------
+
+REFUSALS = [
+    (("node", "run", *ADDR, "--expected-aid", AID), {}, "CONFIRMATION_REQUIRED", 8),
+    (("node", "run", *ADDR, "--yes"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--role", "watcher"), {}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--role", "nosuch"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--timeout", "5"), {}, "UNSUPPORTED_CAPABILITY", 2),
+    (RUN, {"KLI_TIMEOUT": "5"}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--once"), {}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--lock-timeout", "1", "--lock-timeout", "1"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--passcode", SECRET), {}, "UNRECOGNIZED_ARGUMENT", 2),
+    (RUN, {"KLI_KEYSTORE_PASSCODE": SECRET}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--salt-file", "/x"), {}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--passcode-file", "/p", "--passcode-fd", "5"), {}, "SECRET_SOURCE_CONFLICT", 2),
+    ((*RUN, "--dry-run"), {}, "UNRECOGNIZED_ARGUMENT", 2),
+    ((*RUN, "--confirm-token", "t"), {}, "UNRECOGNIZED_ARGUMENT", 2),
+    ((*RUN, "--duration", "0"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--startup-timeout", "nan"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--ready-file", "node.lock"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--yes"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--no-tcp", "--no-tcp"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--alias", "west"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "positional"), {}, "INVALID_ARGUMENT", 2),
+    ((*RUN, "--", "--yes"), {}, "UNRECOGNIZED_ARGUMENT", 2),
+    ((*RUN, "--http", "65536x"), {}, "INVALID_ARGUMENT", 2),
+]
+
+
+@pytest.mark.parametrize("argv,env,code,exit_code", REFUSALS, ids=[str(i) for i in range(len(REFUSALS))])
+@pytest.mark.parametrize("mode", ["json", "ndjson", "human"])
+def test_refusals_happen_before_profile_secret_import_or_service(seam, clean_env, spies, monkeypatch, capsys,
+                                                                 argv, env, code, exit_code, mode):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delitem(sys.modules, "keri.cli.commands.node.run", raising=False)
+    before = handlers()
+    got, out, err = main(capsys, "--output", mode, *argv)        # a selector before the path survives a "--"
+    assert got == exit_code and seam.calls == [] and spies == []
+    assert "keri.cli.commands.node.run" not in sys.modules          # the adapter was never loaded
+    assert handlers() == before and SECRET not in out + err
+    if mode == "human":
+        assert out == "" and f"[{code}]" in err
+    else:
+        recs = records(out)
+        assert err == "" and len(recs) == 1 and recs[0]["error"]["code"] == code
+
+
+def test_a_missing_service_module_is_internal_after_admission(clean_env, spies, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, SEAM, None)                    # import raises ImportError
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR" and spies == ["resolve", "read"]
+
+
+def test_a_signal_before_the_service_is_a_pristine_interruption(seam, clean_env, monkeypatch, capsys):
+    real = node_options.resolve_address
+
+    def resolve_then_signal(request):
+        address = real(request)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.05)
+        return address
+    monkeypatch.setattr(node_options, "resolve_address", resolve_then_signal)
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    rec = records(out)[0]
+    assert code == 130 and seam.calls == [] and rec["error"]["code"] == "INTERRUPTED"
+    assert rec["error"]["partial_state"]["local"] == "unchanged"
+
+
+def test_address_failures_from_the_unchanged_parser_stop_before_secrets(seam, clean_env, spies, capsys):
+    code, out, err = main(capsys, "node", "run", "--alias", "east", "--expected-aid", AID, "--yes", "--output", "json")
+    assert code == 2 and spies == ["resolve"] and seam.calls == []
+    code, out, err = main(capsys, "node", "run", "--head-dir", "/srv/x", "--expected-aid", AID, "--yes",
+                          "--output", "json")
+    assert code == 8 and records(out)[0]["error"]["code"] == "INPUT_REQUIRED"
+
+
+def test_secret_failures_stop_before_the_service(seam, clean_env, tmp_path, capsys):
+    path = tmp_path / "pc"
+    path.write_text(SECRET + "\n")
+    os.chmod(path, 0o644)
+    code, out, err = main(capsys, *RUN, "--output", "json", "--passcode-file", str(path))
+    rec = records(out)[0]
+    assert code == 4 and rec["error"]["code"] == "SECRET_FILE_UNSAFE" and seam.calls == []
+    assert str(path) not in out and SECRET not in out
+
+
+# ---------------------------------------------------------------------------
+# Profile selection: the address is resolved and the profile read exactly once
+# ---------------------------------------------------------------------------
+
+def _private_dir():
+    candidates = []
+    if sys.platform == "darwin":
+        res = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True)
+        candidates.append(res.stdout.strip())
+    candidates.append(os.environ.get("XDG_RUNTIME_DIR", ""))
+    for candidate in filter(None, candidates):
+        real = os.path.realpath(candidate)
+        current, ok = "/", True
+        for part in [""] + real.strip("/").split("/"):
+            current = os.path.join(current, part) if part else "/"
+            st = os.lstat(current)
+            ok = ok and stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()) \
+                and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if ok:
+            path = tempfile.mkdtemp(prefix="kli-w87-", dir=real)
+            os.chmod(path, 0o700)
+            return path
+    pytest.fail("no canonical private test parent is available")
+
+
+@pytest.fixture
+def profile_dir():
+    import shutil
+    path = _private_dir()
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def test_a_selected_profile_is_read_once_and_frozen_into_the_one_address(seam, clean_env, profile_dir, monkeypatch,
+                                                                       capsys):
+    from keri.cli.common import node_addressing
+    prof = os.path.join(profile_dir, "node.json")
+    with open(prof, "w") as f:
+        json.dump({"schema_version": "1", "kind": "keri.node.profile", "role": "witness",
+                   "head_dir": "/srv/nodes/west", "name": "w2", "base": "b2", "alias": "west",
+                   "http_port": 6201, "tcp_port": None}, f)
+    os.chmod(prof, 0o600)
+    reads = []
+    real = node_addressing._read_profile
+    monkeypatch.setattr(node_addressing, "_read_profile", lambda path: reads.append(1) or real(path))
+    monkeypatch.setenv("KLI_NODE", "/virtual/" + SECRET + "/ignored.json")      # shadowed by --node
+    code, out, err = main(capsys, "node", "run", "--node", prof, "--expected-aid", AID, "--yes", "--output", "json")
+    assert code == 0 and reads == [1], (out, err)
+    address = seam.calls[0][0]
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/west", "w2", "b2", "west", 6201, None)
+    assert prof not in out and SECRET not in out + err
+
+
+def test_the_selector_environment_applies_when_not_shadowed(seam, clean_env, monkeypatch, capsys):
+    monkeypatch.setenv("KLI_HEAD_DIR", "/srv/nodes/envhead")
+    code, out, err = main(capsys, "node", "run", "--alias", "east", "--expected-aid", AID, "--yes", "--output",
+                          "json")
+    assert code == 0 and seam.calls[0][0].head_dir == "/srv/nodes/envhead"
+
+
+# ---------------------------------------------------------------------------
+# Unchanged neighbours, reserved paths, no legacy fallthrough
+# ---------------------------------------------------------------------------
+
+def test_d_paths_do_not_exist_and_the_group_needs_a_leaf(clean_env, capsys):
+    for leaf in ("start", "status", "stop"):
+        code, out, err = main(capsys, "node", leaf, "--output", "json")
+        assert code == 2 and records(out)[0]["error"]["code"] == "UNKNOWN_COMMAND"
+    code, out, err = main(capsys, "node", "--output", "json")
+    assert code == 2 and records(out)[0]["error"]["code"] == "COMMAND_REQUIRED"
+
+
+def test_human_node_run_never_reaches_the_legacy_parser(seam, clean_env, monkeypatch, capsys):
+    monkeypatch.setattr(kli, "_legacy_parser", lambda: pytest.fail("legacy parser built"))
+    code, out, err = main(capsys, "node", "run", *ADDR, "--expected-aid", AID)
+    assert code == 8 and "CONFIRMATION_REQUIRED" in err
+
+
+def test_other_upgraded_leaves_keep_the_finite_branch(clean_env, monkeypatch, capsys):
+    monkeypatch.setattr(kli, "_dispatch_node", lambda *a, **k: pytest.fail("node branch used"))
+    code, out, err = main(capsys, "version", "--output", "json", "--timeout", "5", "--once")
+    assert code == 0 and records(out)[0]["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Discovery stays inert: poisoned implementation imports, secrets, HOME, selectors
+# ---------------------------------------------------------------------------
+
+_POISON = textwrap.dedent(r"""
+    import importlib.abc, json, sys
+    BLOCKED = ("keri.cli.commands.node.run", "keri.cli.common.node_options", "keri.cli.common.node_addressing",
+               "keri.cli.services.node_planning", "keri.cli.services.node_runtime", "keri.cli.services.node_witness",
+               "keri.cli.services.node_coordination", "keri.cli.services.node_admission", "keri.app", "keri.db",
+               "keri.vdr", "hio.base", "hio.core", "lmdb", "multicommand")
+    class Poison(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name in BLOCKED or name.startswith(tuple(b + "." for b in BLOCKED)):
+                raise ImportError("poisoned import " + name)
+    sys.meta_path.insert(0, Poison())
+    from keri.cli.kli import main
+    code = main(sys.argv[1:])
+    sys.stderr.write("\nLOADED " + json.dumps(sorted(m for m in sys.modules if m.startswith(BLOCKED))) + "\n")
+    sys.stderr.write("KERI " + sys.modules["keri"].__file__ + "\n")
+    sys.exit(code)
+""")
+
+
+@pytest.mark.parametrize("argv", [("node", "run", "--help"), ("node", "run", "-h"),
+                                  ("node", "run", "--describe", "--output", "json"),
+                                  ("schema", "node", "run", "--output", "json"),
+                                  ("schema", "node", "--output", "json"), ("capabilities", "--output", "json"),
+                                  ("node", "run", "--describe")])
+def test_help_describe_schema_and_capabilities_are_offline_and_inert(tmp_path, argv):
+    poison_home = tmp_path / "home-is-a-file"
+    poison_home.write_text("x")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_")}
+    import keri
+    env.update({"HOME": str(poison_home), "KLI_NODE": "/virtual/" + SECRET + "/p.json",
+                "KLI_HEAD_DIR": "/virtual/" + SECRET, "KLI_KEYSTORE_PASSCODE": SECRET, "NO_COLOR": "1",
+                # the keri under test, whichever interpreter runs this suite; -P keeps cwd off sys.path
+                "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(keri.__file__))),
+                "PYTHONNOUSERSITE": "1"})
+    res = subprocess.run([sys.executable, "-P", "-c", _POISON, *argv], capture_output=True, text=True, env=env,
+                         cwd=str(tmp_path), stdin=subprocess.DEVNULL, timeout=120)
+    assert res.returncode == 0, res.stderr[-800:]
+    assert res.stderr.strip().splitlines()[-2:] == ["LOADED []", "KERI " + os.path.abspath(keri.__file__)]
+    assert SECRET not in res.stdout and "/virtual" not in res.stdout
+    if "json" in argv:
+        doc = json.loads(res.stdout)
+        assert doc["ok"] is True
+        if argv[0] == "node" or argv[:3] == ("schema", "node", "run"):
+            assert doc["data"]["path"] == ["node", "run"] and doc["data"]["status"] == "upgraded"
+    elif "--describe" not in argv:
+        assert "--expected-aid" in res.stdout and "--passcode-file" in res.stdout
+
+
+def test_discovery_refuses_execution_controls_without_reading_them(capsys, clean_env):
+    code, out, err = main(capsys, "node", "run", "--describe", "--output", "json", "--passcode-file", "/x")
+    assert code == 2 and records(out)[0]["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_the_descriptor_declares_the_packet_effects_and_no_preview_or_token():
+    from keri.cli.common import catalog
+    d = catalog.describe(("node", "run"))
+    assert d["mutability"] == "network-coord"
+    assert set(d["effects"]) == {"read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"}
+    flags = {f for p in d["parameters"] for f in p["flags"]}
+    assert not flags & {"--dry-run", "--confirm-token", "--once", "--timeout", "--passcode"}
+    assert not any(p["secret"] for p in d["parameters"]) and d["features"] == ["--yes"]
+    assert d["formats"] == ["human", "json", "ndjson"] and 10 not in d["exit_codes"]
+    for word in ("Process:", "IPC:", "Logs:", "--passcode-file", "--passcode-fd", "SIGTERM"):
+        assert word in d["summary"], word
+
+
+# ---------------------------------------------------------------------------
+# A real process: a real signal after the ready item ends in one terminal record
+# ---------------------------------------------------------------------------
+
+_SIGNAL_CHILD = textwrap.dedent(r"""
+    import os, sys, time, types
+    from types import MappingProxyType
+    from keri.cli.services.types import Observation, ServiceFailure, ServiceOutcome
+    AID = sys.argv[1]
+    def run_node(address, **kw):
+        kw["publish"]({"schema_version": "1", "kind": "keri.node.ready", "role": "witness", "pid": os.getpid(),
+                       "generation": "0" * 32, "aid": AID, "ports": {"http": address.http_port,
+                                                                    "tcp": address.tcp_port},
+                       "oobis": ["http://127.0.0.1:%d/oobi/%s/controller" % (address.http_port, AID)]})
+        deadline = time.monotonic() + 60
+        while kw["observe"]() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sys.stderr.write("OBSERVED %s CANCEL %s\n" % (kw["observe"](), kw["budget"].cancel.requested))
+        return ServiceOutcome(value=None, failure=ServiceFailure(kind="interrupted", code="INTERRUPTED"),
+                              observation=Observation(local="changed", network="complete", cleanup="complete",
+                                                      stage="drain", aid=None, sn=None, said=None))
+    module = types.ModuleType("keri.cli.services.node_runtime")
+    module.run_node = run_node
+    sys.modules[module.__name__] = module
+    from keri.cli.kli import main
+    sys.exit(main(sys.argv[2:]))
+""")
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_a_real_signal_after_ready_drains_to_one_interrupted_record(tmp_path, signum):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_")}
+    child = subprocess.Popen([sys.executable, "-c", _SIGNAL_CHILD, AID, "--output", "ndjson", *RUN[:-1], "--yes"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                             env=env, cwd=str(tmp_path))
+    try:
+        first = json.loads(child.stdout.readline())
+        assert first["meta"]["record_type"] == "item" and first["data"]["aid"] == AID
+        child.send_signal(signum)
+        rest, err = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+    recs = records(rest)
+    assert child.returncode == 130 and len(recs) == 1, (rest, err)
+    assert recs[0]["meta"]["sequence"] == 1 and recs[0]["error"]["code"] == "INTERRUPTED" and recs[0]["data"] is None
+    assert err.strip() == f"OBSERVED {int(signum)} CANCEL True"

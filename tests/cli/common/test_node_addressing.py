@@ -49,7 +49,11 @@ VALID = {"schema_version": "1", "kind": "keri.node.profile", "role": "witness",
          "head_dir": "/srv/nodes/east", "name": "witness", "base": "", "alias": "east",
          "http_port": 5631, "tcp_port": None}
 
-PARENT_CATALOG_REVISION = "1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888"
+# W-87 (ADR-011 C, W-87/Q1 #4087): the reviewed catalog digest with the one
+# upgraded `node run` descriptor; the b2 parent revision was
+# 1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888.
+PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"
+NODE_RUN = ["node", "run"]
 PUBLIC_SCHEMA_URNS = {
     "urn:keri:kli:envelope:1": "envelope-v1.schema.json",
     "urn:keri:kli:command:1": "command-v1.schema.json",
@@ -808,9 +812,22 @@ def test_t5_missing_or_corrupt_packaged_schema_fails_closed_as_internal(pdir, mo
 def test_t5_public_catalog_urns_flags_and_revision_are_unchanged():
     assert catalog.catalog_revision() == PARENT_CATALOG_REVISION
     assert dict(catalog.SCHEMA_URNS) == PUBLIC_SCHEMA_URNS
-    text = json.dumps(catalog.capabilities())
-    for token in ("--node", "--head-dir", "--no-tcp", "KLI_NODE", "KLI_HEAD_DIR", "node-profile"):
-        assert token not in text, token
+    caps = catalog.capabilities()
+    assert "node-profile" not in json.dumps(caps)            # the profile schema stays private
+    selectors = ("--node", "--head-dir", "--no-tcp", "KLI_NODE", "KLI_HEAD_DIR")
+    carriers = []
+    for d in caps["commands"]:
+        text = json.dumps(d)
+        if any(token in text for token in selectors):
+            carriers.append(d["path"])
+    # W-87/Q1 (#4087): the selector flags and environment names appear on the
+    # upgraded `node run` descriptor only.
+    assert carriers == [NODE_RUN]
+    node_run = next(d for d in caps["commands"] if d["path"] == NODE_RUN)
+    assert node_run["status"] == "upgraded"
+    flags = {f for p in node_run["parameters"] for f in p["flags"]}
+    env = {e for p in node_run["parameters"] for e in p["env"]}
+    assert {"--node", "--head-dir", "--no-tcp"} <= flags and env == {"KLI_NODE", "KLI_HEAD_DIR"}
 
 
 def test_t5_selector_names_are_referenced_only_by_the_private_parser():
@@ -824,7 +841,11 @@ def test_t5_selector_names_are_referenced_only_by_the_private_parser():
                     data = f.read()
                 if b"KLI_NODE" in data or b"KLI_HEAD_DIR" in data or b"node_addressing" in data:
                     hits.append(os.path.relpath(path, src))
-    assert hits == [os.path.join("keri", "cli", "common", "node_addressing.py")]
+    # W-87/Q1 (#4087): the parser, the `node run` descriptor and the sole lazy
+    # resolution caller, exactly.
+    assert sorted(hits) == [os.path.join("keri", "cli", "commands", "node", "run.spec.json"),
+                            os.path.join("keri", "cli", "common", "node_addressing.py"),
+                            os.path.join("keri", "cli", "common", "node_options.py")]
 
 
 _POISON_CHILD = r"""

@@ -922,6 +922,8 @@ def _dispatch_upgraded(renderer, lexed, flags, mode):
     through rendering. No legacy parser, LegacyRun or static write profile
     wraps a typed operation: its declared access graph governs execute()."""
     prepared = dispatching.prepare(lexed, mode)
+    if dispatching.is_node_service(prepared.path):
+        return _dispatch_node(renderer, prepared, flags)
     budget = start_budget(flags)
     from .services.runtime import sigint_observer     # hio: only after metadata admission
     gate = _InputGate(budget, bounded=flags.explicit_timeout, non_interactive=flags.non_interactive)
@@ -939,6 +941,33 @@ def _dispatch_upgraded(renderer, lexed, flags, mode):
             decided = _continue_legacy(code, prepared, flags, budget, renderer)
     # Thread-local budget, input binding and signal state are restored before anything is rendered.
     return _render_decided(renderer, decided)
+
+
+def _dispatch_node(renderer, prepared, flags):
+    """W-87 / ADR-011 C: the continuous-service branch, after metadata
+    admission and instead of the finite one. Every input-free decision (refused
+    controls, role, expected AID, option syntax, consent) is made first. Then
+    the one startup budget starts from main's own monotonic start, and the
+    flag-only SIGINT/SIGTERM observers span implementation loading, input,
+    execution and rendering. No legacy parser, LegacyRun, input gate or
+    finite budget is involved; the central boundary and the single-terminal
+    guard of dispatching.invoke are."""
+    from .common import node_options
+    request = node_options.admit(prepared, flags, os.environ)
+    budget = node_options.startup_budget(renderer.started, request)
+    with node_options.signal_observer(budget.cancel) as latch:
+        adapter = dispatching.resolve_adapter(prepared)
+        with node_options.bind(request, observe=latch.observe):
+            code = dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
+    if not isinstance(code, int) or isinstance(code, bool):
+        dispatching._clear(code)                     # a control record never reaches a node branch caller
+        return renderer.error(errors.internal_error()) if not renderer.terminal else dispatching._late(renderer)
+    if latch.restore_failed:
+        if renderer.terminal or not renderer.mode.machine:
+            renderer.diagnostic("INTERNAL_ERROR: a signal handler could not be restored")
+            return errors.EXIT_CODES[errors.Category.INTERNAL]
+        return renderer.error(errors.internal_error())
+    return code
 
 
 def _render_decided(renderer, decided):
