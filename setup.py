@@ -53,6 +53,7 @@ setup(
             'command-v1.schema.json',
             'capabilities-v1.schema.json',
             'preview-v1.schema.json',
+            'node-profile-v1.schema.json',
         ],
         **{
             name: ['*.spec.json']
