@@ -631,6 +631,15 @@ def launcher(monkeypatch):
     ["7", "8", "9", "--", *RUN_ARGV, "--passcode-fd=8"],
     ["7", "8", "9", "--", *RUN_ARGV, "--passcode-file", "/x"],
     ["7", "8", "9", "--", *RUN_ARGV, "--salt-fd", "8"],
+    # W-91 review M1: the literal value spellings of every secret slot, each form
+    ["7", "8", "9", "--", *RUN_ARGV, "--passcode", "secret"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--passcode=secret"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--salt", "0AAA"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--salt=0AAA"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--seed", "x"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--new", "x"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--new-file", "/x"],
+    ["7", "8", "9", "--", *RUN_ARGV, "--seed-fd=8"],
     ["7", "8", "9", "--", *RUN_ARGV, "--node", "/srv/p.json"],
     ["7", "8", "9", "--", *RUN_ARGV, "--help"],
     ["7", "8", "9", "--", *RUN_ARGV, "--describe"],
@@ -641,6 +650,17 @@ def launcher(monkeypatch):
 ])
 def test_a_malformed_launch_returns_2_writes_nothing_and_never_reaches_the_service(launcher, capsys, argv):
     assert launcher.child_main(argv) == 2
+    assert capsys.readouterr() == ("", "")
+
+
+def test_the_launcher_refuses_every_secret_slot_spelling(launcher, capsys):
+    from keri.cli.common import secrets
+    flags = sorted(flag for slot in secrets.SLOTS.values() for flag in slot["flags"])
+    assert {"--passcode", "--salt", "--seed", "--new", "--passcode-fd", "--new-file"} <= set(flags)
+    for flag in flags:
+        for tail in ([flag, "x"], [flag + "=x"]):
+            launcher._launched = False
+            assert launcher.child_main(["7", "8", "9", "--", *RUN_ARGV, *tail]) == 2, tail
     assert capsys.readouterr() == ("", "")
 
 

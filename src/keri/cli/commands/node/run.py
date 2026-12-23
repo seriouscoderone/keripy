@@ -79,10 +79,16 @@ def run_cli(parsed, *, flags, budget, renderer):
 # ---------------------------------------------------------------------------
 
 _FD_TEXT_MAX = 7                                  # decimal digits of a descriptor number
-_SECRET_FLAG_NAMES = ("--passcode-file", "--passcode-fd", "--salt-file", "--salt-fd", "--seed-file", "--seed-fd",
-                      "--new-file", "--new-fd")
-_FORBIDDEN_RUN_TOKENS = ("--node", "--help", "-h", "--describe", "--") + _SECRET_FLAG_NAMES
+_FORBIDDEN_RUN_TOKENS = ("--node", "--help", "-h", "--describe", "--")
 _launched = False
+
+
+def _secret_flag_names():
+    """Every caller-supplied secret source spelling, literal value included
+    (--passcode, --salt, --seed, --new and their -file/-fd forms), taken from
+    the one secret slot table so a new slot cannot be missed."""
+    from ...common import secrets
+    return frozenset(flag for slot in secrets.SLOTS.values() for flag in slot["flags"])
 
 
 def _private_fds(texts):
@@ -106,11 +112,12 @@ def _run_argv(tokens):
     profile, no help or describe, and no end-of-options marker."""
     if tokens[:2] != ["node", "run"]:
         return None
+    forbidden = frozenset(_FORBIDDEN_RUN_TOKENS) | _secret_flag_names()
     for tok in tokens:
         if type(tok) is not str:
             return None
         name = tok.partition("=")[0] if tok.startswith("--") else tok
-        if name in _FORBIDDEN_RUN_TOKENS:
+        if name in forbidden:
             return None
     if tokens.count("--non-interactive") != 1 or tokens.count("--yes") != 1:
         return None
