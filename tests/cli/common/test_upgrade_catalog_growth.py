@@ -62,8 +62,9 @@ def test_installed_sidecars_are_the_only_upgraded_leaves(baseline):
     assert all(name.endswith(".spec.json") for name in names) and len(names) == len(set(names))
     assert {"capabilities.spec.json", "schema.spec.json"} <= set(names)
     assert len(baseline.seed_paths) == BASELINE_LEAVES
-    # W-87 (ADR-011 C): `node run` is the one new upgraded leaf outside the seed besides discovery.
-    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",), ("node", "run")}
+    # W-87 (ADR-011 C), W-91 (ADR-011 D): the four node leaves are the new upgraded leaves outside the
+    # seed besides discovery.
+    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",)} | set(NODE_LEAVES)
     assert len(baseline.tables.commands) == len(baseline.seed_paths | baseline.upgraded)
     assert {tuple(d["path"]) for d in baseline.tables.commands if d["status"] == "upgraded"} == baseline.upgraded
     assert all(d["status"] == "legacy" for d in baseline.tables.commands
@@ -149,6 +150,8 @@ def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
 # ---------------------------------------------------------------------------
 
 _NODE_ALL = ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]
+NODE_LEAVES = (("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop"))
+D_LEAVES = NODE_LEAVES[1:]
 
 
 def _node(path, **over):
@@ -168,16 +171,35 @@ def _refused(baseline, name, text):
     assert e.value.code == "CATALOG_INVALID" and e.value.exit_code == 1
 
 
-def test_the_installed_node_run_descriptor_is_the_only_node_leaf(baseline):
+def _replacing(baseline, path, extra):
+    """W-91 (#4223): compile the seed and every installed sidecar except the
+    one for ``path``, plus ``extra``. A synthetic descriptor for a shipped
+    node path then replaces it instead of duplicating it, so its refusal can
+    only come from its own effects, flags or secrets."""
+    kept = [(name, text) for name, text in baseline.sidecars if tuple(json.loads(text)["path"]) != path]
+    assert len(kept) == len(baseline.sidecars) - 1, "the path must have exactly one installed sidecar"
+    return cat._compile(json.loads(json.dumps(baseline.seed)), kept + list(extra))
+
+
+def _refused_replacing(baseline, path, name, text):
+    with pytest.raises(errors.KliError) as e:
+        _replacing(baseline, path, [(name, text)])
+    assert e.value.code == "CATALOG_INVALID" and e.value.exit_code == 1
+
+
+def test_the_installed_node_descriptors_are_the_only_node_leaves(baseline):
     node = sorted(p for p in baseline.upgraded if p[0] == "node")
-    assert node == [("node", "run")] and ("node",) in baseline.tables.groups
+    assert node == sorted(NODE_LEAVES) and ("node",) in baseline.tables.groups
     assert not any(p[0] == "node" for p in baseline.seed_paths)
+    for path in NODE_LEAVES:
+        assert baseline.tables.by_path[path]["status"] == "upgraded"
 
 
-@pytest.mark.parametrize("path", [("node", "start"), ("node", "status"), ("node", "stop")])
+@pytest.mark.parametrize("path", D_LEAVES)
 def test_the_reserved_d_paths_compile_with_their_exact_effects(baseline, path):
-    tables = baseline.compile([("node/x.spec.json", _node(path))])
+    tables = _replacing(baseline, path, [("node/x.spec.json", _node(path))])
     assert path in tables.by_path and tables.by_path[path]["status"] == "upgraded"
+    assert tables.by_path[path]["summary"] == "synthetic upgraded descriptor"      # the replacement, not the shipped one
 
 
 @pytest.mark.parametrize("path", [("node", "watch"), ("node",), ("node", "run", "extra"), ("node", "Run")])
@@ -192,22 +214,24 @@ def test_an_unreserved_node_path_fails_closed(baseline, path):
     (("node", "stop"), {"mutability": "network-coord", "effects": _NODE_ALL}),
 ])
 def test_node_paths_with_other_effects_fail_closed(baseline, path, over):
-    _refused(baseline, "node/z.spec.json", _node(path, **over))
+    _refused_replacing(baseline, path, "node/z.spec.json", _node(path, **over))
 
 
 @pytest.mark.parametrize("flag", ["--dry-run", "--confirm-token", "--once", "--timeout", "--passcode"])
 def test_node_paths_refuse_preview_token_finite_and_cleartext_secret_flags(baseline, flag):
     params = [{"name": "x", "flags": [flag], "arity": "0", "secret": False, "env": []}]
-    _refused(baseline, "node/f.spec.json", _node(("node", "start"), parameters=params,
-                                                 input_schema={"type": "object", "additionalProperties": False,
-                                                               "properties": {"x": {"type": "boolean"}}}))
+    descriptor = _node(("node", "start"), parameters=params,
+                       input_schema={"type": "object", "additionalProperties": False,
+                                     "properties": {"x": {"type": "boolean"}}})
+    _refused_replacing(baseline, ("node", "start"), "node/f.spec.json", descriptor)
 
 
 def test_node_paths_refuse_secret_parameters(baseline):
     params = [{"name": "code", "flags": ["--code"], "arity": "1", "secret": True, "env": []}]
-    _refused(baseline, "node/s.spec.json", _node(("node", "start"), parameters=params,
-                                                 input_schema={"type": "object", "additionalProperties": False,
-                                                               "properties": {"code": {"type": "string"}}}))
+    descriptor = _node(("node", "start"), parameters=params,
+                       input_schema={"type": "object", "additionalProperties": False,
+                                     "properties": {"code": {"type": "string"}}})
+    _refused_replacing(baseline, ("node", "start"), "node/s.spec.json", descriptor)
 
 
 def test_a_legacy_node_entry_fails_closed(baseline):
@@ -226,5 +250,8 @@ def test_a_legacy_node_entry_fails_closed(baseline):
     assert ("nodex",) in cat._compile(seed, list(baseline.sidecars)).by_path
 
 
-def test_a_second_node_run_descriptor_is_a_duplicate(baseline):
-    _refused(baseline, "x/node-run.spec.json", _node(("node", "run")))
+@pytest.mark.parametrize("path", NODE_LEAVES)
+def test_a_second_node_descriptor_is_a_duplicate(baseline, path):
+    # genuine duplicate controls: an otherwise valid copy beside the installed sidecar
+    _refused(baseline, "x/node-%s.spec.json" % path[1], _node(path))
+    _replacing(baseline, path, [("x/node-%s.spec.json" % path[1], _node(path))])      # alone it compiles

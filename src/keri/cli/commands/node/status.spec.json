@@ -1,0 +1,152 @@
+{
+  "contract_version": "1",
+  "command": "kli node status",
+  "path": [
+    "node",
+    "status"
+  ],
+  "status": "upgraded",
+  "summary": "Report the state of the detached node under an explicit absolute --head-dir: absent, unknown, starting, ready or draining, with its pid and generation once both are verified (null for absent and unknown). Reads the run directory and probes the node lock without creating a file or taking a lock, then asks the node over its private 0600 Unix socket and accepts only an answer that matches the process, boot and generation recorded for it; a busy lock without such an answer is unknown, never ready. --startup-timeout bounds the whole check (default 30 seconds). No profile, environment selection, address, port, passcode or other secret option is accepted. Effects: read only (local IPC observation). Process: none started or signalled. Logs: none written. Protocol: no KERI events are read or written.",
+  "mutability": "read",
+  "effects": [
+    "read"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "head_dir"
+    ],
+    "properties": {
+      "head_dir": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4096,
+        "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+      },
+      "startup_timeout": {
+        "type": "string",
+        "maxLength": 32,
+        "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\\s\\S])",
+        "default": "30"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "head_dir",
+      "flags": [
+        "--head-dir"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "startup_timeout",
+      "flags": [
+        "--startup-timeout"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "kind",
+      "state",
+      "pid",
+      "generation"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "kind": {
+        "const": "keri.node.status"
+      },
+      "state": {
+        "enum": [
+          "absent",
+          "unknown",
+          "starting",
+          "ready",
+          "draining"
+        ]
+      },
+      "pid": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "minimum": 1
+      },
+      "generation": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "pattern": "^[0-9a-f]{32}(?![\\s\\S])"
+      }
+    },
+    "oneOf": [
+      {
+        "properties": {
+          "state": {
+            "enum": [
+              "absent",
+              "unknown"
+            ]
+          },
+          "pid": {
+            "type": "null"
+          },
+          "generation": {
+            "type": "null"
+          }
+        }
+      },
+      {
+        "properties": {
+          "state": {
+            "enum": [
+              "starting",
+              "ready",
+              "draining"
+            ]
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "generation": {
+            "type": "string"
+          }
+        }
+      }
+    ]
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    4,
+    7,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [],
+    "emits": []
+  }
+}

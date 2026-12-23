@@ -442,12 +442,34 @@ def test_the_selector_environment_applies_when_not_shadowed(seam, clean_env, mon
 # Unchanged neighbours, reserved paths, no legacy fallthrough
 # ---------------------------------------------------------------------------
 
-def test_d_paths_do_not_exist_and_the_group_needs_a_leaf(clean_env, capsys):
-    for leaf in ("start", "status", "stop"):
-        code, out, err = main(capsys, "node", leaf, "--output", "json")
-        assert code == 2 and records(out)[0]["error"]["code"] == "UNKNOWN_COMMAND"
+def test_d_paths_take_the_node_branch_and_the_group_needs_a_known_leaf(clean_env, spies, monkeypatch, capsys):
+    # W-91/Q2 (#4294, #4299): the D leaves ship, so each one routes into the node branch and refuses
+    # its missing published input there, with no service, address or secret reached.
+    poisoned = ModuleType("keri.cli.services.node_daemon")
+
+    def __getattr__(name):
+        raise AssertionError("a refused D request reached the service: " + name)
+    poisoned.__getattr__ = __getattr__
+    monkeypatch.setitem(sys.modules, poisoned.__name__, poisoned)
+    routed = []
+    real = kli._dispatch_node
+
+    def dispatch(renderer, prepared, flags):
+        routed.append(tuple(prepared.path))
+        return real(renderer, prepared, flags)
+    monkeypatch.setattr(kli, "_dispatch_node", dispatch)
+    for argv, missing in ((("start",), "--expected-aid"), (("status",), "--head-dir"), (("stop",), "--head-dir"),
+                          (("stop", "--head-dir", "/srv/nodes/east"), "--generation")):
+        code, out, err = main(capsys, "node", *argv, "--output", "json")
+        [rec] = records(out)
+        assert code == 2 and rec["error"]["code"] == "INVALID_ARGUMENT" and rec["data"] is None
+        assert rec["error"]["details"]["argument"] == missing and rec["error"]["partial_state"]["local"] == "unchanged"
+    assert routed == [("node", "start"), ("node", "status"), ("node", "stop"), ("node", "stop")] and spies == []
+    code, out, err = main(capsys, "node", "watch", "--output", "json")
+    assert code == 2 and records(out)[0]["error"]["code"] == "UNKNOWN_COMMAND"
     code, out, err = main(capsys, "node", "--output", "json")
     assert code == 2 and records(out)[0]["error"]["code"] == "COMMAND_REQUIRED"
+    assert routed == [("node", "start"), ("node", "status"), ("node", "stop"), ("node", "stop")]
 
 
 def test_human_node_run_never_reaches_the_legacy_parser(seam, clean_env, monkeypatch, capsys):

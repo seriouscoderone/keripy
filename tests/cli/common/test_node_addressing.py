@@ -49,11 +49,13 @@ VALID = {"schema_version": "1", "kind": "keri.node.profile", "role": "witness",
          "head_dir": "/srv/nodes/east", "name": "witness", "base": "", "alias": "east",
          "http_port": 5631, "tcp_port": None}
 
-# W-87 (ADR-011 C, W-87/Q1 #4087): the reviewed catalog digest with the one
-# upgraded `node run` descriptor; the b2 parent revision was
-# 1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888.
-PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"
+# W-91 (ADR-011 D, #4222): the catalog digest with the four upgraded node
+# descriptors (run, start, status, stop). The W-87 revision with `node run`
+# alone was b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f and
+# the b2 parent revision 1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888.
+PARENT_CATALOG_REVISION = "0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b"
 NODE_RUN = ["node", "run"]
+NODE_LEAVES = [["node", "run"], ["node", "start"], ["node", "status"], ["node", "stop"]]
 PUBLIC_SCHEMA_URNS = {
     "urn:keri:kli:envelope:1": "envelope-v1.schema.json",
     "urn:keri:kli:command:1": "command-v1.schema.json",
@@ -820,14 +822,22 @@ def test_t5_public_catalog_urns_flags_and_revision_are_unchanged():
         text = json.dumps(d)
         if any(token in text for token in selectors):
             carriers.append(d["path"])
-    # W-87/Q1 (#4087): the selector flags and environment names appear on the
-    # upgraded `node run` descriptor only.
-    assert carriers == [NODE_RUN]
-    node_run = next(d for d in caps["commands"] if d["path"] == NODE_RUN)
-    assert node_run["status"] == "upgraded"
-    flags = {f for p in node_run["parameters"] for f in p["flags"]}
-    env = {e for p in node_run["parameters"] for e in p["env"]}
-    assert {"--node", "--head-dir", "--no-tcp"} <= flags and env == {"KLI_NODE", "KLI_HEAD_DIR"}
+    # W-87/Q1 (#4087), W-91 (#4222): the selector flags and environment names
+    # appear on the four upgraded node descriptors only. Only run and start
+    # accept a profile, the environment and ports; status and stop take an
+    # explicit --head-dir and nothing else for selection.
+    assert carriers == NODE_LEAVES
+    for path in NODE_LEAVES:
+        d = next(d for d in caps["commands"] if d["path"] == path)
+        assert d["status"] == "upgraded"
+        flags = {f for p in d["parameters"] for f in p["flags"]}
+        env = {e for p in d["parameters"] for e in p["env"]}
+        if path[1] in ("run", "start"):
+            assert {"--node", "--head-dir", "--no-tcp", "--http", "--tcp"} <= flags
+            assert env == {"KLI_NODE", "KLI_HEAD_DIR"}
+        else:
+            assert flags & {"--node", "--head-dir", "--no-tcp", "--http", "--tcp"} == {"--head-dir"}
+            assert env == set()
 
 
 def test_t5_selector_names_are_referenced_only_by_the_private_parser():
@@ -841,9 +851,11 @@ def test_t5_selector_names_are_referenced_only_by_the_private_parser():
                     data = f.read()
                 if b"KLI_NODE" in data or b"KLI_HEAD_DIR" in data or b"node_addressing" in data:
                     hits.append(os.path.relpath(path, src))
-    # W-87/Q1 (#4087): the parser, the `node run` descriptor and the sole lazy
+    # W-87/Q1 (#4087), W-91 (#4222): the parser, the run and start descriptors
+    # (the only leaves with environment selection) and the sole lazy
     # resolution caller, exactly.
     assert sorted(hits) == [os.path.join("keri", "cli", "commands", "node", "run.spec.json"),
+                            os.path.join("keri", "cli", "commands", "node", "start.spec.json"),
                             os.path.join("keri", "cli", "common", "node_addressing.py"),
                             os.path.join("keri", "cli", "common", "node_options.py")]
 

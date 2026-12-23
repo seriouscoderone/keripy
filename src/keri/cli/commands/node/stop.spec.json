@@ -1,0 +1,133 @@
+{
+  "contract_version": "1",
+  "command": "kli node stop",
+  "path": [
+    "node",
+    "stop"
+  ],
+  "status": "upgraded",
+  "summary": "Stop the detached node under an explicit absolute --head-dir cooperatively. After a status check, ask that node, by the --generation it reported (32 lowercase hex characters, from kli node start or kli node status), over its private 0600 Unix socket to drain, then wait until it reports stopped after closing its stores and releasing its locks (exit 0). --yes is required in every format. --startup-timeout bounds the whole stop (default 30 seconds). A timeout, a lost connection, a failed cleanup or an ambiguous successor is never success; a missing node is exit 3 and a stale, unverifiable, foreground-only or mismatched one exit 5. No profile, environment selection, address, port, passcode or other secret option is accepted. Effects: read and same-host lifecycle mutation (the node stops serving and releases its locks). Process: none started; never signals or kills a process and never restarts one. Logs: the stopping node writes its own last log entries. Protocol: no KERI events are read or written.",
+  "mutability": "local-write",
+  "effects": [
+    "read",
+    "local-write"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "head_dir",
+      "generation"
+    ],
+    "properties": {
+      "head_dir": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4096,
+        "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+      },
+      "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}(?![\\s\\S])"
+      },
+      "yes": {
+        "type": "boolean"
+      },
+      "startup_timeout": {
+        "type": "string",
+        "maxLength": 32,
+        "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\\s\\S])",
+        "default": "30"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "head_dir",
+      "flags": [
+        "--head-dir"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "generation",
+      "flags": [
+        "--generation"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "yes",
+      "flags": [
+        "--yes"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "startup_timeout",
+      "flags": [
+        "--startup-timeout"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "kind",
+      "generation",
+      "state"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "kind": {
+        "const": "keri.node.stop"
+      },
+      "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}(?![\\s\\S])"
+      },
+      "state": {
+        "const": "stopped"
+      }
+    }
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [
+    "--yes"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [],
+    "emits": []
+  }
+}
