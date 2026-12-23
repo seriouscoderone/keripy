@@ -88,7 +88,9 @@ def test_d_installed_catalog_is_the_97_baseline_leaves_plus_installed_sidecars()
     seed_paths = {tuple(d["path"]) for d in json.loads(cat._seed_text())["commands"]}
     assert len(seed_paths) == 97
     assert {("capabilities",), ("schema",)} <= set(sidecar) and len(sidecar) == len(set(sidecar))
-    assert set(sidecar) - seed_paths <= {("capabilities",), ("schema",)}
+    # W-87/Q3 (#4104): discovery plus `node run` (ADR-011 C) are the only upgraded leaves outside the seed.
+    assert ("node", "run") in sidecar and ("node", "run") not in seed_paths
+    assert set(sidecar) - seed_paths <= {("capabilities",), ("schema",), ("node", "run")}
     paths = [tuple(d["path"]) for d in descriptors]
     assert paths == sorted(paths) and len(paths) == len(set(paths)) == len(seed_paths | set(sidecar))
     assert sorted(tuple(d["path"]) for d in descriptors if d["status"] == "upgraded") == sidecar

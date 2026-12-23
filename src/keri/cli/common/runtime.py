@@ -94,6 +94,10 @@ class RuntimeFlags:
     non_interactive: bool
     argv: tuple
     secret_flags: Mapping = field(default_factory=lambda: MappingProxyType({}))   # "passcode-fd" -> raw text
+    # W-87 (ADR-011 C adapter): the canonical name of every stripped control, in argv order, repeats
+    # kept, values never. Last-wins fields above cannot show a repeated --lock-timeout or which of
+    # --timeout and KLI_TIMEOUT made the timeout explicit; a continuous service leaf needs both.
+    controls: tuple = ()
 
 
 def _parse_number(raw, flag, code, *, positive):
@@ -123,6 +127,7 @@ def parse_runtime_flags(argv, env, *, raising=True):
     once = False
     non_interactive = False
     secret_flags = {}
+    controls = []
     literal_seen = set()
     error = None
 
@@ -141,6 +146,7 @@ def parse_runtime_flags(argv, env, *, raising=True):
             break
         name, has_value, inline = tok.partition("=")
         if name.startswith("--") and name[2:] in RUNTIME_SLOT_FLAGS:
+            controls.append(name)
             if name[2:] in secret_flags:
                 # W-17 G15 / ADR-003:64-65: a singleton source given twice conflicts, equal values included.
                 fail(KliError("SECRET_SOURCE_CONFLICT", Category.USAGE,
@@ -156,6 +162,7 @@ def parse_runtime_flags(argv, env, *, raising=True):
                 i += 1
             continue
         if name in ("--timeout", "--lock-timeout"):
+            controls.append(name)
             if has_value:
                 raw = inline
                 i += 1
@@ -175,8 +182,10 @@ def parse_runtime_flags(argv, env, *, raising=True):
             continue
         if tok == "--once":
             once = True
+            controls.append(tok)
         elif tok == "--non-interactive":
             non_interactive = True
+            controls.append(tok)
         else:
             if name in LITERAL_SECRET_FLAGS:
                 if name in literal_seen:      # W-17 G15: repeated literal source (the leaf's argparse would keep the last)
@@ -196,7 +205,7 @@ def parse_runtime_flags(argv, env, *, raising=True):
         timeout = DEFAULT_TIMEOUT
     flags = RuntimeFlags(timeout=timeout, explicit_timeout=explicit, lock_timeout=lock_timeout, once=once,
                          non_interactive=non_interactive, argv=tuple(kept),
-                         secret_flags=MappingProxyType(dict(secret_flags)))
+                         secret_flags=MappingProxyType(dict(secret_flags)), controls=tuple(controls))
     return flags if raising else (flags, error)
 
 

@@ -54,6 +54,9 @@ setup(
             'capabilities-v1.schema.json',
             'preview-v1.schema.json',
             'node-profile-v1.schema.json',
+            # W-87 (ADR-011 C): private node run operation-data schemas.
+            'node-ready-v1.schema.json',
+            'node-run-result-v1.schema.json',
         ],
         **{
             name: ['*.spec.json']

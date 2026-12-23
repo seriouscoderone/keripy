@@ -25,6 +25,11 @@ FROZEN_SCHEMA_SHA256 = {
     # node-profile-v1 resource, packaged byte-for-byte but never registered as
     # a public catalog URN. Its docs/decisions/contracts copy is identical.
     "node-profile-v1.schema.json": "bce5be600a30183feb525d7789fb63b87872b07419a39830d835454b63372f4e",
+    # W-87 (ADR-011 C, keripy-wt-arch 22ba121a docs/decisions/contracts/): the
+    # private node run operation-data schemas, packaged byte-for-byte and
+    # embedded whole in commands/node/run.spec.json, never public catalog URNs.
+    "node-ready-v1.schema.json": "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267",
+    "node-run-result-v1.schema.json": "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497",
 }
 
 
@@ -72,6 +77,8 @@ FIXTURES = {
 DECOYS = {
     "keri/cli/common/schemas/unapproved-v2.schema.json": b'{"exclude":true}\n',
     "keri/cli/common/schemas/node-profile-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-ready-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/commands/node/w87-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/common/w7-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/w7-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/vc/schema/w7-unrelated.json": b'{"exclude":true}\n',
@@ -370,3 +377,52 @@ def test_i_installed_wheel_resolves_a_node_profile_from_its_own_schema(installs,
         assert _sha(pathlib.Path(out["schema"]).read_bytes()) == FROZEN_SCHEMA_SHA256["node-profile-v1.schema.json"]
     finally:
         shutil.rmtree(pdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# W-87: the installed wheel carries `node run` with its own packaged ready and
+# stopped schemas, verified by digest, and its discovery stays inert
+# (ADR-011 C, gate T1). The service seam itself belongs to W-86 and the Join.
+# ---------------------------------------------------------------------------
+
+_NODE_RUN_CHILD = ("import hashlib, json, sys\n"
+                   "from importlib import resources\n"
+                   "from keri.cli.common import catalog, node_options\n"
+                   "spec = catalog.describe(('node', 'run'))\n"
+                   "schemas = node_options.packaged_schemas(spec)\n"
+                   "files = {key: str(resources.files(node_options.SCHEMA_PACKAGE).joinpath(name))\n"
+                   "         for key, (name, urn, digest) in node_options.SCHEMAS.items()}\n"
+                   "heavy = sorted(m for m in sys.modules if m.endswith(('node_addressing', 'node_planning',\n"
+                   "               'node_runtime')) or m.startswith(('keri.app', 'keri.db', 'hio.base', 'lmdb')))\n"
+                   "print(json.dumps({'spec': spec, 'files': files, 'module': node_options.__file__,\n"
+                   "                  'urns': sorted(catalog.SCHEMA_URNS), 'heavy': heavy}))\n")
+
+
+@pytest.mark.parametrize("label", ["wheel", "rebuilt"])
+def test_i_installed_wheel_carries_node_run_and_its_verified_private_schemas(installs, label):
+    from keri.cli.common import catalog as cat
+    venv = installs["venvs"][label]
+    cwd = installs["cwd"]
+    cwd.mkdir(exist_ok=True)
+    r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", _NODE_RUN_CHILD], capture_output=True, text=True,
+                       timeout=180, cwd=str(cwd), stdin=subprocess.DEVNULL, env=_cold_env(cwd))
+    assert r.returncode == 0, r.stderr[-800:]
+    out = json.loads(r.stdout)
+    assert out["spec"] == cat.describe(("node", "run")) and out["heavy"] == []
+    assert out["urns"] == sorted(cat.SCHEMA_URNS) and len(out["urns"]) == 4
+    for path in [out["module"], *out["files"].values()]:
+        resolved = pathlib.Path(path).resolve()
+        assert resolved.is_relative_to(venv.resolve()) and not resolved.is_relative_to(ROOT.resolve()), path
+    assert _sha(pathlib.Path(out["files"]["ready"]).read_bytes()) == FROZEN_SCHEMA_SHA256["node-ready-v1.schema.json"]
+    assert _sha(pathlib.Path(out["files"]["stopped"]).read_bytes()) == \
+        FROZEN_SCHEMA_SHA256["node-run-result-v1.schema.json"]
+    described, _ = _cold_kli(venv, ["node", "run", "--describe", "--output", "json"], cwd)
+    assert described["data"] == cat.describe(("node", "run"))
+
+
+@pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
+def test_b_artifact_carries_the_node_package_descriptor_and_both_node_schemas(artifacts, artifact):
+    got = artifacts[artifact]
+    for rel in ("keri/cli/commands/node/run.spec.json", "keri/cli/common/schemas/node-ready-v1.schema.json",
+                "keri/cli/common/schemas/node-run-result-v1.schema.json"):
+        assert got.get(rel) == _sha(SRC / rel), (artifact, rel)

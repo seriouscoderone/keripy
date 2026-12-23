@@ -87,7 +87,10 @@ def test_catalog_is_the_97_baseline_leaves_plus_installed_sidecars_sorted_and_un
     upgraded = _installed_upgraded_paths()
     assert upgraded == sorted(set(upgraded)) and {"capabilities", "schema"} <= set(upgraded)
     assert LEGACY not in upgraded, "the legacy-runtime fixture must stay a legacy leaf"
-    assert set(upgraded) - set(BASELINE_PATHS) <= {"capabilities", "schema"}, "new leaves arrive only as discovery sidecars"
+    # W-87/Q3 (#4104): discovery plus `node run` (ADR-011 C) are the only upgraded leaves outside the seed.
+    assert "node run" in upgraded and "node run" not in BASELINE_PATHS
+    assert set(upgraded) - set(BASELINE_PATHS) <= {"capabilities", "schema", "node run"}, \
+        "new leaves arrive only as discovery sidecars or the ADR-011 C node run sidecar"
     descriptors = cat.catalog()
     paths = [" ".join(d["path"]) for d in descriptors]
     assert len(paths) == len(set(paths)) == len(set(BASELINE_PATHS) | set(upgraded))

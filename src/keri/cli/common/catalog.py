@@ -216,6 +216,8 @@ def _check_legacy_descriptor(d):
             or d["protocol_versions"] is not None or not isinstance(d["summary"], str)):
         raise _invalid("legacy fields")
     _, flags = _check_parameters(d)
+    if path[0] == NODE_GROUP:
+        raise _invalid("legacy node path")
     return tuple(path), flags
 
 
@@ -292,7 +294,36 @@ def _check_upgraded_descriptor(d):
                 raise _invalid("secret not writeOnly")
     if not set(d["features"]) <= flags:
         raise _invalid("feature without flag")
+    if path[0] == NODE_GROUP:
+        _check_node_descriptor(d, path, flags)
     return path, flags
+
+
+# W-87 (ADR-011 C, W-80 "C adapter contract"): the node group is reserved for
+# the four continuous-service paths, and only an upgraded descriptor may fill
+# one. A D path is absent until its own descriptor ships. Every node leaf
+# declares the packet's effect class. None takes a cleartext secret, preview,
+# confirmation token, once or generic timeout flag. The legacy seed holds no
+# node path (_check_legacy_descriptor runs this check too).
+NODE_GROUP = "node"
+NODE_SERVICE_PATHS = (("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop"))
+_NODE_EFFECTS = {
+    ("node", "run"): ("network-coord", frozenset(_EFFECTS)),
+    ("node", "start"): ("network-coord", frozenset(_EFFECTS)),
+    ("node", "status"): ("read", frozenset({"read"})),
+    ("node", "stop"): ("local-write", frozenset({"read", "local-write"})),
+}
+_NODE_FORBIDDEN_FLAGS = frozenset({"--dry-run", "--confirm-token", "--once", "--timeout", "--passcode"})
+
+
+def _check_node_descriptor(d, path, flags):
+    if path not in NODE_SERVICE_PATHS or d["status"] != "upgraded":
+        raise _invalid("node path")
+    mutability, effects = _NODE_EFFECTS[path]
+    if d["mutability"] != mutability or set(d["effects"]) != effects:
+        raise _invalid("node effects")
+    if flags & _NODE_FORBIDDEN_FLAGS or any(p["secret"] for p in d["parameters"]):
+        raise _invalid("node controls")
 
 
 # ---------------------------------------------------------------------------

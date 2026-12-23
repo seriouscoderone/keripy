@@ -62,7 +62,8 @@ def test_installed_sidecars_are_the_only_upgraded_leaves(baseline):
     assert all(name.endswith(".spec.json") for name in names) and len(names) == len(set(names))
     assert {"capabilities.spec.json", "schema.spec.json"} <= set(names)
     assert len(baseline.seed_paths) == BASELINE_LEAVES
-    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",)}
+    # W-87 (ADR-011 C): `node run` is the one new upgraded leaf outside the seed besides discovery.
+    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",), ("node", "run")}
     assert len(baseline.tables.commands) == len(baseline.seed_paths | baseline.upgraded)
     assert {tuple(d["path"]) for d in baseline.tables.commands if d["status"] == "upgraded"} == baseline.upgraded
     assert all(d["status"] == "legacy" for d in baseline.tables.commands
@@ -139,3 +140,91 @@ def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
     assert legacy and not any(cat.is_upgraded(p) for p in legacy)
     monkeypatch.setattr(cat, "_load", lambda: baseline.tables)
     assert not cat.is_upgraded(LEGACY_LEAF)
+
+
+# ---------------------------------------------------------------------------
+# W-87 (ADR-011 C): the `node` group is reserved. Only the four packet paths
+# compile, each with its exact mutability and effects, upgraded only, with no
+# preview, token, finite-control or secret parameter.
+# ---------------------------------------------------------------------------
+
+_NODE_ALL = ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]
+
+
+def _node(path, **over):
+    base = {"mutability": "network-coord", "effects": list(_NODE_ALL), "formats": ["human", "json", "ndjson"],
+            "exit_codes": [0, 1, 2], "item_schema": {"type": "object"}}
+    if path in {("node", "status")}:
+        base.update(mutability="read", effects=["read"])
+    if path in {("node", "stop")}:
+        base.update(mutability="local-write", effects=["read", "local-write"])
+    base.update(over)
+    return _upgraded(path, **base)
+
+
+def _refused(baseline, name, text):
+    with pytest.raises(errors.KliError) as e:
+        baseline.compile([(name, text)])
+    assert e.value.code == "CATALOG_INVALID" and e.value.exit_code == 1
+
+
+def test_the_installed_node_run_descriptor_is_the_only_node_leaf(baseline):
+    node = sorted(p for p in baseline.upgraded if p[0] == "node")
+    assert node == [("node", "run")] and ("node",) in baseline.tables.groups
+    assert not any(p[0] == "node" for p in baseline.seed_paths)
+
+
+@pytest.mark.parametrize("path", [("node", "start"), ("node", "status"), ("node", "stop")])
+def test_the_reserved_d_paths_compile_with_their_exact_effects(baseline, path):
+    tables = baseline.compile([("node/x.spec.json", _node(path))])
+    assert path in tables.by_path and tables.by_path[path]["status"] == "upgraded"
+
+
+@pytest.mark.parametrize("path", [("node", "watch"), ("node",), ("node", "run", "extra"), ("node", "Run")])
+def test_an_unreserved_node_path_fails_closed(baseline, path):
+    _refused(baseline, "node/y.spec.json", _node(path))
+
+
+@pytest.mark.parametrize("path,over", [
+    (("node", "start"), {"mutability": "local-write", "effects": ["read", "local-write"]}),
+    (("node", "start"), {"effects": ["read", "local-write", "kel-irreversible", "network-coord"]}),
+    (("node", "status"), {"mutability": "network-coord", "effects": _NODE_ALL}),
+    (("node", "stop"), {"mutability": "network-coord", "effects": _NODE_ALL}),
+])
+def test_node_paths_with_other_effects_fail_closed(baseline, path, over):
+    _refused(baseline, "node/z.spec.json", _node(path, **over))
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--confirm-token", "--once", "--timeout", "--passcode"])
+def test_node_paths_refuse_preview_token_finite_and_cleartext_secret_flags(baseline, flag):
+    params = [{"name": "x", "flags": [flag], "arity": "0", "secret": False, "env": []}]
+    _refused(baseline, "node/f.spec.json", _node(("node", "start"), parameters=params,
+                                                 input_schema={"type": "object", "additionalProperties": False,
+                                                               "properties": {"x": {"type": "boolean"}}}))
+
+
+def test_node_paths_refuse_secret_parameters(baseline):
+    params = [{"name": "code", "flags": ["--code"], "arity": "1", "secret": True, "env": []}]
+    _refused(baseline, "node/s.spec.json", _node(("node", "start"), parameters=params,
+                                                 input_schema={"type": "object", "additionalProperties": False,
+                                                               "properties": {"code": {"type": "string"}}}))
+
+
+def test_a_legacy_node_entry_fails_closed(baseline):
+    seed = json.loads(json.dumps(baseline.seed))
+    legacy = dict(seed["commands"][0])
+    legacy.update(path=["node", "start"], command="kli node start")
+    seed["commands"].append(legacy)
+    seed["commands"].sort(key=lambda d: d["path"])               # in seed order, so only the node rule refuses it
+    with pytest.raises(errors.KliError) as e:
+        cat._compile(seed, list(baseline.sidecars))
+    assert e.value.code == "CATALOG_INVALID"
+    seed["commands"] = [d for d in seed["commands"] if d is not legacy]
+    legacy.update(path=["nodex"], command="kli nodex")             # control: the same entry elsewhere compiles
+    seed["commands"].append(legacy)
+    seed["commands"].sort(key=lambda d: d["path"])
+    assert ("nodex",) in cat._compile(seed, list(baseline.sidecars)).by_path
+
+
+def test_a_second_node_run_descriptor_is_a_duplicate(baseline):
+    _refused(baseline, "x/node-run.spec.json", _node(("node", "run")))

@@ -1,0 +1,379 @@
+{
+  "contract_version": "1",
+  "command": "kli node run",
+  "path": [
+    "node",
+    "run"
+  ],
+  "status": "upgraded",
+  "summary": "Run one witness node in the foreground on an existing, externally provisioned node until SIGINT or SIGTERM (both exit 130), a failure, or the optional --duration expiry (the only success, exit 0). Address: --node PROFILE, --head-dir, --name (default witness), --base, --alias, --http (default 5631) and --tcp (default 5632) or --no-tcp; KLI_NODE and KLI_HEAD_DIR apply when not shadowed. --role is witness only. --expected-aid must come from independent custody records and --yes is required in every format. The keystore passcode is read once from --passcode-file or --passcode-fd only. --startup-timeout bounds startup through the ready report (default 30 seconds); --lock-timeout bounds lock waits; --timeout and KLI_TIMEOUT are refused. Effects: holds the node lock and five installation locks for the whole run; opens the existing keystore, database, credential store and mailbox for writing; binds loopback 127.0.0.1 listeners and answers witness KEL/TEL receipts, queries, mailbox and OOBI requests, which writes accepted events and receipts; may resolve names and contact peers. Process: this foreground process only, no detach, child or daemon. IPC: none besides the listeners. Logs: no log file of its own; library diagnostics may reach stderr or the system log. --ready-file NAME additionally writes one 0600 ready file under the node's run directory. NDJSON emits one ready item, then the terminal record; JSON is final-only. Protocol: reads KERI 1.0 and 2.0; emits 2.0 by default, and 1.0 only when receipting a received 1.0 event.",
+  "mutability": "network-coord",
+  "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible",
+    "network-coord"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "expected_aid"
+    ],
+    "properties": {
+      "node": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4096,
+        "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+      },
+      "head_dir": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4096,
+        "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+      },
+      "name": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?(?![\\s\\S])"
+      },
+      "alias": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+      },
+      "http": {
+        "type": "string",
+        "pattern": "^[0-9]{1,16}(?![\\s\\S])"
+      },
+      "tcp": {
+        "type": "string",
+        "pattern": "^[0-9]{1,16}(?![\\s\\S])"
+      },
+      "no_tcp": {
+        "type": "boolean"
+      },
+      "role": {
+        "type": "string",
+        "enum": [
+          "witness"
+        ],
+        "default": "witness"
+      },
+      "expected_aid": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+      },
+      "yes": {
+        "type": "boolean"
+      },
+      "startup_timeout": {
+        "type": "string",
+        "maxLength": 32,
+        "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\\s\\S])",
+        "default": "30"
+      },
+      "duration": {
+        "type": "string",
+        "maxLength": 32,
+        "pattern": "^(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\\s\\S])"
+      },
+      "ready_file": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "node",
+      "flags": [
+        "--node"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_NODE"
+      ]
+    },
+    {
+      "name": "head_dir",
+      "flags": [
+        "--head-dir"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": [
+        "KLI_HEAD_DIR"
+      ]
+    },
+    {
+      "name": "name",
+      "flags": [
+        "--name"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "http",
+      "flags": [
+        "--http"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "tcp",
+      "flags": [
+        "--tcp"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "no_tcp",
+      "flags": [
+        "--no-tcp"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "role",
+      "flags": [
+        "--role"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "expected_aid",
+      "flags": [
+        "--expected-aid"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "yes",
+      "flags": [
+        "--yes"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "startup_timeout",
+      "flags": [
+        "--startup-timeout"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "duration",
+      "flags": [
+        "--duration"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "ready_file",
+      "flags": [
+        "--ready-file"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "urn:keri:kli:node-run-result:1",
+    "title": "Proposed successful node duration completion v1 (ADR-011)",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "kind",
+      "role",
+      "generation",
+      "aid",
+      "reason"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "kind": {
+        "const": "keri.node.stopped"
+      },
+      "role": {
+        "const": "witness"
+      },
+      "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}(?![\\s\\S])"
+      },
+      "aid": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+      },
+      "reason": {
+        "const": "duration-expired"
+      }
+    }
+  },
+  "item_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "urn:keri:kli:node-ready:1",
+    "title": "Proposed node ready item / standalone file v1 (ADR-011)",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "schema_version",
+      "kind",
+      "role",
+      "pid",
+      "generation",
+      "aid",
+      "ports",
+      "oobis"
+    ],
+    "properties": {
+      "schema_version": {
+        "const": "1"
+      },
+      "kind": {
+        "const": "keri.node.ready"
+      },
+      "role": {
+        "const": "witness"
+      },
+      "pid": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "generation": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{32}(?![\\s\\S])"
+      },
+      "aid": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+      },
+      "ports": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "http",
+          "tcp"
+        ],
+        "properties": {
+          "http": {
+            "$ref": "#/$defs/port"
+          },
+          "tcp": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/port"
+              }
+            ]
+          }
+        }
+      },
+      "oobis": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 1,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^http://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/oobi/[A-Za-z0-9_-]+/controller(?![\\s\\S])"
+        }
+      }
+    },
+    "$defs": {
+      "port": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535
+      }
+    }
+  },
+  "formats": [
+    "human",
+    "json",
+    "ndjson"
+  ],
+  "features": [
+    "--yes"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "1.0",
+      "2.0"
+    ],
+    "emits": [
+      "1.0",
+      "2.0"
+    ]
+  }
+}

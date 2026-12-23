@@ -53,6 +53,18 @@ class Prepared:
     spec: dict
     parsed: MappingProxyType
     module: str
+    tokens: tuple = ()        # W-87: the original ordered leaf tokens the parse saw, before dict collapse
+
+
+# W-87 (ADR-011 C): the only paths the entrypoint's continuous-service branch
+# serves. They are routed after metadata admission and before the finite
+# budget. A path whose descriptor is not installed never lexes as a leaf.
+NODE_SERVICE_PATHS = frozenset(catalog.NODE_SERVICE_PATHS)
+
+
+def is_node_service(path):
+    """True only for one of the four reserved node service paths."""
+    return tuple(path) in NODE_SERVICE_PATHS
 
 
 def module_name(path):
@@ -136,7 +148,8 @@ def prepare(lexed, mode):
     if hold is not None:
         raise errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command",
                                  message=f"this command is held in this release ({hold})")
-    return Prepared(path=tuple(lexed.path), spec=spec, parsed=parsed, module=module_name(lexed.path))
+    return Prepared(path=tuple(lexed.path), spec=spec, parsed=parsed, module=module_name(lexed.path),
+                    tokens=tuple(tokens))
 
 
 def help_text(spec):
