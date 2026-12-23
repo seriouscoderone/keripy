@@ -6,6 +6,7 @@ keri.app.indirecting module
 simple indirect mode demo support classes
 """
 import datetime
+import inspect
 import platform
 import falcon
 import time
@@ -16,6 +17,7 @@ from ordered_set import OrderedSet as oset
 from hio.base import doing
 from hio.core import http, tcp
 from hio.core.tcp import serving
+from hio.core.http import serving as _httpServing
 from hio.help import decking, ogler
 
 from ..kering import (Version, Roles, Ilks, Kinds,
@@ -136,6 +138,137 @@ def _witnessHttpError(diagnostic):
     return handler
 
 
+# Selected owner mode containment (ADR-011 Wave A, R3(b) and R4/F-76). Used only
+# when setupWitness receives both owner and diagnostic; every other call keeps
+# the original HIO ServerDoer, HttpEnd and stream objects.
+
+_HTTP_CONTAINED = "witness.http.connection_contained"
+_MAILBOX_FAILED = "witness.mailbox.stream_failed"
+
+# The HIO 0.7.21 code objects that prove where a failure was raised.
+_SERVICE = http.Server.service.__code__
+_SERVICE_REQS = http.Server.serviceReqs.__code__
+_SERVICE_REPS = http.Server.serviceReps.__code__
+_PARSE = _httpServing.Requestant.parse.__code__
+_RESPOND = _httpServing.Responder.service.__code__
+
+
+def _emit(diagnostic, code):
+    """Invoke the selected sink with one literal code (ADR-010 rule 4)."""
+    try:
+        diagnostic(code)
+    except Exception:
+        pass
+
+
+def _failedConnection(server, ex):
+    """Return the one connection whose own parser or responder raised ex.
+
+    Attribution is proved from the exception's own traceback against the HIO
+    0.7.21 call path, never inferred from state alone:
+
+        ServerDoer.recur -> Server.service -> Server.serviceReqs -> Requestant.parse
+        ServerDoer.recur -> Server.service -> Server.serviceReps -> Responder.service
+
+    The loop locals of the service frame name the connection, the innermost of
+    the four frames must belong to that very requestant or responder, and the
+    object must still be the one the server holds for that connection. A
+    parser failure additionally requires a generator parser that has finished
+    (a finished generator alone is also normal completion, so it is never
+    enough by itself) on an unfinished request. A responder failure requires
+    an open, unfinished responder. Anything else returns None."""
+    frames = []
+    tb = ex.__traceback__
+    while tb is not None and len(frames) < 4:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    try:
+        if len(frames) < 4 or frames[1].f_code is not _SERVICE:
+            return None
+        outer, inner = frames[2], frames[3]
+        if outer.f_locals.get("self") is not server or frames[1].f_locals.get("self") is not server:
+            return None
+        ca = outer.f_locals.get("ca")
+        if outer.f_code is _SERVICE_REQS and inner.f_code is _PARSE:
+            requestant = outer.f_locals.get("requestant")
+            parser = getattr(requestant, "parser", None)
+            if (requestant is None or inner.f_locals.get("self") is not requestant
+                    or server.reqs.get(ca) is not requestant or requestant.ended
+                    or not inspect.isgenerator(parser)
+                    or inspect.getgeneratorstate(parser) != inspect.GEN_CLOSED):
+                return None
+            return ca
+        if outer.f_code is _SERVICE_REPS and inner.f_code is _RESPOND:
+            responder = outer.f_locals.get("responder")
+            if (responder is None or inner.f_locals.get("self") is not responder
+                    or server.reps.get(ca) is not responder or responder.ended or responder.closed):
+                return None
+            return ca
+        return None
+    finally:
+        del frames
+
+
+class _ContainedServerDoer(http.ServerDoer):
+    """HIO HTTP ServerDoer for selected owner mode (R3(b)).
+
+    Only recurrence is guarded. An ordinary exception from server.service()
+    that is attributable to exactly one connection's failed parser or
+    responder closes that connection through the public closeConnection
+    within the same tick, emits one fixed code and lets the server continue.
+    Unattributable errors, a failed or unverified close and every
+    BaseException propagate unchanged to the owner."""
+
+    def __init__(self, server, *, diagnostic, **kwa):
+        super().__init__(server=server, **kwa)
+        self.diagnostic = diagnostic
+
+    def recur(self, tyme):
+        try:
+            self.server.service()
+        except Exception as ex:
+            server = self.server
+            ca = _failedConnection(server, ex)
+            if ca is None:
+                raise
+            server.closeConnection(ca)              # a failing close propagates
+            if ca in server.reqs or ca in server.reps or ca in server.servant.ixes:
+                raise
+            _emit(self.diagnostic, _HTTP_CONTAINED)
+
+
+class _ContainedStream:
+    """Selected owner mode wrapper around a mailbox event stream (R4/F-76).
+
+    Iterates the original QryRpyMailboxIterable, and through it the inner
+    MailboxIterable, unchanged. Ordinary completion passes through. On an
+    ordinary exception from either iterator it latches ended, emits one fixed
+    code and raises StopIteration, so the HIO Responder ends the response and
+    never calls the failed iterator again. BaseException propagates."""
+
+    def __init__(self, stream, diagnostic):
+        self.stream = stream
+        self.diagnostic = diagnostic
+        self.ended = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.ended:
+            raise StopIteration
+        try:
+            return next(self.stream)
+        except StopIteration:
+            self.ended = True
+            raise
+        except Exception:
+            self.ended = True
+            self.stream = None
+        _emit(self.diagnostic, _MAILBOX_FAILED)
+        raise StopIteration
+
+
 def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPort=5632,
                  keypath=None, certpath=None, cafilepath=None, *, reger=None,
                  httpHost=None, tcpHost=None, owner=None, diagnostic=None, **kwa):
@@ -165,6 +298,7 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
     _witnessAdmit(hby, mbx, tcpPort, httpPort, keypath, certpath, cafilepath,
                   reger=reger, httpHost=httpHost, tcpHost=tcpHost, owner=owner)
     dkwa = {} if diagnostic is None else dict(diagnostic=diagnostic)
+    contained = owner is not None and diagnostic is not None   # ADR-011 Wave A selected owner mode
 
     host = "0.0.0.0"
     if platform.system() == "Windows":
@@ -230,7 +364,10 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
                             rvy=rvy,
                             version=parser_version)
 
-    httpEnd = HttpEnd(rxbs=parser.ims, mbx=mbx)
+    if contained:
+        httpEnd = _ContainedHttpEnd(rxbs=parser.ims, mbx=mbx, diagnostic=diagnostic)
+    else:
+        httpEnd = HttpEnd(rxbs=parser.ims, mbx=mbx)
     app.add_route("/", httpEnd)
     receiptEnd = ReceiptEnd(hab=hab, inbound=cues, aids=aids, version=parser_version)
     app.add_route("/receipts", receiptEnd)
@@ -247,7 +384,10 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
         _witnessRegister(owner, servant, servant.close)
         server = http.Server(host=host, port=httpPort, app=app, servant=servant)
         _witnessRegister(owner, server, server.close)
-    httpServerDoer = http.ServerDoer(server=server)
+    if contained:
+        httpServerDoer = _ContainedServerDoer(server=server, diagnostic=diagnostic)
+    else:
+        httpServerDoer = http.ServerDoer(server=server)
 
     # setup doers
     if not borrowed:
@@ -1359,6 +1499,21 @@ class MailboxIterable:
             return data
 
         raise StopIteration
+
+
+class _ContainedHttpEnd(HttpEnd):
+    """HttpEnd for selected owner mode (R4/F-76): a mailbox stream that the
+    original on_post builds is wrapped in _ContainedStream. Every other
+    response, and on_put, is the original behavior."""
+
+    def __init__(self, rxbs=None, mbx=None, qrycues=None, *, diagnostic):
+        super().__init__(rxbs=rxbs, mbx=mbx, qrycues=qrycues)
+        self.diagnostic = diagnostic
+
+    def on_post(self, req, rep):
+        super().on_post(req, rep)
+        if type(rep.stream) is QryRpyMailboxIterable:
+            rep.stream = _ContainedStream(rep.stream, self.diagnostic)
 
 
 class ReceiptEnd(doing.DoDoer):
