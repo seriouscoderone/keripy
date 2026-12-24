@@ -511,8 +511,13 @@ def test_r8_forward_closed_while_waiting_removes_its_messenger_in_finally(box, t
     doist = doing.Doist(tock=TOCK, real=True, doers=[poster])
     doist.enter()
     try:
+        serder = hab.kever.serder                                    # a genuine signed inception (W-95/Q1 C):
+        signed = hab.endorse(serder)                                 # upstream V2 /fwd parses its payload
+        assert signed.startswith(serder.raw)
+        atc = signed[len(serder.raw):]                               # createForward prepends serder.raw itself
+        assert atc
         gen = poster.forward(hab, ends={other.pre: {"http": peer.url()}}, recp=other.pre,
-                             serder=hab.kever.serder, atc=bytearray(), topic="w82")
+                             serder=serder, atc=atc, topic="w82")
         next(gen)
         (witer,) = _messengers(poster)
         (sock,) = tracker.theirs()

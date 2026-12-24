@@ -580,7 +580,7 @@ def test_the_library_never_imports_the_cli_and_hio_stays_pinned():
         import sys
         from keri.app import indirecting
         import hio
-        assert hio.__version__ == "0.7.21", hio.__version__
+        assert hio.__version__ == "0.7.24", hio.__version__  # upstream 6cef2311 setup.py pin (W-95/Q1 B)
         assert not [m for m in sys.modules if m == "keri.cli" or m.startswith("keri.cli.")]
         assert issubclass(indirecting._ContainedServerDoer, indirecting.http.ServerDoer)
         print("ok")
