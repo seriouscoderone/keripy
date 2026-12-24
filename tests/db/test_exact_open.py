@@ -11,6 +11,8 @@ Every real store lives under a per-test scratch root. The class head, alternate
 and temporary roots and HOME are redirected there before any store is built,
 so no default or home store is ever touched.
 """
+import contextlib
+import gc
 import inspect
 import os
 import pickle
@@ -143,6 +145,47 @@ def proxied_open(monkeypatch, fail):
 
 def fds():
     return len(os.listdir("/dev/fd"))
+
+
+@contextlib.contextmanager
+def no_cyclic_gc():
+    """Hold automatic cyclic garbage collection off across one descriptor
+    measurement, from just before its baseline to after its strict checks.
+
+    An earlier test can leave an unreachable reference cycle that still owns
+    descriptors (W-93: test_escrowing.py's test_broker_nontrans and
+    test_broker_trans never close their Regery(temp=True), so each LMDB
+    environment keeps its five descriptors (lock.mdb, two POSIX semaphores
+    on macOS, two on data.mdb) open until a cyclic pass reclaims it). An
+    automatic pass between the two fds() samples then closes them and the
+    count drops by five per environment. So collect once before the
+    baseline, keep automatic collection off until the checks are done, and
+    restore the previous state afterwards, even when a check fails.
+
+    fds() itself never collects. A descriptor that the code under test
+    releases only through the collector therefore stays open inside the
+    measurement and fails the strict check, as does a retained one.
+    """
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+class Unreachable:
+    """A reference cycle owning one open descriptor: once dropped, only the
+    cyclic collector can close it."""
+
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        self.cycle = self
+
+    def __del__(self):
+        os.close(self.fd)
 
 
 # ---------------------------------------------------------------- T1 ABI and defaults
@@ -505,13 +548,14 @@ def test_t2_existing_refuses_faults_at_admission_without_effects(scratch, monkey
     opens = []
     monkeypatch.setattr(dbing.lmdb, "open", lambda *pa, **kwa: opens.append(1))
     monkeypatch.setattr(dbing.os, "fchmod", lambda *pa: opens.append("fchmod"))
-    before, start = tree(scratch.root), fds()
-    db = closed(scratch.R)
-    with pytest.raises(expected) as ex:
-        db.reopen(exact="existing", readonly=readonly)
-    assert type(ex.value) is expected and str(ex.value) == ERRORS[expected.__name__]
-    assert ex.value.created is False and ex.value.cleanupFailed is False
-    assert opens == [] and tree(scratch.root) == before and fds() == start
+    with no_cyclic_gc():
+        before, start = tree(scratch.root), fds()
+        db = closed(scratch.R)
+        with pytest.raises(expected) as ex:
+            db.reopen(exact="existing", readonly=readonly)
+        assert type(ex.value) is expected and str(ex.value) == ERRORS[expected.__name__]
+        assert ex.value.created is False and ex.value.cleanupFailed is False
+        assert opens == [] and tree(scratch.root) == before and fds() == start
     assert (db.exact, db.env, db.opened, db.path) == ("existing", None, False, None)
 
 
@@ -772,11 +816,12 @@ def test_t3_fresh_refuses_unexpected_contents(scratch, nolegacy, monkeypatch):
 def test_t3_cancellation_after_native_open_closes_and_propagates(scratch, nolegacy, monkeypatch):
     made = proxied_open(monkeypatch, None)
     monkeypatch.setattr(LMDBer, "getVer", lambda self: (_ for _ in ()).throw(KeyboardInterrupt()))
-    start = fds()
-    db = closed(scratch.R)
-    with pytest.raises(KeyboardInterrupt):
-        db.reopen(exact="fresh")
-    assert made[0].closes == 1 and db.env is None and fds() == start
+    with no_cyclic_gc():
+        start = fds()
+        db = closed(scratch.R)
+        with pytest.raises(KeyboardInterrupt):
+            db.reopen(exact="fresh")
+        assert made[0].closes == 1 and db.env is None and fds() == start
 
 
 def _race_script():
@@ -1044,13 +1089,14 @@ def test_t4_retarget_and_mode_switch_are_refused(scratch, nolegacy):
 
 def test_t4_validation_failures_release_descriptors(scratch, nolegacy):
     fresh(scratch.R)
-    start = fds()
-    for _ in range(50):
-        with pytest.raises(kering.ExactTargetMissingError):
-            LMDBer(name="missing", base="b", headDirPath=scratch.R, reopen=False).reopen(exact="existing")
-        with pytest.raises(kering.ExactTargetExistsError):
-            closed(scratch.R).reopen(exact="fresh")
-    assert fds() == start
+    with no_cyclic_gc():
+        start = fds()
+        for _ in range(50):
+            with pytest.raises(kering.ExactTargetMissingError):
+                LMDBer(name="missing", base="b", headDirPath=scratch.R, reopen=False).reopen(exact="existing")
+            with pytest.raises(kering.ExactTargetExistsError):
+                closed(scratch.R).reopen(exact="fresh")
+        assert fds() == start
 
 
 def test_t4_native_cancellation_during_open_propagates_and_releases(scratch, nolegacy, monkeypatch):
@@ -1059,8 +1105,74 @@ def test_t4_native_cancellation_during_open_propagates_and_releases(scratch, nol
     def opener(*pa, **kwa):
         raise KeyboardInterrupt
     monkeypatch.setattr(dbing.lmdb, "open", opener)
-    start = fds()
-    db = closed(scratch.R)
-    with pytest.raises(KeyboardInterrupt):
-        db.reopen(exact="existing")
-    assert fds() == start and db.env is None and db.exact == "existing"
+    with no_cyclic_gc():
+        start = fds()
+        db = closed(scratch.R)
+        with pytest.raises(KeyboardInterrupt):
+            db.reopen(exact="existing")
+        assert fds() == start and db.env is None and db.exact == "existing"
+
+
+# ---------------------------------------------------------------- the descriptor measurement itself (W-93)
+
+
+def test_measurement_settles_earlier_garbage_before_its_baseline(tmp_path):
+    """The W-93 flake in miniature: an earlier test's unreachable cycle owns
+    a descriptor; a cyclic pass between two samples drops the count. Inside
+    no_cyclic_gc() it was collected before the baseline, so no later pass
+    can change the count."""
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        empty = fds()
+        Unreachable(tmp_path / "earlier")
+        assert fds() == empty + 1                 # still open: nothing reclaimed it yet
+        gc.collect()
+        assert fds() == empty                     # a pass between samples drops the count
+        Unreachable(tmp_path / "earlier-again")
+        assert fds() == empty + 1
+        with no_cyclic_gc():
+            start = fds()
+            assert start == empty                 # collected before the baseline
+            gc.collect()
+            assert fds() == start
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_measurement_fails_on_a_retained_descriptor(tmp_path):
+    with no_cyclic_gc():
+        start = fds()
+        held = os.open(tmp_path / "held", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            assert fds() == start + 1            # the strict fds() == start check would fail
+        finally:
+            os.close(held)
+        assert fds() == start
+
+
+def test_measurement_fails_on_cleanup_left_to_the_collector(tmp_path):
+    with no_cyclic_gc():
+        start = fds()
+        Unreachable(tmp_path / "cycle")
+        for _ in range(100_000):                 # enough allocation to trigger automatic passes
+            [[]]
+        assert fds() == start + 1                # automatic passes are off: still open, check fails
+    gc.collect()                                 # release it so nothing carries into the next test
+    assert fds() == start
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_measurement_restores_the_collector_state_after_a_failed_check(enabled):
+    prior = gc.isenabled()
+    gc.enable() if enabled else gc.disable()
+    try:
+        with pytest.raises(AssertionError):
+            with no_cyclic_gc():
+                assert not gc.isenabled()
+                assert fds() == -1
+        assert gc.isenabled() is enabled
+    finally:
+        gc.enable() if prior else gc.disable()
