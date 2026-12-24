@@ -1072,7 +1072,7 @@ def test_no_output_logging_or_exception_text(sandbox, monkeypatch, capfd):
 
 def _plan_with(plan, **changes):
     fields = dict(address=plan.address, targets=plan.targets, run_dir=plan.run_dir, node_lock=plan.node_lock,
-                  claims=plan.claims)
+                  claims=plan.claims, role=plan.role)
     fields.update(changes)
     return NodePlan(**fields)
 
@@ -1152,3 +1152,140 @@ def test_module_holds_no_cross_invocation_state():
     assert names == {"KINDS", "_STORES", "_INVALID_INPUT", "_MISSING", "_UNSAFE", "_STATE", "_DIR_FLAGS",
                      "_CF_FLAGS", "_GO_WRITE", "_PRIVATE_DIR", "_DATA", "_LOCK"}
     assert all(isinstance(vars(na)[n], (tuple, int, str, dict)) for n in names)
+
+
+# ---------------------------------------------------------------- W-105 (P7-M1 S.3): policy-selected targets
+
+MBX_KINDS = ("ks", "db", "cf", "mbx")
+
+
+def build_mailbox(sandbox, label="R", *, name="post", base="east", alias="box"):
+    """A mailbox graph: ks, db, cf and mbx only. No reg directory exists."""
+    head = os.path.join(sandbox.root, label)
+    os.mkdir(head, 0o700)
+    os.mkdir(os.path.join(head, "run"), 0o700)
+    plan = make_plan(NodeAddress(head_dir=head, name=name, base=base, alias=alias, http_port=5631, tcp_port=None),
+                     role="mailbox")
+    leaves = {"ks": name, "db": name, "mbx": alias}
+    for kind in ("ks", "db", "mbx"):
+        store = CLASSES[kind](name=leaves[kind], base=base, headDirPath=head, temp=False, reopen=False)
+        store.reopen(exact="fresh")
+        assert store.close() is True
+    cf = dict(plan.targets)["cf"]
+    os.makedirs(os.path.dirname(cf), mode=0o700, exist_ok=True)
+    fd = os.open(cf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.write(fd, b"{}\n")
+    os.close(fd)
+    return plan
+
+
+def no_reger(mp, calls):
+    def raiser(*pa, **kwa):
+        calls.append("Reger")
+        raise AssertionError("poisoned: Reger")
+    mp.setattr(Reger, "__init__", raiser)
+
+
+def test_m1_a_mailbox_graph_is_admitted_over_its_four_targets_only(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    calls = []
+    monkeypatch.setattr(Reger, "__init__", lambda *pa, **kw: (calls.append("Reger"), 1 / 0))
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal is None and rec.error is None and rec.close_errors == [], (rec.refusal, rec.error)
+    assert rec.opened == list(MBX_KINDS) and len(rec.closers) == 4
+    assert rec.poisoned == [] and calls == [] and writes(rec.events) == [] and rec.after == rec.before
+    head = plan.address.head_dir
+    assert "reg" not in touched(rec.events)
+    assert not any(n.startswith(head + "/keri/reg") for n in touched(rec.events))
+    assert not os.path.exists(os.path.join(head, "keri", "reg"))
+
+
+def test_m1_an_unsafe_or_odd_reg_entry_is_never_examined_for_a_mailbox(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    head = plan.address.head_dir
+    os.mkdir(os.path.join(head, "keri", "reg"), 0o777)
+    os.chmod(os.path.join(head, "keri", "reg"), 0o777)              # would refuse if it were walked
+    os.symlink("/", os.path.join(head, "keri", "reg", "east"))
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal is None and rec.error is None, (rec.refusal, rec.error)
+    assert rec.opened == list(MBX_KINDS)
+
+
+def test_m1_a_witness_plan_still_needs_its_reg(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    witness = make_plan(NodeAddress(head_dir=plan.address.head_dir, name="post", base="east", alias="box",
+                                    http_port=5631, tcp_port=None))
+    rec = admit(witness, monkeypatch)
+    assert rec.refusal == MISSING and rec.opened == [] and rec.closers == []      # refused by the preflight walk
+
+
+def test_m1_a_mailbox_probe_failure_cleans_up_only_what_it_opened(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    set_version(target(plan, "mbx"), b"99.0.0")
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal == STATE and rec.opened == ["ks", "db", "cf"] and len(rec.closers) == 4
+    assert rec.close_errors == []
+
+
+def _mailbox_forgeries(plan, witness):
+    t, c = list(plan.targets), list(plan.claims)
+    reg = dict(witness.targets)["reg"]
+    with_reg = tuple(("reg", reg) if k == "cf" else (k, p) for k, p in t)
+    reg_claim = next(x for x in witness.claims if x.kind == "reg")
+    claims_reg = tuple(sorted([x for x in c if x.kind != "cf"] + [reg_claim], key=lambda x: x.identity.encode()))
+    return {
+        "mailbox-with-five-targets": _plan_with(plan, targets=witness.targets, claims=witness.claims),
+        "mailbox-reg-for-cf": _plan_with(plan, targets=with_reg, claims=claims_reg),
+        "mailbox-three-targets": _plan_with(plan, targets=tuple(t[:3]),
+                                            claims=tuple(x for x in c if x.kind != "mbx")),
+        "witness-with-four-targets": _plan_with(witness, targets=plan.targets, claims=plan.claims),
+        "unknown-role": _plan_with(plan, role="watcher"),
+        "witness-role-on-mailbox-plan": _plan_with(plan, role="witness"),
+        "mailbox-role-with-tcp": _plan_with(plan, address=witness.address.__class__(
+            head_dir=plan.address.head_dir, name="post", base="east", alias="box", http_port=5631, tcp_port=5632)),
+        "mailbox-claims-reordered": _plan_with(plan, claims=tuple(reversed(c))),
+    }
+
+
+@pytest.mark.parametrize("case", ["mailbox-with-five-targets", "mailbox-reg-for-cf", "mailbox-three-targets",
+                                  "witness-with-four-targets", "unknown-role", "witness-role-on-mailbox-plan",
+                                  "mailbox-role-with-tcp", "mailbox-claims-reordered"])
+def test_m1_forged_role_plans_fail_before_any_io(sandbox, case):
+    plan = build_mailbox(sandbox)
+    witness = make_plan(NodeAddress(head_dir=plan.address.head_dir, name="post", base="east", alias="box",
+                                    http_port=5631, tcp_port=None))
+    forged = _mailbox_forgeries(plan, witness)[case]
+    called = []
+    with spying() as events:
+        with pytest.raises((ValueError, TypeError)) as info:
+            na.preflight(forged, register=called.append, refuse=lambda *a, **k: called.append(a))
+    assert events == [] and called == []
+    assert plan.address.head_dir not in str(info.value)
+
+
+def test_m1_the_continuous_steps_use_only_selected_stores(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    closers = []
+
+    def refuse(kind, code, *, cleanup_failed=False):
+        raise Stop(kind, code, cleanup_failed)
+
+    calls = []
+    with monkeypatch.context() as mp:
+        no_reger(mp, calls)
+        with hold(plan):
+            insp = na.preflight(plan, register=closers.append, refuse=refuse)
+            for kind in MBX_KINDS:
+                insp.recheck()
+                insp.open_one(kind)
+            insp.config_view()
+            insp.close_probes()
+            stores = insp.open_writable()
+            try:
+                assert set(stores) == {"ks", "db", "mbx"}
+                assert all(stores[k].readonly is False and stores[k].opened for k in stores)
+                insp.recheck()
+            finally:
+                for close in reversed(closers):
+                    close()
+    assert calls == [] and len(closers) == 4 + 3

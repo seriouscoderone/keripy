@@ -367,7 +367,8 @@ def test_t3_duplicate_candidate_paths_or_identities_are_rejected():
 
 def test_t3_plan_holds_no_lease_or_lock_root():
     p = np_.plan(addr())
-    assert [f.name for f in dataclasses.fields(p)] == ["address", "targets", "run_dir", "node_lock", "claims"]
+    assert [f.name for f in dataclasses.fields(p)] == ["address", "targets", "run_dir", "node_lock", "claims",
+                                                       "role"]
     assert not hasattr(p, "lock_root") and not hasattr(p, "lease")
 
 
@@ -466,3 +467,85 @@ def test_t7_module_imports_only_stdlib_and_the_two_service_modules():
             imported.add(("." * node.level) + (node.module or ""))
     assert imported <= {"dataclasses", "posixpath", "re", ".locking", ".types"}, imported
     assert "logging" not in imported and "os" not in imported
+
+
+# ---------------------------------------------------------------------------
+# W-105 (P7-M1 S.1): a closed role table selects the kinds
+# ---------------------------------------------------------------------------
+
+def test_m1_the_default_role_is_witness_with_five_kinds():
+    p = np_.plan(addr())
+    assert p.role == "witness" and p == np_.plan(addr(), role="witness")
+    assert [k for k, _ in p.targets] == ["ks", "db", "cf", "reg", "mbx"] and len(p.claims) == 5
+
+
+def test_m1_a_mailbox_plan_is_exactly_ks_db_cf_mbx_with_four_claims():
+    a = addr(head_dir="/srv/m", name="post", base="east", alias="box", tcp_port=None)
+    p = np_.plan(a, role="mailbox")
+    assert p.role == "mailbox"
+    assert p.targets == (
+        ("ks", "/srv/m/keri/ks/east/post"),
+        ("db", "/srv/m/keri/db/east/post"),
+        ("cf", "/srv/m/keri/cf/east/post.json"),
+        ("mbx", "/srv/m/keri/mbx/east/box"),
+    )
+    targets = dict(p.targets)
+    assert len(p.claims) == 4 and {c.kind for c in p.claims} == {"ks", "db", "cf", "mbx"}
+    assert all(c.mode is AccessMode.WRITE and c.path == targets[c.kind] and c.identity == lock_identity(path=c.path)
+               for c in p.claims)
+    keys = [c.identity.encode("ascii") for c in p.claims]
+    assert keys == sorted(keys)
+    # the four claims and paths are the witness plan's own, minus reg: same identity and order
+    w = np_.plan(addr(head_dir="/srv/m", name="post", base="east", alias="box", tcp_port=None))
+    assert tuple(c for c in w.claims if c.kind != "reg") == p.claims
+    assert run_and_lock(p) == run_and_lock(w)
+    assert not any("/keri/reg/" in path for _, path in p.targets)
+
+
+def run_and_lock(p):
+    return p.run_dir, p.node_lock
+
+
+def test_m1_a_mailbox_plan_requires_tcp_disabled():
+    with pytest.raises(ValueError) as ex:
+        np_.plan(addr(tcp_port=5632), role="mailbox")
+    assert SENTINEL not in str(ex.value)
+
+
+@pytest.mark.parametrize("role, exc", [("watcher", ValueError), ("Mailbox", ValueError), ("", ValueError),
+                                       (None, TypeError), (b"mailbox", TypeError), (1, TypeError)])
+def test_m1_only_the_two_table_roles_plan(role, exc):
+    with pytest.raises(exc):
+        np_.plan(addr(tcp_port=None), role=role)
+
+
+def test_m1_a_str_subclass_role_is_not_native():
+    class S(str):
+        pass
+    with pytest.raises(TypeError):
+        np_.plan(addr(tcp_port=None), role=S("mailbox"))
+
+
+def test_m1_the_role_is_checked_before_any_target_is_built(monkeypatch):
+    calls = []
+    monkeypatch.setattr(np_, "_targets", lambda *pa: calls.append(1))
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=None), role="observer")
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=5632), role="mailbox")
+    assert calls == []
+
+
+def test_m1_role_is_keyword_only_and_the_role_table_is_closed():
+    with pytest.raises(TypeError):
+        np_.plan(addr(), "witness")
+    assert dict(np_._ROLE_KINDS) == {"witness": ("ks", "db", "cf", "reg", "mbx"),
+                                     "mailbox": ("ks", "db", "cf", "mbx")}
+    with pytest.raises(TypeError):
+        np_._ROLE_KINDS["observer"] = ("ks",)
+
+
+def test_m1_the_plan_role_is_immutable():
+    p = np_.plan(addr(tcp_port=None), role="mailbox")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        p.role = "witness"

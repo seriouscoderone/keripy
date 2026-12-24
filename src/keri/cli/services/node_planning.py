@@ -40,6 +40,13 @@ _LAYOUT = (
     ("reg", ("keri", "reg"), "alias", ""),
     ("mbx", ("keri", "mbx"), "alias", ""),
 )
+# Closed role table (W-97 P7-M1 S.1): role token -> the kinds it owns, in
+# target-table order. A mailbox owns no Reger and runs no TCP listener.
+_ROLE_KINDS = (
+    ("witness", ("ks", "db", "cf", "reg", "mbx")),
+    ("mailbox", ("ks", "db", "cf", "mbx")),
+)
+_NO_TCP_ROLES = frozenset({"mailbox"})
 _RUN_DIR = "run"
 _NODE_LOCK = "node.lock"
 
@@ -115,14 +122,16 @@ class NodeAddress:
 
 @dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class NodePlan:
-    """Lexical plan for one validated address: the five (kind, path) targets
-    in table order, R/run, the rank-zero R/run/node.lock string and five
-    rank-one WRITE claims in ascending identity-byte order."""
+    """Lexical plan for one validated address and role: the role's (kind,
+    path) targets in table order (five for witness, four for mailbox), R/run,
+    the rank-zero R/run/node.lock string and one rank-one WRITE claim per
+    target in ascending identity-byte order."""
     address: NodeAddress
     targets: tuple
     run_dir: str
     node_lock: str
     claims: tuple
+    role: str = "witness"
 
     def __repr__(self):
         return f"NodePlan(<redacted>, targets={len(self.targets)}, claims={len(self.claims)})"
@@ -134,10 +143,28 @@ def _join(*parts):
     return "/".join(p for p in parts if p != "")
 
 
-def _targets(a):
+def _targets(a, kinds):
     leaves = {"name": a.name, "alias": a.alias}
     return tuple((kind, _join(a.head_dir, *tail, a.base, leaves[leaf] + suffix))
-                 for kind, tail, leaf, suffix in _LAYOUT)
+                 for kind, tail, leaf, suffix in _LAYOUT if kind in kinds)
+
+
+def role_kinds(role):
+    """The closed table's kinds for role. TypeError for a non-str role,
+    ValueError for one outside the table."""
+    if type(role) is not str:
+        raise TypeError("role must be a str")
+    kinds = dict(_ROLE_KINDS).get(role)
+    if kinds is None:
+        raise ValueError("role is not a node role")
+    return kinds
+
+
+def _check_role(address, role):
+    kinds = role_kinds(role)
+    if role in _NO_TCP_ROLES and address.tcp_port is not None:
+        raise ValueError("this role runs without TCP")
+    return kinds
 
 
 def _claims(targets):
@@ -150,12 +177,15 @@ def _claims(targets):
     return tuple(sorted(claims, key=lambda c: c.identity.encode("ascii")))
 
 
-def plan(address):
-    """Lexical NodePlan for a validated NodeAddress. Pure: no I/O or effects."""
+def plan(address, *, role="witness"):
+    """Lexical NodePlan for a validated NodeAddress and a role of the closed
+    table, checked (with its address compatibility) before any target is
+    built. Pure: no I/O or effects."""
     if type(address) is not NodeAddress:
         raise TypeError("plan requires a NodeAddress")
     _validate(address)
-    targets = _targets(address)
+    kinds = _check_role(address, role)
+    targets = _targets(address, kinds)
     run_dir = _join(address.head_dir, _RUN_DIR)
     return NodePlan(address=address, targets=targets, run_dir=run_dir,
-                    node_lock=_join(run_dir, _NODE_LOCK), claims=_claims(targets))
+                    node_lock=_join(run_dir, _NODE_LOCK), claims=_claims(targets), role=role)

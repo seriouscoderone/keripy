@@ -45,7 +45,7 @@ from ...app.storing import Mailboxer
 from ...db.basing import Baser
 from ...vdr.eventing import Reger
 from .locking import lock_identity
-from .node_planning import NodeAddress, NodePlan
+from .node_planning import NodeAddress, NodePlan, plan as _plan, role_kinds
 from .storage import canonical_path
 from .types import AccessMode
 
@@ -88,19 +88,24 @@ class _CallbackContract(Exception):
 
 
 def _check_plan(plan):
-    """Validate the plan against the library before any I/O. Returns
-    (head, base, leaves, targets, rels) where rels maps kind to the target's
-    components below the head. Raises ValueError with a fixed message."""
+    """Validate the plan against the library before any I/O. The role's
+    closed kinds select the targets (W-97 P7-M1 S.1); a plan must equal the
+    one recomputed for its own role. Returns (head, base, leaves, targets,
+    rels, kinds) where rels maps kind to the target's components below the
+    head. Raises ValueError (TypeError for a non-str role) with a fixed message."""
     a = plan.address
     head, base = a.head_dir, a.base
+    kinds = role_kinds(plan.role)
     targets = plan.targets
-    if (type(targets) is not tuple or len(targets) != len(KINDS)
+    if (type(targets) is not tuple or len(targets) != len(kinds)
             or any(type(t) is not tuple or len(t) != 2 for t in targets)
-            or tuple(kind for kind, _ in targets) != KINDS):
-        raise ValueError("plan targets are not the five planned kinds in order")
+            or tuple(kind for kind, _ in targets) != kinds):
+        raise ValueError("plan targets are not the role's planned kinds in order")
     paths = dict(targets)
     leaves = {"name": a.name, "alias": a.alias}
     for kind, (klas, leaf, _, _) in _STORES.items():
+        if kind not in kinds:
+            continue
         if paths[kind] != klas.exactPath(head, base, leaves[leaf]):    # ValueError for ~ or unsafe parts
             raise ValueError("plan target differs from the library exact path")
     cf = os.path.join(head, Configer.TailDirPath, base, a.name + ".json")
@@ -115,18 +120,20 @@ def _check_plan(plan):
             raise ValueError("plan target has an unsafe component")
         rels[kind] = tuple(parts)
     claims = plan.claims
-    if type(claims) is not tuple or len(claims) != len(KINDS):
-        raise ValueError("plan claims are not five")
+    if type(claims) is not tuple or len(claims) != len(kinds):
+        raise ValueError("plan claims are not one per target")
     for claim in claims:
         if (claim.mode is not AccessMode.WRITE or paths.get(claim.kind) != claim.path
                 or claim.identity != lock_identity(path=claim.path)):
             raise ValueError("plan claim differs from its target")
     keys = [c.identity.encode("ascii") for c in claims]
-    if keys != sorted(keys) or len(set(keys)) != len(keys) or {c.kind for c in claims} != set(KINDS):
-        raise ValueError("plan claims are not five distinct identities in ASCII order")
+    if keys != sorted(keys) or len(set(keys)) != len(keys) or {c.kind for c in claims} != set(kinds):
+        raise ValueError("plan claims are not distinct identities in ASCII order")
     if plan.run_dir != head + "/run" or plan.node_lock != head + "/run/node.lock":
         raise ValueError("plan run directory or node lock differs")
-    return head, base, leaves, targets, rels
+    if plan != _plan(a, role=plan.role):                      # also the role's address compatibility
+        raise ValueError("plan differs from the plan for its role")
+    return head, base, leaves, targets, rels, kinds
 
 
 # ---------------------------------------------------------------- the walk
@@ -176,9 +183,10 @@ class _Survey:
     """One walk from / with retained no-follow directory descriptors. Records
     the identity of every component; all descriptors close in finally."""
 
-    def __init__(self, head, rels):
+    def __init__(self, head, rels, kinds):
         self.head = head
         self.rels = rels
+        self.kinds = kinds          # the policy-selected kinds only: nothing else is ever stat'ed
 
     def run(self, cf_hook=None):
         snap = {}
@@ -206,7 +214,7 @@ class _Survey:
             head_fd = parent
             self._enter(head_fd, "run", "private", fds, snap, self.head + "/run")
             opened = {(): head_fd}
-            for kind in KINDS:
+            for kind in self.kinds:
                 rel = self.rels[kind]
                 parent = head_fd
                 for j in range(len(rel) - 1):
@@ -392,7 +400,7 @@ class _Inspection:
     """Per-invocation inspection. Owns no cleanup stack and cannot be reused:
     each kind opens once, in plan order, and the first refusal ends it."""
 
-    __slots__ = ("_head", "_base", "_leaves", "_targets", "_survey", "_snap",
+    __slots__ = ("_head", "_base", "_leaves", "_targets", "_kinds", "_survey", "_snap",
                  "_register", "_refuse", "_next", "_baser", "_finished",
                  "_admitted", "_probes", "_cf", "_cf_read", "_closed", "_writable", "_stores")
 
@@ -400,8 +408,9 @@ class _Inspection:
     _GLOBALS = ("aeid", "pidx", "algo", "salt", "tier")  # Manager globals that must already be stored
     _SIGNER = "__signatory__"                            # the hidden Signator's key in db.hbys
 
-    def __init__(self, head, base, leaves, targets, survey, snap, register, refuse):
+    def __init__(self, head, base, leaves, targets, kinds, survey, snap, register, refuse):
         self._head, self._base, self._leaves, self._targets = head, base, leaves, targets
+        self._kinds = kinds          # the plan role's kinds, in target order
         self._survey, self._snap = survey, snap
         self._register, self._refuse = register, refuse
         self._next = 0
@@ -447,7 +456,7 @@ class _Inspection:
     def open_one(self, kind):
         if self._finished:
             raise _CallbackContract("inspection is finished")
-        if self._next >= len(KINDS) or kind != KINDS[self._next]:
+        if self._next >= len(self._kinds) or kind != self._kinds[self._next]:
             self._finished = True
             raise _CallbackContract("open_one out of plan order")
         self._next += 1
@@ -460,7 +469,7 @@ class _Inspection:
             self._finished = True                # a refusal or an unexpected error ends the inspection
             self._baser = None
             raise
-        if self._next == len(KINDS):
+        if self._next == len(self._kinds):
             self._finished = True
             self._admitted = True
             self._baser = None
@@ -545,7 +554,7 @@ class _Inspection:
         self._continuous()
         if not self._cf_read:
             raise _CallbackContract("configuration not read")
-        for kind in reversed(tuple(_STORES)):
+        for kind in reversed(self._store_kinds()):
             self._probes[kind][1]()
         self._closed = True
 
@@ -557,7 +566,7 @@ class _Inspection:
         self._continuous(closed=True)
         self._writable = True
         stores = {}
-        for kind in _STORES:
+        for kind in self._store_kinds():
             klas, leaf, _handle, _returns_true = _STORES[kind]
             path = dict(self._targets)[kind]
             kwa = dict(name=self._leaves[leaf], base=self._base, headDirPath=self._head, temp=False, reopen=False)
@@ -583,6 +592,10 @@ class _Inspection:
             stores[kind] = store
         self._stores = stores
         return dict(stores)
+
+    def _store_kinds(self):
+        """The selected LMDB stores, in store-table order."""
+        return tuple(kind for kind in _STORES if kind in self._kinds)
 
     @staticmethod
     def _h1(path):
@@ -688,8 +701,8 @@ def preflight(plan, *, register, refuse):
         raise TypeError("preflight requires a NodePlan")
     if not callable(register) or not callable(refuse):
         raise TypeError("register and refuse must be callable")
-    head, base, leaves, targets, rels = _check_plan(plan)
-    survey = _Survey(head, rels)
+    head, base, leaves, targets, rels, kinds = _check_plan(plan)
+    survey = _Survey(head, rels, kinds)
     refusal = None
     try:
         snap = survey.run()
@@ -701,4 +714,4 @@ def preflight(plan, *, register, refuse):
     if refusal is not None:
         refuse(*refusal)
         raise _CallbackContract("refuse returned")
-    return _Inspection(head, base, leaves, targets, survey, snap, register, refuse)
+    return _Inspection(head, base, leaves, targets, kinds, survey, snap, register, refuse)
