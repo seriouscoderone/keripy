@@ -442,6 +442,14 @@ T1_CASES = {
     # an absent path under this run's scratch work directory
     ("node", "run"): (lambda ks: ("node", "run", "--head-dir", os.path.join(ks.work, "w88-t1-head"), "--alias",
                                   ALIAS, "--expected-aid", ks.aid), 8),
+    # Wave D Join (W-92): node start refuses for missing consent before any input, process or effect;
+    # status of a verified empty private run directory is the success "absent"; stop there finds no
+    # running node (missing_resource/3, W-90/Q2) and creates nothing
+    ("node", "start"): (lambda ks: ("node", "start", "--head-dir", os.path.join(ks.work, "w92-t1-head"), "--alias",
+                                    ALIAS, "--expected-aid", ks.aid), 8),
+    ("node", "status"): (lambda ks: ("node", "status", "--head-dir", empty_run(ks)), 0),
+    ("node", "stop"): (lambda ks: ("node", "stop", "--head-dir", empty_run(ks), "--yes", "--generation",
+                                   "0123456789abcdef" * 2), 3),
     ("notifications", "list"): (lambda ks: ("notifications", "list", *K, "--alias", ALIAS), 0),
     ("notifications", "mark"): (lambda ks: ("notifications", "mark", *K, "--alias", ALIAS, "--all", "--dry-run"),
                                 10),
@@ -484,6 +492,55 @@ APPROVALS = {
     ("vc", "schema", "import_"): (lambda ks: ("vc", "schema", "import_", *K, "--schema", "schema.json"), 5,
                                   "STALE_CONFIRMATION"),
 }
+
+
+_PRIVATE_HEADS = []
+
+
+def _private_parent():
+    """The per-user temporary directory whose every ancestor is root- or
+    user-owned and not group/other-writable (the node safe walk refuses a
+    head below a world-writable /tmp), as the Wave C sandbox uses."""
+    import stat
+    candidates = []
+    if sys.platform == "darwin":
+        out = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True)
+        candidates.append(out.stdout.strip())
+    candidates.append(os.environ.get("XDG_RUNTIME_DIR", ""))
+    for candidate in filter(None, candidates):
+        real, current, ok = os.path.realpath(candidate), "/", True
+        for part in real.strip("/").split("/"):
+            current = os.path.join(current, part)
+            st = os.lstat(current)
+            ok = ok and stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()) \
+                and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if ok:
+            return real
+    pytest.fail("no canonical private parent outside world-writable temp ancestors is available")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _remove_private_heads():
+    import shutil
+    yield
+    while _PRIVATE_HEADS:
+        path = _PRIVATE_HEADS.pop()
+        shutil.rmtree(path)
+        assert not os.path.lexists(path)
+
+
+def empty_run(ks):
+    """A private head with an empty private run directory under a canonical
+    private parent: verified absence for kli node status and stop (W-92).
+    Nothing under it belongs to any installation; removed with the module."""
+    import tempfile
+    head = getattr(ks, "w92_head", None)
+    if head is None:
+        head = tempfile.mkdtemp(prefix="kli-w92-t1-", dir=_private_parent())
+        _PRIVATE_HEADS.append(head)
+        os.mkdir(os.path.join(head, "run"), 0o700)
+        ks.w92_head = head
+    return head
 
 
 def prepare(ks, path):
@@ -954,10 +1011,10 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
             cases.append((path, field, omit(path, flags, [field]), flags[field][0]))
         if len(required) > 1:
             several.append((path, "+".join(required), omit(path, flags, required), flags[required[0]][0]))
-    assert len(cases) == 18 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
+    assert len(cases) == 22 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
     assert [(p, f, flag) for p, f, _, flag in several] == [
-        (("contacts", "replace"), "alias+prefix", "--alias"), (("sign",), "alias+text", "--alias"),
-        (("verify",), "prefix+text+signature", "--prefix")]
+        (("contacts", "replace"), "alias+prefix", "--alias"), (("node", "stop"), "head_dir+generation", "--head-dir"),
+        (("sign",), "alias+text", "--alias"), (("verify",), "prefix+text+signature", "--prefix")]
     cases += several
     poison = os.path.join(ks.work, "prompted")
     before, leases = ks.snapshot(), ks.leases()
@@ -1043,12 +1100,14 @@ def test_t8_library_modules_never_import_keri_cli():
     assert offenders == []
 
 
-def test_t8_held_commands_stay_legacy_and_node_run_is_the_only_node_command(ks):
+def test_t8_held_commands_stay_legacy_and_the_node_commands_are_run_start_status_stop(ks):
     caps = capabilities(ks)
     status = {tuple(c["path"]): c["status"] for c in caps["commands"]}
     for held in (("witness", "start"), ("witness", "demo"), ("multisig", "demo")):
         assert status[held] == "legacy"
-    assert sorted(p for p in status if p[0] == "node") == [("node", "run")] and status[("node", "run")] == "upgraded"
+    node = sorted(p for p in status if p[0] == "node")                  # Wave D Join (W-92)
+    assert node == [("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")]
+    assert {status[p] for p in node} == {"upgraded"}
     res = ks.run("--output", "json", "--head-dir", ks.primary, "version")
     assert res.rc == 2 and res.envelope()["error"]["category"] == "usage"
 

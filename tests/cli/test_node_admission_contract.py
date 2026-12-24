@@ -85,7 +85,8 @@ KINDS = ("ks", "db", "cf", "reg", "mbx")
 STORE_KINDS = ("ks", "db", "reg", "mbx")
 CLASSES = {"ks": Keeper, "db": Baser, "reg": Reger, "mbx": Mailboxer}
 SENTINEL = "zzJoinSentinelW79"
-PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"  # Wave C Join: W-87 fa08d341 reviewed digest
+PARENT_CATALOG_REVISION = "0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b"  # Wave D Join: W-91 e9567bb2 reviewed digest
+NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
 SRC = pathlib.Path(node_planning.__file__).resolve().parents[3]           # .../src
 
 
@@ -942,12 +943,12 @@ def test_t5_catalog_and_routes_are_unchanged_with_poisoned_node_selectors(monkey
     held = {}
     for d in caps["commands"]:
         flags = {f for p in d["parameters"] for f in p["flags"]}
-        if tuple(d["path"]) != ("node", "run"):                         # Wave C: the only node leaf
+        if tuple(d["path"]) not in NODE_LEAVES:                         # Wave D: the four node leaves
             assert "node" not in d["path"]
             assert not {"--node", "--head-dir", "--no-tcp"} & flags
         if {"--http", "--tcp"} & flags:
             held[tuple(d["path"])] = d["status"]
-    assert held == {("witness", "start"): "legacy", ("node", "run"): "upgraded"}
+    assert held == {("witness", "start"): "legacy", ("node", "run"): "upgraded", ("node", "start"): "upgraded"}
 
 
 def test_t5_cli_entry_points_never_load_the_b2_modules():
@@ -1016,6 +1017,9 @@ def test_t7_exact_production_import_edges_after_the_merge():
         "keri/cli/services/node_admission.py": {"node_planning"},
         "keri/cli/common/node_options.py": {"node_addressing", "node_planning"},
         "keri/cli/services/node_runtime.py": {"node_admission", "node_coordination"},
+        # Wave D Join (W-92): this scanner's targets omit node_runtime, so the
+        # daemon's lazy node_runtime import is pinned only by the planning map
+        "keri/cli/services/node_daemon.py": {"node_coordination", "node_planning"},
     }
 
 

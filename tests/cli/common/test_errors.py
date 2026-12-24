@@ -416,3 +416,33 @@ def test_shared_callers_with_their_own_texts_keep_them():
     assert node_options.confirmation_required().message == "running a node needs explicit consent"
     assert dryrun.stale_confirmation().message == err.public_message("STALE_CONFIRMATION")
     assert secrets._error("SECRET_MALFORMED", err.Category.USAGE).message == secrets._MESSAGES["SECRET_MALFORMED"]
+
+
+# ---------------------------------------------------------------------------
+# W-92 (W-90/Q2, architect #4284/#4285, supervisor #4287): the stop target a
+# detached node service proves missing has its own fixed text
+# ---------------------------------------------------------------------------
+
+NOT_RUNNING = "no running node was found for this installation"
+
+
+def test_node_not_running_has_its_fixed_template():
+    text = err.public_message("NODE_NOT_RUNNING")
+    assert text == NOT_RUNNING != err.public_message("INTERNAL_ERROR")
+    assert text.isascii() and text == text.strip() and text[0].islower() and not text.endswith(".")
+    assert not any(c in text for c in "{}%<>") and "\n" not in text
+    assert not [claim for claim in CLAIMS if claim in text.lower()], text
+
+
+def test_a_stop_with_no_running_node_finalizes_to_missing_resource_3_with_that_text():
+    from keri.cli.services import node_daemon
+    kind, code = node_daemon._NOT_RUNNING
+    assert (kind, code) == ("missing_resource", "NODE_NOT_RUNNING")
+    obs = svc.Observation(local="unchanged", network="not-started", cleanup="complete", stage="bootstrap",
+                          aid=None, sn=None, said=None)
+    outcome = svc.ServiceOutcome(value=None, failure=svc.ServiceFailure(kind=kind, code=code, public_details={}),
+                                 observation=obs)
+    data, warnings, error = err.finalize_outcome(outcome)
+    assert data is None and warnings == ()
+    assert (error.code, error.message, error.exit_code) == ("NODE_NOT_RUNNING", NOT_RUNNING, 3)
+    assert error.category == err.KIND_TO_CATEGORY["missing_resource"] and error.observation == obs

@@ -48,7 +48,8 @@ SENTINEL = "zzJoinSentinelW75"
 
 # Public catalog revision at the common parent 14ab4735 (and at the W-74 and
 # W-73 parents): Step (b) adds no command, flag, route or schema URN.
-PARENT_CATALOG_REVISION = "b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f"  # Wave C Join: W-87 fa08d341 reviewed digest
+PARENT_CATALOG_REVISION = "0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b"  # Wave D Join: W-91 e9567bb2 reviewed digest
+NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
 
 
 # ---------------------------------------------------------------------------
@@ -528,13 +529,17 @@ def test_t5_catalog_revision_flags_and_routes_are_unchanged_with_poisoned_select
     for d in caps["commands"]:
         flags = {f for p in d["parameters"] for f in p["flags"]}
         env = {e for p in d["parameters"] for e in p["env"]}
-        if tuple(d["path"]) != ("node", "run"):                         # Wave C: the only node leaf
+        if tuple(d["path"]) not in NODE_LEAVES:                         # Wave D: the four node leaves
             assert "node" not in d["path"], d["path"]
             assert not {"--node", "--head-dir", "--no-tcp"} & flags, d["path"]
             assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
+        elif tuple(d["path"]) in {("node", "status"), ("node", "stop")}:  # an explicit head only (D2)
+            assert {"--node", "--head-dir", "--no-tcp", "--http", "--tcp"} & flags == {"--head-dir"}, d["path"]
+            assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
         if {"--http", "--tcp"} & flags:
             seen_flags[tuple(d["path"])] = d["status"]
-    assert seen_flags == {("witness", "start"): "legacy", ("node", "run"): "upgraded"}   # witness start still held
+    assert seen_flags == {("witness", "start"): "legacy", ("node", "run"): "upgraded",
+                          ("node", "start"): "upgraded"}                 # witness start still held
 
 
 def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import_each_other():
@@ -542,7 +547,10 @@ def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import
     Join edges (W-88; W-87 #4070, W-86): the b2 services import only
     node_planning and not each other; node_options is the one adapter-side
     importer of the parts; node_runtime alone imports both b2 services and the
-    witness driver; only the node run adapter imports node_runtime."""
+    witness driver; only the node run adapter imports node_runtime. Wave D
+    Join (W-92): node_daemon imports node_planning and node_coordination, and
+    node_runtime lazily for the start screen; the start, status and stop
+    adapters reach node_daemon lazily, which this scan does not target."""
     src = pathlib.Path(np_.__file__).resolve().parents[3]          # .../src
     parts = ("node_addressing", "node_planning", "node_coordination", "node_admission", "node_runtime",
              "node_witness")
@@ -564,6 +572,7 @@ def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import
         "keri/cli/common/node_options.py": {"node_addressing", "node_planning"},
         "keri/cli/services/node_runtime.py": {"node_admission", "node_coordination", "node_witness"},
         "keri/cli/commands/node/run.py": {"node_runtime"},
+        "keri/cli/services/node_daemon.py": {"node_coordination", "node_planning", "node_runtime"},
     }, importers
 
 

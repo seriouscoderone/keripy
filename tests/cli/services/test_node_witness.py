@@ -122,10 +122,9 @@ def _provision(root, *, transferable=False, pending=False, remote=False):
     rpre = None
     if remote:                                   # an unrelated remote KEL, accepted into db.kels and db.states
         with habbing.openHby(name="w86-remote", temp=True) as other:
-            for i in range(64):                  # its prefix sorts after the witness's in db key order
-                them = other.makeHab(name=f"them{i}", transferable=False)
-                if them.pre > hab.pre:
-                    break
+            # transferable, so its D/E prefix always sorts after the nontransferable
+            # B witness in db key order (W-92/Q2, architect #4364): no search
+            them = other.makeHab(name="them", transferable=True)
             assert them.pre > hab.pre
             rpre = them.pre
             hab.psr.parse(ims=bytearray(them.replay()))

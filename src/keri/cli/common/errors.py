@@ -113,6 +113,7 @@ _MESSAGES = {
     "LOCK_UNSAFE": "a lock file or lock directory is not safely owned and protected",
     "KEYSTORE_NOT_FOUND": "a required keystore or store does not exist",
     "INPUT_REQUIRED": "a required input is missing",
+    "NODE_NOT_RUNNING": "no running node was found for this installation",
 }
 
 _SUGGESTIONS = {
