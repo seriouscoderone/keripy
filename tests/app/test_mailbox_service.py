@@ -779,6 +779,11 @@ class Clock:
     def __init__(self):
         self.utc = time.time_ns() // 1000
         self.mono = 1000.0
+        self.ticks = []          # per-tick hooks, as the transport calls them
+
+    def tick(self):
+        for hook in self.ticks:
+            hook()
 
     def now(self):
         return self.utc
@@ -841,6 +846,8 @@ def expectedPayload(child):
 def drain(reply, clock=None, ticks=8):
     out = []
     for _ in range(ticks):
+        if clock is not None:
+            clock.tick()
         try:
             out.append(bytes(next(reply.body)))
         except StopIteration:
@@ -859,6 +866,7 @@ class Served:
         self.codes = []
         self.svc = MailboxService(hby=world.hby, hab=world.hab, mbx=world.mbx, diagnostic=self.codes.append,
                                   clock=self.clock.now, monotonic=self.clock.monotonic)
+        self.clock.ticks.append(self.svc.beginTick)
 
     def post(self, msg, **kw):
         return self.svc.handle(method="POST", path="/", **request(self.world, msg, **kw))
@@ -1733,3 +1741,40 @@ def test_r4_process_control_from_a_stream_read_is_never_contained(served, monkey
     monkeypatch.setattr(w.mbx, "readDelivery", interrupted)
     with pytest.raises(KeyboardInterrupt):
         next(reply.body)
+
+
+
+# --- SSE: at most 4 events per tick across all streams, rotated fairly ------------------------
+
+def test_sse_emits_at_most_four_events_per_tick_and_rotates_streams(served):
+    w, clock, svc = served.world, served.clock, served.svc
+    svc.StreamsPerRecipient = 8                       # room for more streams than the tick budget
+    for n in range(8):
+        clock.advance(0.001)
+        assert served.post(fwdMsg(w, child=childMsg(w, url=f"http://127.0.0.1:{n + 30}/"),
+                                  stamp=_stamp(clock.now()))).status == 204
+    streams = []
+    for _ in range(6):
+        clock.advance(0.001)
+        reply = served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now())))
+        assert reply.status == 200
+        streams.append(reply.body)
+    clock.tick()
+    assert [next(s) for s in streams] == [b"retry: 5000\n\n"] * 6    # opening frames are not events
+    got = [0] * 6
+    for _ in range(3):
+        clock.tick()
+        emitted = [bool(next(s)) for s in streams]
+        assert sum(emitted) <= 4
+        got = [g + e for g, e in zip(got, emitted)]
+    assert sum(got) == 12 and all(g >= 1 for g in got)           # every stream is served within 3 ticks
+
+
+def test_the_transport_drives_the_service_tick(wire):
+    servant, svc = wire.servant, wire.doers[1].service
+    assert servant.onTick == svc.beginTick
+    calls = []
+    servant.onTick = lambda: calls.append(1)
+    for _ in range(3):
+        wire.doist.recur()
+    assert len(calls) == 3

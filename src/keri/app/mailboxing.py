@@ -615,6 +615,7 @@ class MailboxService:
     Retry = 5000               # milliseconds
     StreamsTotal = 16
     StreamsPerRecipient = 2
+    EventsPerTick = 4
     TopicsMax = len(Topics)
 
     def __init__(self, *, hby, hab, mbx, diagnostic, clock=None, monotonic=None):
@@ -632,6 +633,9 @@ class MailboxService:
         self.latched = readMailboxDeny(binding=self.binding)
         self.forwards = ForwardHandler(hby=hby, mbx=None)
         self.streams = set()
+        self.opened = 0            # stream sequence for fair rotation
+        self.rotation = 0
+        self.tickEvents = 0
         self.fault = None
 
     # --- policy -------------------------------------------------------------------
@@ -685,6 +689,24 @@ class MailboxService:
         except (_Refusal, MailboxPolicyError):
             return False
         return True
+
+    def beginTick(self):
+        """Called by the transport once per server tick: renews the global
+        event budget and advances the fair stream rotation."""
+        self.tickEvents = 0
+        self.rotation += 1
+
+    def mayEmit(self, stream):
+        """True while the tick budget lasts and stream is inside this tick's
+        rotation window of EventsPerTick streams."""
+        if self.tickEvents >= self.EventsPerTick:
+            return False
+        n = len(self.streams)
+        if n <= self.EventsPerTick:
+            return True
+        ordered = sorted(self.streams, key=lambda s: s.seq)
+        offset = (self.rotation * self.EventsPerTick) % n
+        return (ordered.index(stream) - offset) % n < self.EventsPerTick
 
     def check(self):
         """Maintenance recheck, at least every 250 ms of scheduled service:
@@ -933,6 +955,8 @@ class _Stream:
         self.start = service.monotonic()
         self.opened = False
         self.ended = False
+        service.opened += 1
+        self.seq = service.opened
 
     def __iter__(self):
         return self
@@ -947,6 +971,8 @@ class _Stream:
         if not self.opened:
             self.opened = True
             return f"retry: {svc.Retry}\n\n".encode("ascii")
+        if not svc.mayEmit(self):
+            return b""
         n = len(self.order)
         for i in range(n):
             topic = self.order[(self.turn + i) % n]
@@ -968,6 +994,7 @@ class _Stream:
                 continue
             self.turn = (self.turn + i + 1) % n
             self.offsets[topic] = on + 1
+            svc.tickEvents += 1
             return (f"id: {on}\nevent: {topic}\nretry: {svc.Retry}\ndata: ".encode("ascii") + msg + b"\n\n")
         return b""
 

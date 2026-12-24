@@ -470,6 +470,7 @@ def setupMailbox(*, hby, hab, mbx, httpHost, httpPort, owner, diagnostic):
     app = mailboxApp(service, errorHandler=_witnessHttpError(diagnostic, code="mailbox.http.unhandled"))
     httpDoer = _ownedHttp(host=httpHost, port=httpPort, app=app, owner=owner, diagnostic=diagnostic,
                           mailbox=True)
+    httpDoer.server.servant.onTick = service.beginTick
     return [httpDoer, MailboxMaintenanceDoer(service=service)]
 
 
@@ -1043,6 +1044,7 @@ class _M1Servant(_TrackingServer):
         self.reps = dict()
         self.turn = 0
         self.releasedLastTick = 0
+        self.onTick = None   # the service's per-tick hook, set by setupMailbox
 
     def serviceAccepts(self):
         """Accept at most four per tick; close any beyond 32 clients."""
@@ -1069,6 +1071,8 @@ class _M1Servant(_TrackingServer):
             close()
 
     def serviceReceivesAllIx(self):
+        if self.onTick is not None:
+            self.onTick()
         now = self.monotonic()
         cas = list(self.ixes)
         released = 0
