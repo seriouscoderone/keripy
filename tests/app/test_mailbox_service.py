@@ -1678,3 +1678,58 @@ def test_s4_a_connection_receives_at_most_49152_bytes(wire):
     c.sendall(get)
     resp = wire.read(c, until=b"<EOF>")
     assert _status(resp) == 413 and resp.endswith(b"<EOF>")
+
+
+# --- R4: a failing stream read latches, once, without reaching HIO's logger ----------------
+
+def test_r4_a_failing_stream_read_ends_that_stream_once(served, monkeypatch):
+    w, clock = served.world, served.clock
+    assert served.post(fwdMsg(w)).status == 204
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    other = served.post(qryMsg(w, "B", {"/receipt": 0}))
+    assert next(reply.body) == b"retry: 5000\n\n" and next(other.body) == b"retry: 5000\n\n"
+    calls = []
+
+    def broken(*, topic, on):
+        calls.append(topic)
+        raise RuntimeError("w102 injected read failure")
+
+    real = w.mbx.readDelivery
+    monkeypatch.setattr(w.mbx, "readDelivery", broken)
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    assert len(calls) == 1 and served.codes == ["mailbox.stream.failed"]
+    assert served.svc.fault is None and svcStreams(served) == 1
+    monkeypatch.setattr(w.mbx, "readDelivery", real)
+    assert next(other.body) == b""
+
+
+def test_r4_an_integrity_failure_in_a_stream_faults_the_service(served, monkeypatch):
+    w = served.world
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    next(reply.body)
+
+    def broken(*, topic, on):
+        raise storing.DeliveryIntegrityError("dangling delivery index")
+
+    monkeypatch.setattr(w.mbx, "readDelivery", broken)
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    assert served.svc.fault is not None and served.codes == ["mailbox.policy.fault"]
+    with pytest.raises(MailboxPolicyError):
+        served.svc.check()
+
+
+def test_r4_process_control_from_a_stream_read_is_never_contained(served, monkeypatch):
+    w = served.world
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    next(reply.body)
+
+    def interrupted(*, topic, on):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(w.mbx, "readDelivery", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        next(reply.body)

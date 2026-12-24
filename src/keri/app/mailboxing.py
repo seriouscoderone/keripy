@@ -951,7 +951,19 @@ class _Stream:
         for i in range(n):
             topic = self.order[(self.turn + i) % n]
             on = self.offsets[topic]
-            msg = svc.mbx.readDelivery(topic=self.recipient + topic, on=on)
+            try:
+                msg = svc.mbx.readDelivery(topic=self.recipient + topic, on=on)
+            except DeliveryIntegrityError:      # R9: integrity uncertainty ends the graph
+                svc._faulted()
+                self.close()
+                raise StopIteration from None
+            except Exception:                   # R4: latch, one fixed code, never HIO's logger
+                self.close()
+                try:
+                    svc.diagnostic("mailbox.stream.failed")
+                except Exception:
+                    pass
+                raise StopIteration from None
             if msg is None:
                 continue
             self.turn = (self.turn + i + 1) % n
