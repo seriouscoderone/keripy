@@ -752,3 +752,607 @@ def test_s2_a_non_loopback_http_location_is_refused(tmp_path, url):
             w.provision()
     finally:
         w.close()
+
+
+# =============================================================================
+# S3: the request plane (authentication, freshness, forward, read, discovery)
+# =============================================================================
+
+import datetime
+import time
+
+from keri.core import SerderKERI, eventing as _eventing
+from keri.kering import Kinds, Version, Vrsn_1_0
+from keri.app.forwarding import introduce, serializeParsedSubstream
+from keri.app.mailboxing import MailboxService, Reply
+
+CESR = "application/cesr"
+
+
+def _stamp(us):
+    return datetime.datetime.fromtimestamp(us / 1e6, tz=datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+class Clock:
+    """Injected UTC microseconds and monotonic seconds."""
+
+    def __init__(self):
+        self.utc = time.time_ns() // 1000
+        self.mono = 1000.0
+
+    def now(self):
+        return self.utc
+
+    def monotonic(self):
+        return self.mono
+
+    def advance(self, seconds):
+        self.utc += int(seconds * 1e6)
+        self.mono += seconds
+
+
+def split(msg):
+    """Body and attachments as HTTPMessenger sends them."""
+    msg = bytes(msg)
+    serder = SerderKERI(raw=msg)
+    return serder.raw, msg[serder.size:]
+
+
+def request(world, msg, *, dest=None, ctype=CESR, extra=(), drop=(), body=None, atc=None):
+    raw, attach = split(msg)
+    body = raw if body is None else body
+    attach = attach if atc is None else atc
+    headers = [("Content-Type", ctype), ("Content-Length", str(len(body))),
+               ("CESR-ATTACHMENT", attach.decode()), ("CESR-DESTINATION", world.M if dest is None else dest)]
+    headers = [h for h in headers if h[0] not in drop] + list(extra)
+    return dict(headers=headers, body=body)
+
+
+def qryMsg(world, tag, topics, *, pre=None, src=None, stamp=None, kind=Kinds.json, route="mbx", version=Version):
+    hab = world.remotes[tag][1]
+    q = dict(pre=pre or hab.pre, topics=topics)
+    return hab.query(pre=pre or hab.pre, src=src or world.M, route=route, query=q, kind=kind, version=version,
+                     stamp=stamp)
+
+
+def childMsg(world, tag="S", url="http://127.0.0.1:9/"):
+    return bytearray(world.remotes[tag][1].makeLocScheme(url=url))
+
+
+def fwdMsg(world, tag="S", recp=None, topic="receipt", *, child=None, stamp=None, evt=None, route="/fwd",
+           nests=None):
+    hab = world.remotes[tag][1]
+    child = childMsg(world) if child is None else child
+    cs = SerderKERI(raw=bytes(child))
+    if nests is None:
+        parsed = Parser(version=Version).parse(ims=bytearray(child), framed=True, processive=False)
+        nests = [serializeParsedSubstream(parsed[0], gvrsn=Version)]
+    fwd = _eventing.exchange(sender=hab.pre, route=route, modifiers=dict(pre=recp or world.A, topic=topic),
+                             attributes=dict(evt=evt or Diger(ser=cs.raw).qb64), stamp=stamp,
+                             version=Version, gvrsn=Version, kind=Kinds.json)
+    return hab.endorse(serder=fwd, last=False, framed=False, gvrsn=Version, nests=nests)
+
+
+def expectedPayload(child):
+    parsed = Parser(version=Version).parse(ims=bytearray(child), framed=True, processive=False)
+    return bytes(serializeParsedSubstream(parsed[0]))
+
+
+def drain(reply, clock=None, ticks=8):
+    out = []
+    for _ in range(ticks):
+        try:
+            out.append(bytes(next(reply.body)))
+        except StopIteration:
+            out.append(None)
+            break
+        if clock is not None:
+            clock.advance(0.25)
+    return out
+
+
+class Served:
+    def __init__(self, world):
+        self.world = world
+        world.provision()
+        self.clock = Clock()
+        self.codes = []
+        self.svc = MailboxService(hby=world.hby, hab=world.hab, mbx=world.mbx, diagnostic=self.codes.append,
+                                  clock=self.clock.now, monotonic=self.clock.monotonic)
+
+    def post(self, msg, **kw):
+        return self.svc.handle(method="POST", path="/", **request(self.world, msg, **kw))
+
+
+@pytest.fixture
+def served(world):
+    return Served(world)
+
+
+def _status(reply):
+    assert isinstance(reply, Reply)
+    return reply.status
+
+
+def _isError(reply, status):
+    assert reply.status == status
+    assert reply.body == b""
+    assert ("Cache-Control", "no-store") in reply.headers
+
+
+def test_s3_service_requires_a_completely_provisioned_matching_root(world):
+    with pytest.raises(MailboxPolicyError):
+        MailboxService(hby=world.hby, hab=world.hab, mbx=world.mbx, diagnostic=lambda c: None)
+    world.provision()
+    other = world.hby.makeHab(name="other", transferable=False)
+    with pytest.raises(MailboxPolicyError):
+        MailboxService(hby=world.hby, hab=other, mbx=world.mbx, diagnostic=lambda c: None)
+
+
+def test_s3_forward_is_stored_durably_then_204(served):
+    w, svc = served.world, served.svc
+    child = childMsg(w)
+    reply = served.post(fwdMsg(w, child=child))
+    assert reply.status == 204 and reply.body == b""
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) == expectedPayload(child)
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=1) is None
+    assert svc.counts.ordinals == {f"{w.A}/receipt": 1}
+
+
+def test_s3_a_replayed_forward_is_409_and_not_stored_twice(served):
+    w = served.world
+    msg = fwdMsg(w)
+    assert served.post(bytearray(msg)).status == 204
+    _isError(served.post(bytearray(msg)), 409)
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=1) is None
+
+
+def test_s3_identical_payloads_at_different_saids_get_separate_ordinals(served):
+    w = served.world
+    child = childMsg(w)
+    assert served.post(fwdMsg(w, child=child)).status == 204
+    served.clock.advance(0.001)
+    assert served.post(fwdMsg(w, child=child, stamp=_stamp(served.clock.now()))).status == 204
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=1) == expectedPayload(child)
+
+
+def test_s3_read_streams_stored_messages_as_sse(served):
+    w, clock = served.world, served.clock
+    child = childMsg(w)
+    assert served.post(fwdMsg(w, child=child)).status == 204
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    assert reply.status == 200
+    assert ("Content-Type", "text/event-stream") in reply.headers
+    assert ("Cache-Control", "no-store") in reply.headers
+    chunks = drain(reply, clock)
+    assert chunks[0] == b"retry: 5000\n\n"
+    event = b"id: 0\nevent: /receipt\nretry: 5000\ndata: " + expectedPayload(child) + b"\n\n"
+    assert event in chunks
+    assert sum(c.count(b"id: ") for c in chunks if c) == 1
+
+
+def test_s3_a_replayed_query_is_409(served):
+    w = served.world
+    msg = qryMsg(w, "A", {"/receipt": 0})
+    assert served.post(bytearray(msg)).status == 200
+    _isError(served.post(bytearray(msg)), 409)
+
+
+def test_s3_stream_emits_one_event_per_tick_and_resumes_from_the_offset(served):
+    w, clock = served.world, served.clock
+    for n in range(3):
+        clock.advance(0.001)
+        assert served.post(fwdMsg(w, child=childMsg(w, url=f"http://127.0.0.1:{n + 10}/"),
+                                  stamp=_stamp(clock.now()))).status == 204
+    reply = served.post(qryMsg(w, "A", {"/receipt": 1, "/replay": 0}))
+    chunks = drain(reply, clock, ticks=6)
+    ids = [c.split(b"\n")[0] for c in chunks if c and c.startswith(b"id: ")]
+    assert ids == [b"id: 1", b"id: 2"]
+    assert all(c is None or c.count(b"id: ") <= 1 for c in chunks)
+
+
+def test_s3_new_deliveries_reach_an_open_stream(served):
+    w, clock = served.world, served.clock
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    assert drain(reply, clock, ticks=2) == [b"retry: 5000\n\n", b""]
+    clock.advance(0.001)
+    assert served.post(fwdMsg(w, stamp=_stamp(clock.now()))).status == 204
+    assert next(reply.body).startswith(b"id: 0\nevent: /receipt\n")
+
+
+def test_s3_stream_ends_after_its_lifetime(served):
+    w, clock = served.world, served.clock
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    next(reply.body)
+    clock.advance(25.01)
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    assert svcStreams(served) == 0
+
+
+def svcStreams(served):
+    return len(served.svc.streams)
+
+
+def test_s3_revocation_closes_an_open_stream_without_further_data(served):
+    w, clock = served.world, served.clock
+    assert served.post(fwdMsg(w)).status == 204
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    assert next(reply.body) == b"retry: 5000\n\n"
+    publishMailboxDeny(root=w.root, epoch=EPOCH1, revoked=[w.A])
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    with pytest.raises(StopIteration):
+        next(reply.body)
+    assert svcStreams(served) == 0
+
+
+def test_s3_revoked_recipients_are_refused_for_reads_and_forwards(served):
+    w = served.world
+    publishMailboxDeny(root=w.root, epoch=EPOCH1, revoked=[w.A])
+    _isError(served.post(qryMsg(w, "A", {"/receipt": 0})), 403)
+    _isError(served.post(fwdMsg(w)), 403)
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) is None
+    assert served.post(fwdMsg(w, recp=w.B)).status == 204
+
+
+def test_s3_a_broken_deny_control_faults_the_service(served):
+    w = served.world
+    os.remove(os.path.join(w.root, "mailbox-deny.json"))
+    _isError(served.post(fwdMsg(w)), 503)
+    assert served.svc.fault is not None
+    with pytest.raises(MailboxPolicyError):
+        served.svc.check()
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) is None
+    assert served.codes == ["mailbox.policy.fault"]
+
+
+def test_s3_stream_caps_per_recipient_and_release(served):
+    w, clock = served.world, served.clock
+    streams = []
+    for _ in range(2):
+        clock.advance(0.001)
+        reply = served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now())))
+        assert reply.status == 200
+        streams.append(reply)
+    clock.advance(0.001)
+    _isError(served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now()))), 429)
+    assert served.post(qryMsg(w, "B", {"/receipt": 0})).status == 200
+    streams[0].body.close()
+    assert svcStreams(served) == 2
+    clock.advance(0.001)
+    assert served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now()))).status == 200
+
+
+# --- transport and framing refusals ----------------------------------------------------
+
+def test_s3_wrong_content_type_is_415(served):
+    _isError(served.post(fwdMsg(served.world), ctype="application/json"), 415)
+
+
+@pytest.mark.parametrize("case", ["no-length", "two-lengths", "bad-length", "short-length", "no-attachment",
+                                  "two-attachments", "two-destinations", "two-types", "transfer-encoding",
+                                  "garbage-body", "said", "leftover", "two-cigars", "v1", "native"])
+def test_s3_malformed_framing_is_400(served, case):
+    w = served.world
+    msg = fwdMsg(w)
+    raw, atc = split(msg)
+    kw = {
+        "no-length": dict(drop=("Content-Length",)),
+        "two-lengths": dict(extra=[("Content-Length", str(len(raw)))]),
+        "bad-length": dict(drop=("Content-Length",), extra=[("Content-Length", "1e3")]),
+        "short-length": dict(drop=("Content-Length",), extra=[("Content-Length", str(len(raw) - 1))]),
+        "no-attachment": dict(drop=("CESR-ATTACHMENT",)),
+        "two-attachments": dict(extra=[("CESR-ATTACHMENT", atc.decode())]),
+        "two-destinations": dict(extra=[("CESR-DESTINATION", w.M)]),
+        "two-types": dict(extra=[("Content-Type", CESR)]),
+        "transfer-encoding": dict(extra=[("Transfer-Encoding", "chunked")]),
+        "garbage-body": dict(body=b'{"v":"nope"}'),
+        "said": dict(body=raw.replace(b'"dt":"2', b'"dt":"1')),
+        "leftover": dict(atc=atc + b"-"),
+        "two-cigars": dict(atc=atc + atc),
+    }
+    if case == "v1":
+        msg = qryMsg(w, "A", {"/receipt": 0}, version=Vrsn_1_0)
+        kw = {}
+    elif case == "native":
+        msg = qryMsg(w, "A", {"/receipt": 0}, kind=Kinds.cesr)
+        kw = {}
+    else:
+        kw = kw[case]
+    _isError(served.post(msg, **kw), 400)
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) is None
+
+
+def test_s3_oversize_body_or_attachment_is_413(served):
+    w = served.world
+    raw, atc = split(fwdMsg(w))
+    _isError(served.post(fwdMsg(w), body=raw + b" " * 16384), 413)
+    _isError(served.post(fwdMsg(w), atc=atc + b"A" * 24576), 413)
+
+
+def test_s3_oversize_child_is_413(served):
+    w = served.world
+    big = childMsg(w, url="http://127.0.0.1:9/" + "a" * 8192)
+    _isError(served.post(fwdMsg(w, child=big)), 413)
+
+
+def test_s3_wrong_destination_is_403(served):
+    _isError(served.post(fwdMsg(served.world), dest=served.world.A), 403)
+
+
+# --- authentication and freshness ------------------------------------------------------
+
+def test_s3_a_signature_by_another_key_is_403(served):
+    w = served.world
+    good = fwdMsg(w)
+    _, batc = split(fwdMsg(w, tag="B"))         # B's valid couple, but i names S
+    _isError(served.post(good, atc=batc), 403)
+
+
+def test_s3_a_signature_over_other_bytes_is_403(served):
+    w, clock = served.world, served.clock
+    good = fwdMsg(w)
+    clock.advance(0.001)
+    _, satc = split(fwdMsg(w, stamp=_stamp(clock.now())))   # S's couple over a different body
+    _isError(served.post(good, atc=satc), 403)
+    assert served.svc.counts.total == 0
+
+
+def test_s3_an_unknown_sender_is_403(served, tmp_path):
+    w = served.world
+    xhby = habbing.Habery(name="rX", temp=True, salt=Salter(raw=b"w102-remotes-009").qb64)
+    try:
+        w.remotes["X"] = (xhby, xhby.makeHab(name="X", transferable=False))
+        _isError(served.post(fwdMsg(w, tag="X")), 403)
+        _isError(served.post(qryMsg(w, "X", {"/receipt": 0})), 403)
+    finally:
+        del w.remotes["X"]
+        xhby.close(clear=True)
+
+
+@pytest.mark.parametrize("skew", [-31, 31])
+def test_s3_stale_or_future_requests_are_403(served, skew):
+    w, clock = served.world, served.clock
+    stamp = _stamp(clock.now() + int(skew * 1e6))
+    _isError(served.post(fwdMsg(w, stamp=stamp)), 403)
+    _isError(served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=stamp)), 403)
+
+
+def test_s3_requests_at_the_freshness_edge_are_accepted(served):
+    w, clock = served.world, served.clock
+    assert served.post(fwdMsg(w, stamp=_stamp(clock.now() - 30_000_000))).status == 204
+    assert served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now() + 30_000_000))).status == 200
+
+
+@pytest.mark.parametrize("case", ["rpy", "qry-route", "exn-route", "enrollment"])
+def test_s3_unsupported_ilks_routes_and_enrollment_are_403(served, case):
+    w = served.world
+    msg = {
+        "rpy": lambda: w.remotes["S"][1].makeLocScheme(url="http://127.0.0.1:9/"),
+        "qry-route": lambda: qryMsg(w, "A", {"/receipt": 0}, route="logs"),
+        "exn-route": lambda: fwdMsg(w, route="/fwd/other"),
+        "enrollment": lambda: w.remotes["A"][1].makeEndRole(eid=w.M, role=Roles.mailbox),
+    }[case]()
+    _isError(served.post(msg), 403)
+
+
+# --- forward authorization --------------------------------------------------------------
+
+@pytest.mark.parametrize("case", ["sender-not-granted", "recipient-not-granted", "topic-not-granted",
+                                  "slash-topic", "unknown-topic", "recipient-is-mailbox"])
+def test_s3_ungranted_forwards_are_403(served, case):
+    w = served.world
+    kw = {
+        "sender-not-granted": dict(tag="B"),
+        "recipient-not-granted": dict(recp=w.S),
+        "topic-not-granted": dict(recp=w.B, topic="replay"),
+        "slash-topic": dict(topic="/receipt"),
+        "unknown-topic": dict(topic="gossip"),
+        "recipient-is-mailbox": dict(recp=w.M),
+    }[case]
+    _isError(served.post(fwdMsg(w, **kw)), 403)
+    assert served.svc.counts.total == 0
+
+
+def test_s3_a_forward_whose_signed_reference_does_not_match_the_child_is_400(served):
+    w = served.world
+    other = childMsg(w, url="http://127.0.0.1:8/")
+    _isError(served.post(fwdMsg(w, evt=Diger(ser=SerderKERI(raw=bytes(other)).raw).qb64)), 400)
+    _isError(served.post(fwdMsg(w, nests=[])), 400)
+    assert served.svc.counts.total == 0
+
+
+# --- read authorization and offsets ----------------------------------------------------------
+
+@pytest.mark.parametrize("case", ["not-a-recipient", "other-mailbox", "other-src", "topic-not-granted",
+                                  "unknown-topic"])
+def test_s3_ungranted_reads_are_403(served, case):
+    w = served.world
+    msg = {
+        "not-a-recipient": lambda: qryMsg(w, "S", {"/receipt": 0}),
+        "other-mailbox": lambda: qryMsg(w, "A", {"/receipt": 0}, pre=w.B),
+        "other-src": lambda: qryMsg(w, "A", {"/receipt": 0}, src=w.B),
+        "topic-not-granted": lambda: qryMsg(w, "B", {"/replay": 0}),
+        "unknown-topic": lambda: qryMsg(w, "A", {"/gossip": 0}),
+    }[case]()
+    _isError(served.post(msg), 403)
+    assert svcStreams(served) == 0
+
+
+@pytest.mark.parametrize("topics, status", [({"/receipt": -1}, 400), ({"/receipt": True}, 400),
+                                            ({"/receipt": "0"}, 400), ({}, 400), ({"/receipt": 1}, 409),
+                                            ({"/receipt": 0, "/replay": 2}, 409)])
+def test_s3_invalid_or_beyond_tail_offsets(served, topics, status):
+    _isError(served.post(qryMsg(served.world, "A", topics)), status)
+    assert svcStreams(served) == 0
+
+
+def test_s3_authorization_is_checked_before_offsets(served):
+    _isError(served.post(qryMsg(served.world, "B", {"/replay": 99})), 403)
+
+
+# --- introductions ---------------------------------------------------------------------------------
+
+def _splitIntro(world, tag):
+    """The exact per-request messages HTTPMessenger would post for introduce()."""
+    stream = bytearray(introduce(world.remotes[tag][1], world.M))
+    msgs = []
+    while stream:
+        before = bytes(stream)
+        Parser(version=Version).parseOneBare(ims=stream, framed=True, processive=False)
+        msgs.append(bytearray(before[:len(before) - len(stream)]))
+    return msgs
+
+
+def test_s3_a_granted_senders_introduction_is_an_inert_204(served):
+    w = served.world
+    msgs = _splitIntro(w, "S")
+    assert len(msgs) == 2
+    before = [k for k, _ in w.hby.db.evts.getTopItemIter()]
+    for msg in msgs + msgs:
+        reply = served.post(msg)
+        assert reply.status == 204 and reply.body == b""
+    assert [k for k, _ in w.hby.db.evts.getTopItemIter()] == before
+    assert served.svc.counts.total == 0 and served.svc.counts.live == 0
+
+
+def test_s3_introductions_from_recipients_or_strangers_are_403(served):
+    w = served.world
+    _isError(served.post(_splitIntro(w, "A")[0]), 403)
+    xhby = habbing.Habery(name="rX", temp=True, salt=Salter(raw=b"w102-remotes-009").qb64)
+    try:
+        x = xhby.makeHab(name="X", transferable=False)
+        _isError(served.post(bytearray(x.msgOwnInception(framed=True))), 403)
+    finally:
+        xhby.close(clear=True)
+
+
+def test_s3_an_introduction_with_a_foreign_signature_is_403(served):
+    w = served.world
+    msg = _splitIntro(w, "S")[0]
+    raw, atc = split(msg)
+    other = bytes(_splitIntro(w, "A")[0])
+    _, oatc = split(other)
+    _isError(served.post(msg, atc=oatc), 403)
+
+
+# --- discovery and routing ---------------------------------------------------------------------------
+
+def test_s3_controller_oobi_serves_signed_discovery_for_m_only(served):
+    w, svc = served.world, served.svc
+    reply = svc.handle(method="GET", path=f"/oobi/{w.M}/controller", headers=[], body=b"")
+    assert reply.status == 200
+    assert ("Content-Type", CESR) in reply.headers and ("KERI-AID", w.M) in reply.headers
+    rhby = habbing.Habery(name="rD", temp=True, salt=Salter(raw=b"w102-remotes-008").qb64)
+    try:
+        _ingest(rhby.db, reply.body)
+        assert w.M in rhby.kevers
+        assert rhby.db.ends.get(keys=(w.M, Roles.controller, w.M)).allowed is True
+    finally:
+        rhby.close(clear=True)
+    for path in (f"/oobi/{w.A}/controller", f"/oobi/{w.M}/mailbox", f"/oobi/{w.M}", "/oobi", "/receipts",
+                 f"/oobi/{w.M}/controller/{w.M}"):
+        _isError(svc.handle(method="GET", path=path, headers=[], body=b""), 404)
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/"), ("PUT", "/"), ("OPTIONS", "/"), ("HEAD", "/"),
+                                          ("POST", "/oobi/{M}/controller"), ("HEAD", "/oobi/{M}/controller")])
+def test_s3_other_methods_are_405(served, method, path):
+    w = served.world
+    _isError(served.svc.handle(method=method, path=path.format(M=w.M), headers=[], body=b""), 405)
+
+
+def test_s3_unknown_post_paths_are_404(served):
+    w = served.world
+    _isError(served.svc.handle(method="POST", path="/fwd", **request(w, fwdMsg(w))), 404)
+
+
+# --- S3 guards, each isolated -------------------------------------------------------------
+
+def _signedQry(world, tag, q, stamp=None):
+    hab = world.remotes[tag][1]
+    serder = _eventing.query(pre=hab.pre, route="mbx", query=q, stamp=stamp, version=Version, kind=Kinds.json)
+    return hab.endorse(serder, last=True, framed=False, gvrsn=Version)
+
+
+def test_s3_an_extra_attachment_group_is_400(served):
+    w = served.world
+    hab = w.remotes["A"][1]
+    serder = SerderKERI(raw=split(qryMsg(w, "A", {"/receipt": 0}))[0])
+    msg = _eventing.messagize(serder, sigers=hab.sign(ser=serder.raw, indexed=True),
+                              cigars=hab.sign(ser=serder.raw, indexed=False), gvrsn=Version)
+    _isError(served.post(msg), 400)
+    assert svcStreams(served) == 0
+
+
+def test_s3_a_valid_signature_by_a_key_other_than_i_is_403(served):
+    w = served.world
+    serder = SerderKERI(raw=split(fwdMsg(w))[0])                   # i names S
+    forged = w.remotes["B"][1].sign(ser=serder.raw, indexed=False)  # B signs S's exact body
+    dom = Parser(version=Version).parseOneBare(ims=bytearray(fwdMsg(w)), framed=True, processive=False)
+    msg = _eventing.messagize(serder, cigars=forged, nests=[serializeParsedSubstream(dom.nests[0])],
+                              gvrsn=Version)
+    assert forged[0].verfer.verify(forged[0].raw, serder.raw)
+    _isError(served.post(msg), 403)
+    assert served.svc.counts.total == 0
+
+
+@pytest.mark.parametrize("q", ["i", "pre"])
+def test_s3_query_i_and_pre_must_each_name_the_sender(served, q):
+    w = served.world
+    fields = dict(pre=w.A, topics={"/receipt": 0}, i=w.A, src=w.M)
+    fields[q] = w.B
+    _isError(served.post(_signedQry(w, "A", fields)), 403)
+    assert served.post(_signedQry(w, "A", dict(fields, **{q: w.A}))).status == 200
+
+
+def test_s3_a_cut_grant_refuses_the_recipient_at_admission(served):
+    w = served.world
+    w.grantMailbox("A", allow=False)                    # signed cut, ingested by normal processing
+    _isError(served.post(qryMsg(w, "A", {"/receipt": 0})), 403)
+    _isError(served.post(fwdMsg(w)), 403)
+    assert served.post(fwdMsg(w, recp=w.B)).status == 204
+    assert served.svc.fault is None
+
+
+def test_s3_policy_is_rechecked_immediately_before_the_durable_append(served, monkeypatch):
+    w, svc = served.world, served.svc
+    real = svc.forwards.verify
+
+    def revokeThenVerify(*pa, **kw):
+        publishMailboxDeny(root=w.root, epoch=EPOCH1, revoked=[w.A])
+        return real(*pa, **kw)
+
+    monkeypatch.setattr(svc.forwards, "verify", revokeThenVerify)
+    _isError(served.post(fwdMsg(w)), 403)
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) is None
+    assert svc.counts.live == 0
+
+
+def test_s3_streams_rotate_topics_fairly(served):
+    w, clock = served.world, served.clock
+    for n, topic in enumerate(["receipt", "receipt", "replay", "replay"]):
+        clock.advance(0.001)
+        assert served.post(fwdMsg(w, topic=topic, child=childMsg(w, url=f"http://127.0.0.1:{n + 20}/"),
+                                  stamp=_stamp(clock.now()))).status == 204
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0, "/replay": 0}))
+    events = [c.split(b"\n")[1] for c in drain(reply, clock, ticks=6) if c and c.startswith(b"id: ")]
+    assert events == [b"event: /receipt", b"event: /replay", b"event: /receipt", b"event: /replay"]
+
+
+@pytest.mark.parametrize("payload", [b"ab\ncd", b"ab\rcd", b"ab\x00cd", b"\xff\xfe"])
+def test_s3_payloads_that_are_not_sse_safe_utf8_are_refused(served, monkeypatch, payload):
+    from keri.app import mailboxing
+    monkeypatch.setattr(mailboxing, "serializeParsedSubstream", lambda nest: bytearray(payload))
+    _isError(served.post(fwdMsg(served.world)), 400)
+    assert served.svc.counts.total == 0
+
+
+def test_s3_a_recipient_that_is_also_a_granted_sender_may_replay_its_inception(world):
+    world.provision(grants=[dict(g, senders=sorted([world.A, world.S])) if g["recipient"] == world.B else g
+                            for g in world.grants()])
+    svc = MailboxService(hby=world.hby, hab=world.hab, mbx=world.mbx, diagnostic=lambda c: None)
+    for msg in _splitIntro(world, "A"):
+        reply = svc.handle(method="POST", path="/", **request(world, msg))
+        assert reply.status == 204

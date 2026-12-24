@@ -13,6 +13,7 @@ single key ``binding``. Absence is valid only for a witness; presence, even
 corrupt or empty, forbids witness use. Only lmdb.NotFoundError from an
 ``open_db(create=False)`` read is treated as absence.
 """
+import datetime
 import json
 import os
 import re
@@ -23,9 +24,13 @@ from dataclasses import dataclass
 
 import lmdb
 
-from ..kering import Roles
-from ..core import Prefixer
-from .storing import Mailboxer
+from ..kering import Roles, Kinds, Version
+from ..core import Prefixer, Parser, SerderKERI
+from ..help import helping
+from ..peer.exchanging import serializeParsedSubstream
+from .forwarding import ForwardHandler
+from .storing import (Mailboxer, DeliveryDuplicate, DeliveryReplayFull, DeliveryFull, DeliveryClockError,
+                      DeliveryIntegrityError)
 
 PolicyDb = b"m1policy."
 PolicyKey = b"binding"
@@ -525,3 +530,428 @@ def publishMailboxDeny(*, root, epoch, revoked):
         _writeDeny(dfd, epoch, revoked)
     finally:
         os.close(dfd)
+
+
+# --- the request plane ----------------------------------------------------------------
+
+CesrType = "application/cesr"
+EventStreamType = "text/event-stream"
+NoStore = ("Cache-Control", "no-store")
+
+
+@dataclass(frozen=True)
+class Reply:
+    """One framework-free response.
+
+    Attributes:
+        status (int): HTTP status
+        headers (tuple): (name, value) pairs
+        body (bytes | iterator): payload, or a stream iterator for 200 SSE"""
+    status: int
+    headers: tuple
+    body: object
+
+
+def _error(status):
+    return Reply(status=status, headers=(NoStore,), body=b"")
+
+
+class _Refusal(Exception):
+    """A request is refused with one status. Carries no peer data."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+_Groups = {  # parsed attachment groups allowed per accepted message shape
+    "qry": frozenset({"cigars"}),
+    "exn": frozenset({"cigars", "nests"}),
+    "icp": frozenset({"sigers", "frcs"}),
+}
+_Epoch0 = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+_Length = re.compile(r"\A[0-9]{1,5}\Z")
+_OobiPath = re.compile(r"\A/oobi/([^/]+)/controller\Z")
+
+
+def _depth(doc, limit):
+    stack = [(doc, 1)]
+    while stack:
+        node, d = stack.pop()
+        if d > limit:
+            return False
+        if isinstance(node, dict):
+            stack.extend((v, d + 1) for v in node.values())
+        elif isinstance(node, list):
+            stack.extend((v, d + 1) for v in node)
+    return True
+
+
+class MailboxService:
+    """The M1 request plane over one completely provisioned root.
+
+    Single threaded under the existing Doist; no LMDB transaction crosses a
+    yield. handle() answers one complete request with a Reply; a 200 read
+    reply carries a private stream iterator bound to one sender, epoch and
+    immutable topic set. check() is the maintenance recheck: it rereads the
+    deny control, prunes replay markers and raises once the service faults.
+    Policy or integrity uncertainty latches a fault: every later request
+    gets 503 and check() raises, which ends the graph.
+
+    Parameters:
+        hby (Habery), hab (Hab), mbx (Mailboxer): the admitted open stores
+        diagnostic (callable): sink for fixed codes
+        clock (callable): UTC microseconds
+        monotonic (callable): monotonic seconds"""
+
+    BodyMax = 16384
+    AttachMax = 24576
+    ChildMax = 8192
+    JsonDepth = 16
+    Skew = 30_000_000          # microseconds either side of UTC
+    StreamLife = 25.0          # seconds
+    Retry = 5000               # milliseconds
+    StreamsTotal = 16
+    StreamsPerRecipient = 2
+    TopicsMax = len(Topics)
+
+    def __init__(self, *, hby, hab, mbx, diagnostic, clock=None, monotonic=None):
+        if not callable(diagnostic):
+            raise TypeError("diagnostic must be callable")
+        self.hby, self.hab, self.mbx = hby, hab, mbx
+        self.db = hby.db
+        self.diagnostic = diagnostic
+        self.clock = clock if clock is not None else (lambda: time.time_ns() // 1000)
+        self.monotonic = monotonic if monotonic is not None else time.monotonic
+        self.binding = checkMailboxProvisioned(db=self.db, mbx=mbx)
+        if hab.pre != self.binding.aid:
+            raise MailboxPolicyError("hab is not the bound mailbox identifier")
+        self.counts = mbx.loadDelivery(now=self._now())
+        self.latched = readMailboxDeny(binding=self.binding)
+        self.forwards = ForwardHandler(hby=hby, mbx=None)
+        self.streams = set()
+        self.fault = None
+
+    # --- policy -------------------------------------------------------------------
+
+    def _now(self):
+        try:
+            now = self.clock()
+        except Exception:
+            raise DeliveryClockError("clock unavailable") from None
+        if type(now) is not int or now <= 0:
+            raise DeliveryClockError("clock unavailable")
+        return now
+
+    def _faulted(self):
+        if self.fault is None:
+            self.fault = "policy"
+            try:
+                self.diagnostic("mailbox.policy.fault")
+            except Exception:
+                pass
+            for stream in list(self.streams):
+                stream.close()
+
+    def _revoked(self):
+        """Rereads the deny control. Any failure faults the service."""
+        try:
+            self.latched = readMailboxDeny(binding=self.binding, latched=self.latched)
+        except MailboxPolicyError:
+            self._faulted()
+            raise
+        return self.latched
+
+    def _grant(self, recipient):
+        """Returns the live grant for recipient or refuses 403: present in the
+        binding, not revoked, and its accepted evidence still current."""
+        grant = self.binding.grant(recipient) if type(recipient) is str else None
+        if grant is None or recipient in self._revoked():
+            raise _Refusal(403)
+        try:
+            checkGrant(self.db, self.binding.aid, grant)
+        except MailboxPolicyError:
+            raise _Refusal(403) from None
+        return grant
+
+    def live(self, recipient):
+        """True while recipient may still receive output. False after a fault."""
+        if self.fault is not None:
+            return False
+        try:
+            self._grant(recipient)
+        except (_Refusal, MailboxPolicyError):
+            return False
+        return True
+
+    def check(self):
+        """Maintenance recheck, at least every 250 ms of scheduled service."""
+        if self.fault is not None:
+            raise MailboxPolicyError("mailbox service faulted")
+        self._revoked()
+        self.mbx.pruneReplay(now=self._now(), counts=self.counts)
+
+    # --- dispatch -------------------------------------------------------------------
+
+    def handle(self, *, method, path, headers, body):
+        """Answers one complete request.
+
+        Parameters:
+            method (str): HTTP method
+            path (str): request path without query
+            headers (list): (name, value) pairs as received, duplicates kept
+            body (bytes): exactly Content-Length bytes"""
+        if path == "/":
+            if method != "POST":
+                return _error(405)
+            return self._guarded(self._post, headers, body)
+        match = _OobiPath.match(path)
+        if match is None:
+            return _error(404)
+        if method != "GET":
+            return _error(405)
+        if match.group(1) != self.binding.aid:
+            return _error(404)
+        return self._guarded(self._oobi)
+
+    def _guarded(self, fn, *pa):
+        if self.fault is not None:
+            return _error(503)
+        try:
+            return fn(*pa)
+        except _Refusal as ex:
+            return _error(ex.status)
+        except DeliveryDuplicate:
+            return _error(409)
+        except (DeliveryReplayFull, DeliveryClockError):
+            return _error(503)
+        except DeliveryFull:
+            return _error(507)
+        except (MailboxPolicyError, DeliveryIntegrityError):
+            self._faulted()
+            return _error(503)
+
+    def _oobi(self):
+        aid = self.binding.aid
+        msgs = self.hab.replyToOobi(aid=aid, role=Roles.controller, eids=[])
+        if not msgs:
+            return _error(404)
+        return Reply(status=200, headers=(("Content-Type", CesrType), ("KERI-AID", aid), NoStore),
+                     body=bytes(msgs))
+
+    # --- POST / ---------------------------------------------------------------------
+
+    @staticmethod
+    def _one(headers, name):
+        vals = [v for k, v in headers if type(k) is str and k.lower() == name]
+        if len(vals) != 1 or type(vals[0]) is not str:
+            raise _Refusal(400)
+        return vals[0]
+
+    def _post(self, headers, body):
+        if type(body) not in (bytes, bytearray) or any(type(k) is not str or k.lower() == "transfer-encoding"
+                                                        for k, _ in headers):
+            raise _Refusal(400)
+        ctype = self._one(headers, "content-type")
+        length = self._one(headers, "content-length")
+        attach = self._one(headers, "cesr-attachment")
+        dest = self._one(headers, "cesr-destination")
+        if ctype.split(";")[0].strip().lower() != CesrType:
+            raise _Refusal(415)
+        if len(body) > self.BodyMax or len(attach) > self.AttachMax:
+            raise _Refusal(413)
+        if not _Length.match(length) or int(length) != len(body):
+            raise _Refusal(400)
+        if dest != self.binding.aid:
+            raise _Refusal(403)
+        serder, dom = self._frame(bytes(body), attach)
+        if serder.ilk == "qry":
+            return self._read(serder, dom)
+        if serder.ilk == "exn":
+            return self._forward(serder, dom)
+        if serder.ilk == "icp":
+            return self._introduce(serder, dom)
+        raise _Refusal(403)
+
+    def _frame(self, body, attach):
+        """One complete JSON V2 outer message plus its attachment, parsed
+        without dispatch. 400 for anything else."""
+        try:
+            atc = attach.encode("ascii")
+            doc = _strictJson(body, self.BodyMax)
+        except (UnicodeError, MailboxPolicyError):
+            raise _Refusal(400) from None
+        if not _depth(doc, self.JsonDepth):
+            raise _Refusal(400)
+        try:
+            serder = SerderKERI(raw=body)
+            if serder.size != len(body) or serder.kind != Kinds.json or serder.pvrsn.major != Version.major:
+                raise _Refusal(400)
+            ims = bytearray(body + atc)
+            dom = Parser(version=Version).parseOneBare(ims=ims, framed=True, processive=False)
+        except _Refusal:
+            raise
+        except Exception:
+            raise _Refusal(400) from None
+        if ims or dom.serder.raw != serder.raw:
+            raise _Refusal(400)
+        allowed = _Groups.get(serder.ilk)
+        if allowed is None:
+            raise _Refusal(403)
+        for name, val in vars(dom).items():
+            if isinstance(val, list) and val and name not in allowed:
+                raise _Refusal(400)
+        return serder, dom
+
+    def _authenticate(self, serder, dom):
+        """Returns (sender, dt microseconds): exactly one Cigar by the sender's
+        own sole key over the exact outer raw, accepted current state and a
+        signed dt within the freshness window."""
+        if len(dom.cigars) != 1:
+            raise _Refusal(400)
+        cigar = dom.cigars[0]
+        sender = serder.ked.get("i")
+        if type(sender) is not str or cigar.verfer is None or cigar.verfer.qb64 != sender:
+            raise _Refusal(403)
+        try:
+            _soleKey(self.db, sender)
+        except MailboxPolicyError:
+            raise _Refusal(403) from None
+        if not cigar.verfer.verify(cigar.raw, serder.raw):
+            raise _Refusal(403)
+        try:
+            us = (helping.fromIso8601(serder.ked["dt"]) - _Epoch0) // datetime.timedelta(microseconds=1)
+        except Exception:
+            raise _Refusal(400) from None
+        if abs(self._now() - us) > self.Skew:
+            raise _Refusal(403)
+        return sender, us
+
+    def _forward(self, serder, dom):
+        if serder.ked.get("r") != "/fwd":
+            raise _Refusal(403)
+        sender, us = self._authenticate(serder, dom)
+        q = serder.ked.get("q")
+        if not isinstance(q, dict) or type(q.get("pre")) is not str or type(q.get("topic")) is not str:
+            raise _Refusal(400)
+        recipient, topic = q["pre"], q["topic"]
+        grant = self._grant(recipient)
+        if sender not in grant.senders or "/" in topic or "/" + topic not in grant.topics:
+            raise _Refusal(403)
+        if len(dom.nests) != 1:
+            raise _Refusal(400)
+        child = dom.nests[0]
+        if len(child.serder.raw) > self.ChildMax:
+            raise _Refusal(413)
+        try:
+            verified = self.forwards.verify(serder, nests=[child])
+        except Exception:
+            verified = False
+        if not verified:
+            raise _Refusal(400)
+        payload = bytes(serializeParsedSubstream(child))
+        if len(payload) > self.ChildMax:
+            raise _Refusal(413)
+        try:
+            payload.decode("utf-8")
+        except UnicodeError:
+            raise _Refusal(400) from None
+        if b"\r" in payload or b"\n" in payload or b"\x00" in payload:
+            raise _Refusal(400)
+        self._grant(recipient)                    # recheck at the durable boundary
+        self.mbx.appendDelivery(topic=f"{recipient}/{topic}", msg=payload, sender=sender, said=serder.said,
+                                expiry=us + self.Skew, now=self._now(), counts=self.counts)
+        return Reply(status=204, headers=(NoStore,), body=b"")
+
+    def _read(self, serder, dom):
+        if serder.ked.get("r") != "mbx":
+            raise _Refusal(403)
+        sender, us = self._authenticate(serder, dom)
+        q = serder.ked.get("q")
+        if not isinstance(q, dict):
+            raise _Refusal(400)
+        if (q.get("i") != sender or q.get("pre", sender) != sender
+                or q.get("src") != self.binding.aid):
+            raise _Refusal(403)
+        grant = self._grant(sender)
+        topics = q.get("topics")
+        if not isinstance(topics, dict) or not 1 <= len(topics) <= self.TopicsMax:
+            raise _Refusal(400)
+        if any(t not in grant.topics for t in topics):
+            raise _Refusal(403)
+        offsets = {}
+        for t, on in topics.items():
+            if type(on) is not int or on < 0:
+                raise _Refusal(400)
+            if on > self.counts.ordinals.get(sender + t, 0):
+                raise _Refusal(409)
+            offsets[t] = on
+        if (len(self.streams) >= self.StreamsTotal
+                or sum(s.recipient == sender for s in self.streams) >= self.StreamsPerRecipient):
+            raise _Refusal(429)
+        self.mbx.consumeReplay(sender=sender, ilk="qry", said=serder.said, expiry=us + self.Skew,
+                               now=self._now(), counts=self.counts)
+        stream = _Stream(self, sender, offsets)
+        self.streams.add(stream)
+        return Reply(status=200, headers=(("Content-Type", EventStreamType), NoStore), body=stream)
+
+    def _introduce(self, serder, dom):
+        """An exact, verified duplicate of a granted sender's accepted
+        inception gets an inert 204: no state, marker or authorization."""
+        pre = serder.pre
+        if not any(pre in g.senders and self.live(g.recipient) for g in self.binding.grants):
+            raise _Refusal(403)
+        stored = self.db.evts.get(keys=(pre, serder.said))
+        kever = self.db.kevers.get(pre)
+        if stored is None or bytes(stored.raw) != bytes(serder.raw) or kever is None or not dom.sigers:
+            raise _Refusal(403)
+        for siger in dom.sigers:
+            if not (0 <= siger.index < len(kever.verfers)
+                    and kever.verfers[siger.index].verify(siger.raw, serder.raw)):
+                raise _Refusal(403)
+        return Reply(status=204, headers=(NoStore,), body=b"")
+
+
+class _Stream:
+    """Private SSE iterator for one authorized read: one event per tick,
+    rotating topics, authorization rechecked before every unit of output."""
+
+    def __init__(self, service, recipient, offsets):
+        self.service = service
+        self.recipient = recipient
+        self.offsets = dict(offsets)
+        self.order = list(offsets)
+        self.turn = 0
+        self.start = service.monotonic()
+        self.opened = False
+        self.ended = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.ended:
+            raise StopIteration
+        svc = self.service
+        if svc.monotonic() - self.start > svc.StreamLife or not svc.live(self.recipient):
+            self.close()
+            raise StopIteration
+        if not self.opened:
+            self.opened = True
+            return f"retry: {svc.Retry}\n\n".encode("ascii")
+        n = len(self.order)
+        for i in range(n):
+            topic = self.order[(self.turn + i) % n]
+            on = self.offsets[topic]
+            msg = svc.mbx.readDelivery(topic=self.recipient + topic, on=on)
+            if msg is None:
+                continue
+            self.turn = (self.turn + i + 1) % n
+            self.offsets[topic] = on + 1
+            return (f"id: {on}\nevent: {topic}\nretry: {svc.Retry}\ndata: ".encode("ascii") + msg + b"\n\n")
+        return b""
+
+    def close(self):
+        if not self.ended:
+            self.ended = True
+            self.service.streams.discard(self)
