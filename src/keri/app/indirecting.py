@@ -1251,6 +1251,9 @@ class Poller(doing.DoDoer):
                 kwa["gvrsn"] = self.gvrsn
             if self.kind is not None:
                 kwa["kind"] = self.kind
+            elif (self.version if self.version is not None else Version).major == Version.major:
+                # V2 mbx query with no kind: JSON, because CESR-native fails at HTTP intake (H-22/F-64)
+                kwa["kind"] = Kinds.json
             if isinstance(self.hab, GroupHab):
                 msg = self.hab.mhab.query(pre=self.pre, src=self.witness, route="mbx", query=q,
                                           **kwa)
