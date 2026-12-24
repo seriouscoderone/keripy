@@ -3,6 +3,12 @@
 keri.app.storing module
 """
 
+import heapq
+import re
+import time
+from dataclasses import dataclass, field
+
+import lmdb
 from hio.base import doing
 from hio.help import decking, ogler
 from ordered_set import OrderedSet as oset
@@ -10,9 +16,67 @@ from ordered_set import OrderedSet as oset
 from .forwarding import Poster
 
 from ..core import SerderKERI, MtrDex, Diger, Prefixer
-from ..db import LMDBer, OnSuber, Suber
+from ..db import LMDBer, OnSuber, Suber, dbing
 
 logger = ogler.getLogger()
+
+
+class DeliveryError(Exception):
+    """Base of the M1 durable-delivery failures. Messages carry no peer data."""
+
+
+class DeliveryUnprovisioned(DeliveryError):
+    """The opt-in m1seen. database was never provisioned in this store."""
+
+
+class DeliveryIntegrityError(DeliveryError):
+    """Stored delivery state is inconsistent. It is never repaired."""
+
+
+class DeliveryDeadline(DeliveryError):
+    """The startup scan did not finish before its deadline."""
+
+
+class DeliveryDuplicate(DeliveryError):
+    """The replay marker for this sender, ilk and SAID is already held."""
+
+
+class DeliveryReplayFull(DeliveryError):
+    """All replay marker slots are held."""
+
+
+class DeliveryFull(DeliveryError):
+    """The next append would exceed a delivery cap or the LMDB map."""
+
+
+class DeliveryClockError(DeliveryError):
+    """The clock is below the stored high-water time."""
+
+
+def _deliveryCommitHook():
+    """Runs inside every M1 write transaction after its puts and before its
+    commit. A no-op; tests replace it to prove crash atomicity."""
+
+
+@dataclass
+class DeliveryCounts:
+    """In-memory delivery accounting, rebuilt by Mailboxer.loadDelivery and
+    updated only after a commit. Held under the service's exclusive lease.
+
+    Attributes:
+        ordinals (dict[str, int]): next free ordinal per topic
+        total (int): delivered entries, repeated payloads counted
+        size (int): logical payload bytes, repeated payloads counted
+        live (int): replay markers held in m1seen.
+        floor (int): last accepted UTC microseconds
+        heap (list): (expiry, marker key) min-heap of held markers
+    """
+    ordinals: dict = field(default_factory=dict)
+    total: int = 0
+    size: int = 0
+    live: int = 0
+    floor: int = 0
+    heap: list = field(default_factory=list)
 
 
 class Mailboxer(LMDBer):
@@ -139,6 +203,293 @@ class Mailboxer(LMDBer):
             if msg := self.msgs.get(keys=dig):
                 yield (on, topic, msg.encode("utf-8"))
 
+
+
+    # ------------------------------------------------------------------
+    # M1 durable delivery (P7-M1-mailbox.md). storeMsg above is unchanged.
+    # ------------------------------------------------------------------
+
+    DeliveryPerTopic = 256
+    DeliveryTotal = 4096
+    DeliveryBytes = 16 * 1024 * 1024
+    DeliveryBodyMax = 49152        # one connection's receive bound; nothing larger was ever admitted
+    ReplayMax = 4096
+    PrunePerTick = 16
+    ReplayDb = b"m1seen."
+    ReplayFloor = b"floor"
+    ReplayIlks = ("qry", "exn")
+    _Topic = re.compile(rb"\A[A-Za-z0-9_-]{1,64}/[A-Za-z0-9_-]{1,32}\Z")
+    _Ident = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+
+    def _replayDb(self, txn):
+        try:
+            return self.env.open_db(self.ReplayDb, txn=txn, create=False)
+        except lmdb.NotFoundError:
+            raise DeliveryUnprovisioned("m1seen. is not provisioned") from None
+
+    @classmethod
+    def _marker(cls, sender, ilk, said):
+        if (not isinstance(sender, str) or not isinstance(said, str) or ilk not in cls.ReplayIlks
+                or not cls._Ident.match(sender) or not cls._Ident.match(said)):
+            raise ValueError("invalid replay marker components")
+        return f"{sender}:{ilk}:{said}".encode("ascii")
+
+    @staticmethod
+    def _micros(name, val):
+        if type(val) is not int or val < 0 or val >= 1 << 64:
+            raise ValueError(f"{name} must be an int of UTC microseconds")
+        return val
+
+    @classmethod
+    def _checkTopic(cls, topic):
+        if not isinstance(topic, str) or not cls._Topic.match(topic.encode("ascii", "replace")):
+            raise ValueError("invalid delivery topic")
+        return topic.encode("ascii")
+
+    def initDelivery(self, *, now):
+        """Creates the opt-in m1seen. replay database with its clock floor.
+        Offline provisioning only, on an empty mailbox. Refuses when m1seen.
+        already exists or any delivery data is present; never re-initialises."""
+        now = self._micros("now", now)
+        with self.env.begin(write=True) as txn:
+            try:
+                self.env.open_db(self.ReplayDb, txn=txn, create=False)
+            except lmdb.NotFoundError:
+                pass
+            else:
+                raise DeliveryIntegrityError("m1seen. already provisioned")
+            if txn.cursor(db=self.tpcs.sdb).first() or txn.cursor(db=self.msgs.sdb).first():
+                raise DeliveryIntegrityError("mailbox is not empty")
+            db = self.env.open_db(self.ReplayDb, txn=txn, create=True)
+            txn.put(self.ReplayFloor, now.to_bytes(8, "big"), db=db)
+
+    def loadDelivery(self, *, now, deadline=None):
+        """Validates the delivery state and rebuilds its in-memory accounting.
+
+        Never repairs. Bounded: at most ReplayMax markers plus floor, and
+        DeliveryTotal index and body entries, each probing one extra.
+
+        Parameters:
+            now (int): UTC microseconds; below the stored floor is refused
+            deadline (float | None): time.monotonic() limit for the scan
+
+        Returns:
+            counts (DeliveryCounts): rebuilt accounting"""
+        now = self._micros("now", now)
+
+        def tick():
+            if deadline is not None and time.monotonic() > deadline:
+                raise DeliveryDeadline("startup scan deadline")
+
+        counts = DeliveryCounts()
+        with self.env.begin() as txn:
+            seen = self._replayDb(txn)
+            floor = txn.get(self.ReplayFloor, db=seen)
+            if floor is None or len(floor) != 8:
+                raise DeliveryIntegrityError("m1seen. floor missing or malformed")
+            counts.floor = int.from_bytes(floor, "big")
+            if now < counts.floor:
+                raise DeliveryClockError("clock below stored floor")
+
+            for n, (key, val) in enumerate(txn.cursor(db=seen)):
+                tick()
+                if n > self.ReplayMax:
+                    raise DeliveryIntegrityError("too many replay markers")
+                key, val = bytes(key), bytes(val)
+                if key == self.ReplayFloor:
+                    continue
+                parts = key.split(b":")
+                if (len(parts) != 3 or len(val) != 8 or parts[1].decode("ascii", "replace") not in self.ReplayIlks
+                        or not all(self._Ident.match(p.decode("ascii", "replace")) for p in (parts[0], parts[2]))):
+                    raise DeliveryIntegrityError("malformed replay marker")
+                counts.heap.append((int.from_bytes(val, "big"), key))
+            counts.live = len(counts.heap)
+            heapq.heapify(counts.heap)
+
+            referenced = {}
+            for n, (key, val) in enumerate(txn.cursor(db=self.tpcs.sdb)):
+                tick()
+                if n >= self.DeliveryTotal:
+                    raise DeliveryIntegrityError("too many delivery entries")
+                key, digb = bytes(key), bytes(val)
+                topic, sep, tail = key.rpartition(b".")
+                if (not sep or not self._Topic.match(topic) or len(tail) != 32
+                        or not re.fullmatch(rb"[0-9a-f]{32}", tail)):
+                    raise DeliveryIntegrityError("malformed delivery index key")
+                topic, on = topic.decode("ascii"), int(tail, 16)
+                if on != counts.ordinals.get(topic, 0):
+                    raise DeliveryIntegrityError("delivery ordinals not consecutive")
+                body = referenced.get(digb)
+                if body is None:
+                    raw = txn.get(digb, db=self.msgs.sdb)
+                    if raw is None:
+                        raise DeliveryIntegrityError("dangling delivery index")
+                    body = bytes(raw)
+                    try:
+                        ok = Diger(qb64b=digb).verify(ser=body)
+                    except Exception:
+                        ok = False
+                    if not ok or len(body) > self.DeliveryBodyMax:
+                        raise DeliveryIntegrityError("delivery body does not match its digest")
+                    try:
+                        if body.decode("utf-8").encode("utf-8") != body:
+                            raise ValueError
+                    except ValueError:
+                        raise DeliveryIntegrityError("delivery body is not UTF-8") from None
+                    referenced[digb] = body
+                counts.ordinals[topic] = on + 1
+                counts.total += 1
+                counts.size += len(body)
+                if counts.ordinals[topic] > self.DeliveryPerTopic or counts.size > self.DeliveryBytes:
+                    raise DeliveryIntegrityError("stored delivery exceeds its caps")
+
+            for n, (key, _) in enumerate(txn.cursor(db=self.msgs.sdb)):
+                tick()
+                if n >= self.DeliveryTotal:
+                    raise DeliveryIntegrityError("too many delivery bodies")
+                if bytes(key) not in referenced:
+                    raise DeliveryIntegrityError("orphan delivery body")
+        return counts
+
+    def _holdMarker(self, txn, seen, marker, expiry, now, counts):
+        stored = txn.get(self.ReplayFloor, db=seen)
+        if stored is None or int.from_bytes(stored, "big") != counts.floor:
+            raise DeliveryIntegrityError("m1seen. floor changed outside this service")
+        if not txn.put(marker, expiry.to_bytes(8, "big"), db=seen, overwrite=False):
+            raise DeliveryDuplicate("replay marker held")
+        txn.put(self.ReplayFloor, max(now, counts.floor).to_bytes(8, "big"), db=seen)
+
+    def _admitMarker(self, *, sender, ilk, said, expiry, now, counts):
+        marker = self._marker(sender, ilk, said)
+        expiry = self._micros("expiry", expiry)
+        now = self._micros("now", now)
+        if now < counts.floor:
+            raise DeliveryClockError("clock below stored floor")
+        return marker, expiry, now
+
+    def _committed(self, counts, marker, expiry, now):
+        heapq.heappush(counts.heap, (expiry, marker))
+        counts.live += 1
+        counts.floor = max(now, counts.floor)
+
+    def consumeReplay(self, *, sender, ilk, said, expiry, now, counts):
+        """Holds a replay marker without a delivery (queries consume theirs
+        before any response header). Raises DeliveryDuplicate when held,
+        DeliveryReplayFull when every slot is held."""
+        marker, expiry, now = self._admitMarker(sender=sender, ilk=ilk, said=said, expiry=expiry,
+                                                now=now, counts=counts)
+        try:
+            with self.env.begin(write=True) as txn:
+                seen = self._replayDb(txn)
+                if txn.get(marker, db=seen) is not None:
+                    raise DeliveryDuplicate("replay marker held")
+                if counts.live >= self.ReplayMax:
+                    raise DeliveryReplayFull("replay markers full")
+                self._holdMarker(txn, seen, marker, expiry, now, counts)
+                _deliveryCommitHook()
+        except lmdb.MapFullError:
+            raise DeliveryFull("mailbox map full") from None
+        self._committed(counts, marker, expiry, now)
+
+    def appendDelivery(self, *, topic, msg, sender, said, expiry, now, counts):
+        """Durably delivers msg at the exact next ordinal of topic.
+
+        One mbx write transaction holds the payload, the index entry, the
+        exn replay marker and the clock floor: a crash before commit leaves
+        none of them, after commit all of them. counts changes only after
+        the commit.
+
+        Parameters:
+            topic (str): recipient + "/" + bare topic
+            msg (bytes): UTF-8 payload
+            sender (str), said (str): replay marker identity (ilk exn)
+            expiry (int), now (int): UTC microseconds
+            counts (DeliveryCounts): accounting from loadDelivery
+
+        Returns:
+            on (int): ordinal of the delivered entry"""
+        topicb = self._checkTopic(topic)
+        if not isinstance(msg, bytes):
+            raise ValueError("msg must be bytes")
+        try:
+            if msg.decode("utf-8").encode("utf-8") != msg:
+                raise ValueError
+        except ValueError:
+            raise ValueError("msg must be UTF-8") from None
+        marker, expiry, now = self._admitMarker(sender=sender, ilk="exn", said=said, expiry=expiry,
+                                                now=now, counts=counts)
+        on = counts.ordinals.get(topic, 0)
+        digb = Diger(ser=msg, code=MtrDex.Blake3_256).qb64b
+        try:
+            with self.env.begin(write=True) as txn:
+                seen = self._replayDb(txn)
+                if txn.get(marker, db=seen) is not None:
+                    raise DeliveryDuplicate("replay marker held")
+                if counts.live >= self.ReplayMax:
+                    raise DeliveryReplayFull("replay markers full")
+                if (on >= self.DeliveryPerTopic or counts.total >= self.DeliveryTotal
+                        or counts.size + len(msg) > self.DeliveryBytes):
+                    raise DeliveryFull("delivery cap reached")
+                if (txn.get(dbing.onKey(topicb, on), db=self.tpcs.sdb) is not None
+                        or (on and txn.get(dbing.onKey(topicb, on - 1), db=self.tpcs.sdb) is None)):
+                    raise DeliveryIntegrityError("delivery index changed outside this service")
+                existing = txn.get(digb, db=self.msgs.sdb)
+                if existing is None:
+                    txn.put(digb, msg, db=self.msgs.sdb, overwrite=False)
+                elif bytes(existing) != msg:
+                    raise DeliveryIntegrityError("conflicting delivery body")
+                txn.put(dbing.onKey(topicb, on), digb, db=self.tpcs.sdb, overwrite=False)
+                self._holdMarker(txn, seen, marker, expiry, now, counts)
+                _deliveryCommitHook()
+        except lmdb.MapFullError:
+            raise DeliveryFull("mailbox map full") from None
+        counts.ordinals[topic] = on + 1
+        counts.total += 1
+        counts.size += len(msg)
+        self._committed(counts, marker, expiry, now)
+        return on
+
+    def readDelivery(self, *, topic, on):
+        """Returns a detached bytes copy of the entry at exactly topic and on,
+        or None at end of log. Never crosses a topic boundary; no transaction
+        outlives the call."""
+        topicb = self._checkTopic(topic)
+        if type(on) is not int or on < 0:
+            raise ValueError("on must be a nonnegative int")
+        with self.env.begin() as txn:
+            digb = txn.get(dbing.onKey(topicb, on), db=self.tpcs.sdb)
+            if digb is None:
+                return None
+            body = txn.get(bytes(digb), db=self.msgs.sdb)
+            if body is None:
+                raise DeliveryIntegrityError("dangling delivery index")
+            return bytes(body)
+
+    def pruneReplay(self, *, now, counts, limit=None):
+        """Removes at most limit (PrunePerTick) markers whose expiry is past.
+        Live markers stay. Returns the number removed."""
+        now = self._micros("now", now)
+        limit = self.PrunePerTick if limit is None else limit
+        due = []
+        while counts.heap and len(due) < limit and counts.heap[0][0] < now:
+            due.append(heapq.heappop(counts.heap))
+        if not due:
+            return 0
+        try:
+            with self.env.begin(write=True) as txn:
+                seen = self._replayDb(txn)
+                for expiry, marker in due:
+                    val = txn.get(marker, db=seen)
+                    if val is None or int.from_bytes(bytes(val), "big") != expiry:
+                        raise DeliveryIntegrityError("replay marker changed outside this service")
+                    txn.delete(marker, db=seen)
+                _deliveryCommitHook()
+        except BaseException:
+            for item in due:
+                heapq.heappush(counts.heap, item)
+            raise
+        counts.live -= len(due)
+        return len(due)
 
 
 class Respondant(doing.DoDoer):
