@@ -8,6 +8,7 @@ simple indirect mode demo support classes
 import datetime
 import inspect
 import platform
+import re
 import falcon
 import time
 import sys
@@ -36,6 +37,7 @@ from .storing import Mailboxer, Respondant
 from .httping import (Clienter, createCESRRequest, parseCesrHttpRequest, CESR_CONTENT_TYPE,
                       _chainLater)
 from .forwarding import ForwardHandler
+from .mailboxing import MailboxService, MailboxPolicyError, MailboxMaintenanceDoer, mailboxApp
 from .agenting import httpClient
 from .oobiing import Oobiery, loadEnds as loadOobiingEnds
 
@@ -121,7 +123,7 @@ def _witnessRegister(owner, resource, closer):
         raise
 
 
-def _witnessHttpError(diagnostic):
+def _witnessHttpError(diagnostic, code="witness.http.unhandled"):
     """Return a Falcon generic error handler that emits one fixed code.
 
     Specific HTTPError and HTTPStatus handlers keep precedence. The handler
@@ -130,7 +132,7 @@ def _witnessHttpError(diagnostic):
 
     def handler(req, resp, ex, params):
         try:
-            diagnostic("witness.http.unhandled")
+            diagnostic(code)
         except Exception:
             pass
         raise falcon.HTTPInternalServerError() from None
@@ -378,16 +380,9 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
         server = createHttpServer(host, httpPort, app, keypath, certpath, cafilepath)
         if not server.reopen():
             raise RuntimeError(f"cannot create http server on port {httpPort}")
-    else:  # plain unbound servant and wrapper, each registered on construction
-        servant = _TrackingServer(ha=(host, httpPort), eha=None, bufsize=8096, wl=None,
-                                  tymeout=http.Server.Tymeout)
-        _witnessRegister(owner, servant, servant.close)
-        server = http.Server(host=host, port=httpPort, app=app, servant=servant)
-        _witnessRegister(owner, server, server.close)
-    if contained:
-        httpServerDoer = _ContainedServerDoer(server=server, diagnostic=diagnostic)
-    else:
         httpServerDoer = http.ServerDoer(server=server)
+    else:  # plain unbound servant and wrapper, each registered on construction
+        httpServerDoer = _ownedHttp(host=host, port=httpPort, app=app, owner=owner, diagnostic=diagnostic)
 
     # setup doers
     if not borrowed:
@@ -414,6 +409,151 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
         doers.append(regDoer)
     doers.extend([httpServerDoer, rep, witStart, receiptEnd, *oobiery.doers])
     return doers
+
+
+def _ownedHttp(*, host, port, app, owner, diagnostic, mailbox=False):
+    """Construct the owned plain HTTP servant and its HIO wrapper.
+
+    Each is registered with owner immediately on construction, before enter;
+    nothing binds here. On a registration failure the unregistered object is
+    closed and the failure propagates. With diagnostic the doer is the R3(b)
+    _ContainedServerDoer, otherwise the plain HIO ServerDoer. mailbox selects
+    the bounded M1 servant in place of the witness _TrackingServer.
+
+    Returns:
+        doer (http.ServerDoer): the HTTP server doer"""
+    if mailbox:
+        servant = _M1Servant(ha=(host, port), eha=None, bs=_M1Servant.ReadPerTick, wl=None, tymeout=0.0)
+    else:
+        servant = _TrackingServer(ha=(host, port), eha=None, bufsize=8096, wl=None,
+                                  tymeout=http.Server.Tymeout)
+    _witnessRegister(owner, servant, servant.close)
+    server = http.Server(host=host, port=port, app=app, servant=servant)
+    _witnessRegister(owner, server, server.close)
+    if mailbox:
+        servant.reqs, servant.reps = server.reqs, server.reps
+    if diagnostic is not None:
+        return _ContainedServerDoer(server=server, diagnostic=diagnostic)
+    return http.ServerDoer(server=server)
+
+
+def setupMailbox(*, hby, hab, mbx, httpHost, httpPort, owner, diagnostic):
+    """Assemble the M1 standalone mailbox over admitted, borrowed handles.
+
+    Requires open persistent Habery and Mailboxer of one completely
+    provisioned root, hab the bound local identifier, the literal loopback
+    host and the bound integer port. Constructs no fallback identity,
+    listener, Clienter or storage, and no witness, receipt, query, OOBI
+    resolution or TEL component. The driver prepends HaberyDoer.
+
+    Returns:
+        doers (list): [contained HTTP doer, mailbox maintenance doer]"""
+    if not callable(owner) or not callable(diagnostic):
+        raise TypeError("owner and diagnostic must be callable")
+    if type(httpHost) is not str or httpHost != "127.0.0.1":
+        raise ValueError("mailbox listens on 127.0.0.1 only")
+    if type(httpPort) is not int:
+        raise TypeError("httpPort must be an int")
+    if not 1 <= httpPort <= 65535:
+        raise ValueError("httpPort out of range")
+    if (not isinstance(hby, Habery) or hby.temp or not hby.db.opened
+            or getattr(hby, "version", Version).major != Version.major):
+        raise ValueError("mailbox needs an open persistent V2 Habery")
+    if not isinstance(mbx, Mailboxer) or mbx.temp or not mbx.opened:
+        raise ValueError("mailbox needs an open persistent Mailboxer")
+    if hby.habs.get(getattr(hab, "pre", None)) is not hab:
+        raise MailboxPolicyError("hab is not this habery's identifier")
+    service = MailboxService(hby=hby, hab=hab, mbx=mbx, diagnostic=diagnostic)
+    loc = hby.db.locs.get(keys=(hab.pre, "http"))
+    if loc is None or loc.url != f"http://127.0.0.1:{httpPort}/":
+        raise ValueError("httpPort is not the bound location")
+    app = mailboxApp(service, errorHandler=_witnessHttpError(diagnostic, code="mailbox.http.unhandled"))
+    httpDoer = _ownedHttp(host=httpHost, port=httpPort, app=app, owner=owner, diagnostic=diagnostic,
+                          mailbox=True)
+    return [httpDoer, MailboxMaintenanceDoer(service=service)]
+
+
+_M1Line = 1024
+_M1Head = 32768
+_M1Headers = 32
+_M1Body = 16384
+_M1Attach = 24576
+_M1Token = re.compile(rb"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+_M1Length = re.compile(rb"\A[0-9]{1,9}\Z")
+_M1Reasons = {400: b"Bad Request", 408: b"Request Timeout", 413: b"Content Too Large",
+              414: b"URI Too Long", 431: b"Request Header Fields Too Large"}
+
+
+def _m1Gate(buf):
+    """Judge one staged M1 request before HIO sees any of it.
+
+    Returns ("more",) while incomplete, ("refuse", status) for a request that
+    must be refused before the parser, or ("ready", n) when the first n bytes
+    are one complete request: CRLF framing, origin-form target, HTTP/1.x, at
+    most 32 unique headers, no transfer coding, one decimal Content-Length
+    (required for bodies) within the body and attachment limits."""
+    lineEnd = buf.find(b"\r\n")
+    if lineEnd < 0:
+        if len(buf) > _M1Line:
+            return ("refuse", 414)
+        if b"\n" in buf or b"\r" in buf[:-1]:
+            return ("refuse", 400)
+        return ("more",)
+    if lineEnd > _M1Line:
+        return ("refuse", 414)
+    parts = buf[:lineEnd].split(b" ")
+    if (len(parts) != 3 or not _M1Token.match(parts[0]) or not parts[1].startswith(b"/")
+            or parts[2] not in (b"HTTP/1.1", b"HTTP/1.0")):
+        return ("refuse", 400)
+    end = buf.find(b"\r\n\r\n")
+    region = buf if end < 0 else buf[:end + 4]
+    if b"\n" in region.replace(b"\r\n", b"") or b"\r" in region.replace(b"\r\n", b"")[:-1]:
+        return ("refuse", 400)
+    if end < 0:
+        if len(buf) > _M1Head or buf.count(b"\r\n") - 1 > _M1Headers:
+            return ("refuse", 431)
+        return ("more",)
+    head = end + 4
+    lines = buf[lineEnd + 2:end].split(b"\r\n") if end > lineEnd else []
+    if head > _M1Head or len(lines) > _M1Headers:
+        return ("refuse", 431)
+    seen = {}
+    for line in lines:
+        name, sep, value = line.partition(b":")
+        if not sep or not _M1Token.match(name):
+            return ("refuse", 400)
+        key = name.lower()
+        if key in seen:
+            return ("refuse", 400)
+        seen[key] = value.strip(b" \t")
+    if b"transfer-encoding" in seen:
+        return ("refuse", 400)
+    length = 0
+    if b"content-length" in seen:
+        if not _M1Length.match(seen[b"content-length"]):
+            return ("refuse", 400)
+        length = int(seen[b"content-length"])
+        if length > _M1Body:
+            return ("refuse", 413)
+    elif parts[0] in (b"POST", b"PUT", b"PATCH"):
+        return ("refuse", 400)
+    if len(seen.get(b"cesr-attachment", b"")) > _M1Attach:
+        return ("refuse", 413)
+    if len(buf) < head + length:
+        return ("more",)
+    return ("ready", head + length)
+
+
+class _M1Conn:
+    """Per connection accounting held by the M1 servant."""
+
+    def __init__(self, now):
+        self.stage = bytearray()   # received, not yet handed to HIO
+        self.received = 0          # lifetime receive bytes
+        self.released = 0          # bytes handed to HIO
+        self.since = now           # input deadline start
+        self.progress = now        # last output progress
+        self.closing = False
 
 
 class _TrackingServer(serving.Server):
@@ -872,6 +1012,148 @@ class Indirector(doing.DoDoer):
         Sends message msg and loggers label if any"""
         self.client.tx(msg)  # send to remote
         logger.debug("%s sent %s:\n%s\n\n", self.hab.pre, label, bytes(msg))
+
+
+class _M1Servant(_TrackingServer):
+    """Bounded plain TCP servant for the M1 mailbox HTTP listener.
+
+    Raw input is staged here and judged by _m1Gate; HIO's Requestant only
+    ever sees one complete validated request, released at most four per
+    tick globally and one per client, round robin. Reads are one bounded
+    recv per client per tick and pause while a request is pending. Every
+    refusal before the parser answers with an empty no-store response and
+    closes. HIO's own service, serviceReqs and serviceReps run unchanged, so
+    the R3(b) attribution of _ContainedServerDoer still applies."""
+
+    Clients = 32
+    AcceptsPerTick = 4
+    ReleasesPerTick = 4
+    ReadPerTick = 8192
+    WritePerTick = 8192
+    ReceiveMax = 49152
+    InputTime = 5.0
+    OutputTime = 5.0
+    QueueMax = 16384
+
+    def __init__(self, *pa, monotonic=None, **kwa):
+        super().__init__(*pa, **kwa)
+        self.monotonic = monotonic if monotonic is not None else time.monotonic
+        self.conns = dict()
+        self.reqs = dict()   # bound to the HTTP wrapper's views by _ownedHttp
+        self.reps = dict()
+        self.turn = 0
+        self.releasedLastTick = 0
+
+    def serviceAccepts(self):
+        """Accept at most four per tick; close any beyond 32 clients."""
+        for _ in range(self.AcceptsPerTick):
+            cs, ca = self.accept()
+            if cs is None:
+                break
+            if len(self.ixes) + len(self.axes) >= self.Clients:
+                cs.close()
+                continue
+            self.axes.append((cs, ca))
+
+    def _refuse(self, ix, conn, status):
+        ix.tx(b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nCache-Control: no-store\r\n"
+              b"Connection: close\r\n\r\n" % (status, _M1Reasons[status]))
+        conn.stage.clear()
+        conn.closing = True
+
+    def _cut(self, ca, ix):
+        ix.cutoff = True
+        stream = getattr(self.reps.get(ca), "iterator", None)
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+
+    def serviceReceivesAllIx(self):
+        now = self.monotonic()
+        cas = list(self.ixes)
+        released = 0
+        start = self.turn % len(cas) if cas else 0
+        self.turn += 1
+        for k in range(len(cas)):
+            ca = cas[(start + k) % len(cas)]
+            ix = self.ixes.get(ca)
+            if ix is None:
+                continue
+            conn = self.conns.get(ca)
+            if conn is None:
+                conn = self.conns[ca] = _M1Conn(now)
+            if conn.closing or ix.cutoff:
+                continue
+            rep = self.reps.get(ca)
+            if rep is not None and rep.ended and getattr(rep, "evented", False):
+                conn.closing = True          # no keep-alive reuse after a stream
+                continue
+            if ix.rxbs or (rep is not None and not rep.ended):
+                conn.since = now             # one pending request; reads pause
+                continue
+            budget = min(self.ReadPerTick, self.ReceiveMax - conn.received)
+            if budget > 0:
+                ix.bs = budget
+                try:
+                    data = ix.receive()
+                except OSError:
+                    ix.cutoff = True
+                    continue
+                if data:
+                    conn.stage.extend(data)
+                    conn.received += len(data)
+                elif ix.cutoff:
+                    continue
+            verdict = _m1Gate(bytes(conn.stage)) if conn.stage else ("more",)
+            if verdict[0] == "refuse":
+                self._refuse(ix, conn, verdict[1])
+            elif verdict[0] == "ready":
+                if released < self.ReleasesPerTick:
+                    n = verdict[1]
+                    ix.rxbs.extend(conn.stage[:n])
+                    del conn.stage[:n]
+                    conn.released += n
+                    conn.since = now
+                    released += 1
+            elif conn.received >= self.ReceiveMax:
+                self._refuse(ix, conn, 413)
+            elif now - conn.since > self.InputTime:
+                if conn.stage:
+                    self._refuse(ix, conn, 408)
+                else:
+                    conn.closing = True
+        self.releasedLastTick = released
+        for ca in list(self.conns):
+            if ca not in self.ixes:
+                del self.conns[ca]
+
+    def serviceSendsAllIx(self):
+        now = self.monotonic()
+        for ca, ix in list(self.ixes.items()):
+            conn = self.conns.get(ca)
+            if ix.cutoff:
+                continue
+            if ix.txbs:
+                rep = self.reps.get(ca)
+                if rep is not None and getattr(rep, "evented", False) and len(ix.txbs) > self.QueueMax:
+                    self._cut(ca, ix)
+                    continue
+                try:
+                    count = ix.send(bytes(ix.txbs[:self.WritePerTick]))
+                except OSError:
+                    self._cut(ca, ix)
+                    continue
+                del ix.txbs[:count]
+                if conn is not None:
+                    if count:
+                        conn.progress = now
+                    elif now - conn.progress > self.OutputTime:
+                        self._cut(ca, ix)
+                        continue
+            elif conn is not None:
+                conn.progress = now
+            if conn is not None and conn.closing and not ix.txbs:
+                ix.cutoff = True
 
 
 class MailboxDirector(doing.DoDoer):

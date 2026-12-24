@@ -1356,3 +1356,325 @@ def test_s3_a_recipient_that_is_also_a_granted_sender_may_replay_its_inception(w
     for msg in _splitIntro(world, "A"):
         reply = svc.handle(method="POST", path="/", **request(world, msg))
         assert reply.status == 204
+
+
+# =============================================================================
+# S4: bounded transport, _ownedHttp and setupMailbox
+# =============================================================================
+
+import socket
+
+from hio.base import doing
+from keri.app import indirecting
+from keri.app.indirecting import setupMailbox, _m1Gate
+from keri.app.mailboxing import MailboxMaintenanceDoer
+
+
+def freePort():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _head(lines, line=b"POST / HTTP/1.1"):
+    return line + b"\r\n" + b"".join(h + b"\r\n" for h in lines) + b"\r\n"
+
+
+GOOD_HEADERS = [b"Host: 127.0.0.1", b"Content-Type: application/cesr", b"Content-Length: 4",
+                b"CESR-ATTACHMENT: -AAA", b"CESR-DESTINATION: BXX"]
+
+
+@pytest.mark.parametrize("buf, verdict", [
+    (b"POST / HT", ("more",)),
+    (_head(GOOD_HEADERS)[:-2], ("more",)),
+    (_head(GOOD_HEADERS), ("more",)),
+    (_head(GOOD_HEADERS) + b"abcd", ("ready", len(_head(GOOD_HEADERS)) + 4)),
+    (_head(GOOD_HEADERS) + b"abcdGET", ("ready", len(_head(GOOD_HEADERS)) + 4)),
+    (_head([b"Host: x"], line=b"GET /oobi/x/controller HTTP/1.1"), ("ready", len(_head([b"Host: x"], line=b"GET /oobi/x/controller HTTP/1.1")))),
+    (b"POST /" + b"a" * 1024 + b" HTTP/1.1\r\n", ("refuse", 414)),
+    (b"GET /" + b"a" * 1100, ("refuse", 414)),
+    (_head([b"X-%d: y" % n for n in range(33)]), ("refuse", 431)),
+    (_head([b"X-Big: " + b"y" * 32768]), ("refuse", 431)),
+    (b"GET / HTTP/1.1\r\n" + b"X: " + b"y" * 32800, ("refuse", 431)),
+    (_head(GOOD_HEADERS + [b"Content-Length: 4"]), ("refuse", 400)),
+    (_head(GOOD_HEADERS + [b"content-type: application/cesr"]), ("refuse", 400)),
+    (_head(GOOD_HEADERS + [b"Transfer-Encoding: chunked"]), ("refuse", 400)),
+    (_head([b"Content-Length: +4"]), ("refuse", 400)),
+    (_head([b"Content-Length: 16385"]), ("refuse", 413)),
+    (_head([b"Content-Length: 4", b"CESR-ATTACHMENT: " + b"A" * 24577]), ("refuse", 413)),
+    (_head([b"Host: x"]), ("refuse", 400)),                      # POST without a length
+    (b"POST / HTTP/1.1\nHost: x\n\n", ("refuse", 400)),            # bare LF
+    (_head([b" folded: x"]), ("refuse", 400)),
+    (_head([b"No-Colon"]), ("refuse", 400)),
+    (_head([], line=b"POST /  HTTP/1.1"), ("refuse", 400)),
+    (_head([], line=b"POST / HTTP/2.0"), ("refuse", 400)),
+    (_head([], line=b"POST http://x/ HTTP/1.1"), ("refuse", 400)),
+])
+def test_s4_gate_verdicts(buf, verdict):
+    assert _m1Gate(bytes(buf)) == verdict
+
+
+class Wire:
+    """setupMailbox on 127.0.0.1 driven by a Doist; raw socket clients."""
+
+    def __init__(self, tmp, **kw):
+        self.port = freePort()
+        self.world = World(tmp, port=self.port)
+        self.world.provision()
+        self.owned = []
+        self.codes = []
+        self.mono = [1000.0]
+        self.doers = setupMailbox(hby=self.world.hby, hab=self.world.hab, mbx=self.world.mbx,
+                                  httpHost="127.0.0.1", httpPort=self.port, owner=self.owned.append,
+                                  diagnostic=self.codes.append, **kw)
+        self.servant = self.owned[0]
+        self.servant.monotonic = lambda: self.mono[0]
+        self.doist = doing.Doist(tock=0.03125, limit=60.0, doers=list(self.doers))
+        self.doist.enter()
+
+    def tick(self, n=1):
+        for _ in range(n):
+            self.doist.recur()
+            time.sleep(0.002)
+
+    def connect(self):
+        c = socket.create_connection(("127.0.0.1", self.port))
+        c.setblocking(False)
+        self.tick(2)
+        return c
+
+    def read(self, c, ticks=40, until=None):
+        out = bytearray()
+        for _ in range(ticks):
+            self.tick()
+            try:
+                data = c.recv(65536)
+                if not data:
+                    out.extend(b"<EOF>")
+                    break
+                out.extend(data)
+            except BlockingIOError:
+                pass
+            if until is not None and until in out:
+                break
+        return bytes(out)
+
+    def close(self):
+        self.doist.exit()
+        self.world.close()
+
+
+@pytest.fixture
+def wire(tmp_path):
+    w = Wire(tmp_path)
+    yield w
+    w.close()
+
+
+def rawRequest(world, msg, path=b"/", extra=b""):
+    body, atc = split(msg)
+    return (b"POST " + path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/cesr\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\nCESR-ATTACHMENT: " + atc +
+            b"\r\nCESR-DESTINATION: " + world.M.encode() + b"\r\n" + extra + b"\r\n" + body)
+
+
+def _status(resp):
+    return int(resp.split(b" ", 2)[1]) if resp.startswith(b"HTTP/1.1 ") else None
+
+
+def test_s4_setup_mailbox_admission(tmp_path):
+    port = freePort()
+    w = World(tmp_path, port=port)
+    try:
+        kw = dict(hby=w.hby, hab=w.hab, mbx=w.mbx, httpHost="127.0.0.1", httpPort=port,
+                  owner=lambda r: None, diagnostic=lambda c: None)
+        with pytest.raises(MailboxPolicyError):
+            setupMailbox(**kw)                               # not provisioned
+        w.provision()
+        for bad, exc in [(dict(httpHost="0.0.0.0"), ValueError), (dict(httpHost="localhost"), ValueError),
+                         (dict(httpPort=True), TypeError), (dict(httpPort=0), ValueError),
+                         (dict(httpPort=65536), ValueError), (dict(httpPort=str(port)), TypeError),
+                         (dict(httpPort=freePort()), ValueError),      # not the bound location
+                         (dict(owner=None), TypeError), (dict(diagnostic=None), TypeError),
+                         (dict(hab=w.remotes["A"][1]), MailboxPolicyError)]:
+            with pytest.raises(exc):
+                setupMailbox(**dict(kw, **bad))
+        owned = []
+        doers = setupMailbox(**dict(kw, owner=owned.append))
+        assert len(doers) == 2 and isinstance(doers[1], MailboxMaintenanceDoer)
+        assert isinstance(doers[0], indirecting._ContainedServerDoer)
+        assert [type(o).__name__ for o in owned] == ["_M1Servant", "Server"]
+        with pytest.raises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()   # nothing bound yet
+    finally:
+        w.close()
+
+
+def test_s4_forward_and_read_over_the_wire(wire):
+    w = wire.world
+    child = childMsg(w)
+    c = wire.connect()
+    c.sendall(rawRequest(w, fwdMsg(w, child=child)))
+    resp = wire.read(c, until=b"\r\n\r\n")
+    assert _status(resp) == 204
+    assert w.mbx.readDelivery(topic=f"{w.A}/receipt", on=0) == expectedPayload(child)
+    r = wire.connect()
+    r.sendall(rawRequest(w, qryMsg(w, "A", {"/receipt": 0})))
+    resp = wire.read(r, until=b"data: ")
+    resp += wire.read(r, ticks=10, until=b"\n\n")
+    assert _status(resp) == 200 and b"text/event-stream" in resp.lower() and b"no-store" in resp
+    assert b"retry: 5000\n\n" in resp and b"id: 0\nevent: /receipt\nretry: 5000\ndata: " in resp
+
+
+def test_s4_controller_oobi_and_routing_over_the_wire(wire):
+    w = wire.world
+    c = wire.connect()
+    c.sendall(b"GET /oobi/" + w.M.encode() + b"/controller HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    resp = wire.read(c, until=b"<EOF>")
+    assert _status(resp) == 200 and b"keri-aid: " + w.M.encode().lower() in resp.lower()
+    for req, status in [(b"GET /receipts HTTP/1.1\r\nHost: x\r\n\r\n", 404),
+                        (b"OPTIONS / HTTP/1.1\r\nHost: x\r\n\r\n", 405),
+                        (b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", 405)]:
+        c = wire.connect()
+        c.sendall(req)
+        assert _status(wire.read(c, until=b"\r\n\r\n")) == status
+
+
+@pytest.mark.parametrize("req, status", [
+    (b"POST /" + b"a" * 1100 + b" HTTP/1.1\r\n", 414),
+    (_head([b"X-%d: y" % n for n in range(33)]), 431),
+    (_head([b"Content-Length: 4", b"Content-Length: 4"]), 400),
+    (_head([b"Transfer-Encoding: chunked"]), 400),
+    (_head([b"Content-Length: 16385"]), 413),
+])
+def test_s4_refusals_before_the_parser_close_the_connection(wire, req, status):
+    c = wire.connect()
+    c.sendall(req)
+    resp = wire.read(c, until=b"<EOF>")
+    assert _status(resp) == status and resp.endswith(b"<EOF>")
+    assert wire.world.mbx.readDelivery(topic=f"{wire.world.A}/receipt", on=0) is None
+
+
+def test_s4_a_fragmented_request_is_assembled(wire):
+    w = wire.world
+    c = wire.connect()
+    data = rawRequest(w, fwdMsg(w))
+    for i in range(0, len(data), 97):
+        c.sendall(data[i:i + 97])
+        wire.tick()
+    assert _status(wire.read(c, until=b"\r\n\r\n")) == 204
+
+
+def test_s4_reads_are_bounded_per_client_per_tick(wire):
+    w = wire.world
+    c = wire.connect()
+    body = b"x" * 16000
+    c.sendall(_head([b"Content-Type: application/cesr", b"Content-Length: 16000", b"CESR-ATTACHMENT: -AAA",
+                     b"CESR-DESTINATION: " + w.M.encode()]) + body)
+    time.sleep(0.05)
+    seen = []
+    for _ in range(4):
+        wire.doist.recur()
+        seen.append(max([len(s.stage) + s.released for s in wire.servant.conns.values()] or [0]))
+    assert seen[0] <= 8192 and all(b - a <= 8192 for a, b in zip(seen, seen[1:]))
+
+
+def test_s4_slow_input_times_out_408(wire):
+    c = wire.connect()
+    c.sendall(b"POST / HTTP/1.1\r\nHost: x\r\n")
+    wire.tick(3)
+    wire.mono[0] += 5.01
+    resp = wire.read(c, until=b"<EOF>")
+    assert _status(resp) == 408
+
+
+def test_s4_accepts_are_bounded(wire):
+    clients = [socket.create_connection(("127.0.0.1", wire.port)) for _ in range(40)]
+    try:
+        time.sleep(0.05)
+        wire.doist.recur()
+        assert len(wire.servant.ixes) <= 4
+        wire.tick(20)
+        assert len(wire.servant.ixes) == 32
+    finally:
+        for c in clients:
+            c.close()
+
+
+def test_s4_complete_requests_are_released_at_most_four_per_tick(wire):
+    w, clock = wire.world, None
+    clients = [wire.connect() for _ in range(6)]
+    for n, c in enumerate(clients):
+        c.sendall(b"GET /oobi/" + w.M.encode() + b"/controller HTTP/1.1\r\nHost: x\r\n\r\n")
+    time.sleep(0.05)
+    wire.doist.recur()
+    assert wire.servant.releasedLastTick <= 4
+    wire.tick(10)
+    assert all(_status(wire.read(c, until=b"\r\n\r\n")) == 200 for c in clients)
+
+
+def test_s4_no_keep_alive_after_a_stream(wire):
+    w = wire.world
+    r = wire.connect()
+    r.sendall(rawRequest(w, qryMsg(w, "A", {"/receipt": 0})))
+    assert _status(wire.read(r, until=b"retry: 5000")) == 200
+    wire.mono[0] += 25.1
+    w_svc = wire.doers[1].service
+    for s in list(w_svc.streams):
+        s.start -= 25.1
+    resp = wire.read(r, ticks=80, until=b"<EOF>")
+    assert resp.endswith(b"<EOF>")
+
+
+def test_s4_maintenance_ends_the_graph_on_a_broken_deny_control(wire):
+    os.remove(os.path.join(wire.world.root, "mailbox-deny.json"))
+    with pytest.raises(MailboxPolicyError):
+        for _ in range(20):
+            wire.doist.recur()
+            time.sleep(0.02)
+    assert "mailbox.policy.fault" in wire.codes
+
+
+def test_s4_maintenance_reaps_streams_past_their_lifetime(served):
+    w, clock = served.world, served.clock
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}))
+    assert svcStreams(served) == 1
+    clock.advance(25.01)
+    served.svc.check()
+    assert svcStreams(served) == 0
+
+
+@pytest.mark.parametrize("buf", [b"GET / HTTP/1.1\r\nHost: x\nX: y\r\n\r\n",
+                                 b"GET / HTTP/1.1\r\nHost: x\rX: y\r\n\r\n",
+                                 _head([b"Host: x"], line=b"GET http://x/ HTTP/1.1"),
+                                 _head([b"Host: x"], line=b"GET * HTTP/1.1")])
+def test_s4_gate_refuses_bare_line_ends_and_non_origin_targets(buf):
+    assert _m1Gate(buf) == ("refuse", 400)
+
+
+def test_s4_reads_pause_while_a_request_is_pending(wire):
+    w = wire.world
+    r = wire.connect()
+    r.sendall(rawRequest(w, qryMsg(w, "A", {"/receipt": 0})))
+    assert _status(wire.read(r, until=b"retry: 5000")) == 200
+    conn = next(iter(wire.servant.conns.values()))
+    before = conn.received
+    r.sendall(b"GET /oobi/" + w.M.encode() + b"/controller HTTP/1.1\r\nHost: x\r\n\r\n")
+    wire.tick(10)
+    assert conn.received == before and not conn.stage
+
+
+def test_s4_a_connection_receives_at_most_49152_bytes(wire):
+    w = wire.world
+    c = wire.connect()
+    pad = b"X-Pad: " + b"p" * 15000
+    get = b"GET /oobi/" + w.M.encode() + b"/controller HTTP/1.1\r\nHost: x\r\n" + pad + b"\r\n\r\n"
+    for _ in range(3):
+        c.sendall(get)
+        assert _status(wire.read(c, until=w.M.encode())) == 200
+        wire.tick(4)
+    c.sendall(get)
+    resp = wire.read(c, until=b"<EOF>")
+    assert _status(resp) == 413 and resp.endswith(b"<EOF>")

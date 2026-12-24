@@ -22,7 +22,9 @@ import stat
 import time
 from dataclasses import dataclass
 
+import falcon
 import lmdb
+from hio.base import doing
 
 from ..kering import Roles, Kinds, Version
 from ..core import Prefixer, Parser, SerderKERI
@@ -685,11 +687,17 @@ class MailboxService:
         return True
 
     def check(self):
-        """Maintenance recheck, at least every 250 ms of scheduled service."""
+        """Maintenance recheck, at least every 250 ms of scheduled service:
+        rereads the deny control, prunes expired replay markers and reaps
+        streams past their lifetime whose connection stopped iterating."""
         if self.fault is not None:
             raise MailboxPolicyError("mailbox service faulted")
         self._revoked()
         self.mbx.pruneReplay(now=self._now(), counts=self.counts)
+        now = self.monotonic()
+        for stream in list(self.streams):
+            if now - stream.start > self.StreamLife:
+                stream.close()
 
     # --- dispatch -------------------------------------------------------------------
 
@@ -955,3 +963,47 @@ class _Stream:
         if not self.ended:
             self.ended = True
             self.service.streams.discard(self)
+
+
+class MailboxSink:
+    """Falcon sink adapting every request to MailboxService.handle. Headers
+    arrive single valued: the M1 servant refused duplicates before parsing."""
+
+    def __init__(self, service):
+        self.service = service
+
+    def __call__(self, req, rep, **kwa):
+        headers = list(req.headers.items())
+        body = req.bounded_stream.read() if req.method == "POST" else b""
+        reply = self.service.handle(method=req.method, path=req.path, headers=headers, body=body)
+        rep.status = falcon.code_to_http_status(reply.status)
+        for name, value in reply.headers:
+            if name.lower() == "content-type":
+                rep.content_type = value
+            else:
+                rep.set_header(name, value)
+        if isinstance(reply.body, (bytes, bytearray)):
+            if reply.status != 204:
+                rep.data = bytes(reply.body)
+        else:
+            rep.stream = reply.body
+
+
+def mailboxApp(service, errorHandler):
+    """A fresh Falcon app, CORS off, every path through MailboxSink."""
+    app = falcon.App(cors_enable=False)
+    app.add_error_handler(Exception, errorHandler)
+    app.add_sink(MailboxSink(service), prefix="/")
+    return app
+
+
+class MailboxMaintenanceDoer(doing.Doer):
+    """Runs MailboxService.check every tock (0.25 s). Raising ends the graph."""
+
+    def __init__(self, service, tock=0.25, **kwa):
+        super().__init__(tock=tock, **kwa)
+        self.service = service
+
+    def recur(self, tyme):
+        self.service.check()
+        return False
