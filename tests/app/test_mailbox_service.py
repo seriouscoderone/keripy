@@ -1781,3 +1781,19 @@ def test_the_transport_drives_the_service_tick(wire):
     for _ in range(3):
         wire.doist.recur()
     assert len(calls) == 3
+
+
+def test_sse_budget_holds_however_often_one_stream_is_polled_in_a_tick(served):
+    w, clock, svc = served.world, served.clock, served.svc
+    for n in range(8):
+        clock.advance(0.001)
+        assert served.post(fwdMsg(w, child=childMsg(w, url=f"http://127.0.0.1:{n + 40}/"),
+                                  stamp=_stamp(clock.now()))).status == 204
+    clock.advance(0.001)
+    reply = served.post(qryMsg(w, "A", {"/receipt": 0}, stamp=_stamp(clock.now())))
+    clock.tick()
+    assert next(reply.body) == b"retry: 5000\n\n"
+    clock.tick()
+    assert sum(bool(next(reply.body)) for _ in range(8)) == 4      # one tick, eight polls
+    clock.tick()
+    assert sum(bool(next(reply.body)) for _ in range(8)) == 4
