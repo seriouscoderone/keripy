@@ -354,6 +354,7 @@ import socket
 
 from keri.app import Poster, habbing as _habbing
 from keri.app.habbing import Habery
+from keri.app.configing import Configer
 from keri.app.forwarding import introduce
 from keri.app.indirecting import setupMailbox
 from keri.app.mailboxing import (provisionMailbox, publishMailboxDeny, readMailboxPolicy,
@@ -366,6 +367,12 @@ from keri.recording import OobiRecord
 from keri.help import helping
 
 M1_TOCK = 0.01
+
+
+def _ownCf(name, base, head):
+    """Habery's default Configer ignores headDirPath and writes $HOME/.keri/cf;
+    every persistent store here keeps its config under its own head."""
+    return Configer(name=name, base=base, temp=False, reopen=True, headDirPath=head)
 
 
 def _freePort():
@@ -427,14 +434,14 @@ class M1Net:
         self.port = _freePort()
         self.url = f"http://127.0.0.1:{self.port}/"
         self.mhby = Habery(name="post", base="east", temp=False, headDirPath=self.root,
-                           salt=Salter().qb64, version=Vrsn_2_0)
+                           cf=_ownCf("post", "east", self.root), salt=Salter().qb64, version=Vrsn_2_0)
         self.m = self.mhby.makeHab(name="box", transferable=False)
         self.M = self.m.pre
         self.mbx = Mailboxer(name="box", base="east", headDirPath=self.root, temp=False)
         self.stores = {}
         for tag, name in (("A", "alice"), ("B", "bob"), ("S", "sam")):
-            hby = Habery(name=name, base="", temp=False, headDirPath=str(tmp / name), salt=Salter().qb64,
-                         version=Vrsn_2_0)
+            hby = Habery(name=name, base="", temp=False, headDirPath=str(tmp / name),
+                         cf=_ownCf(name, "", str(tmp / name)), salt=Salter().qb64, version=Vrsn_2_0)
             self.stores[tag] = (hby, hby.makeHab(name=name, transferable=False))
         self.A, self.B, self.S = (self.hab(t).pre for t in "ABS")
         mdb = self.mhby.db
@@ -751,8 +758,8 @@ def test_m1_f4_refusals_are_exact_and_leave_no_durable_trace(m1):
         hp, body = _headerPairs(m1, msg)
         expect(_raw(dict(headers=hp, body=body)), status, label)
     # pending authentication: an unknown signer and an unsolicited KEL listing M as witness
-    xhby = Habery(name="xavier", base="", temp=False, headDirPath=str(m1.tmp / "xavier"), salt=Salter().qb64,
-                  version=Vrsn_2_0)
+    xhby = Habery(name="xavier", base="", temp=False, headDirPath=str(m1.tmp / "xavier"),
+                  cf=_ownCf("xavier", "", str(m1.tmp / "xavier")), salt=Salter().qb64, version=Vrsn_2_0)
     try:
         xs = xhby.makeHab(name="xs", transferable=False)
         hp, body = _headerPairs(m1, _fwd(m1, m1.A, "receipt", _child(xs, 9), sender="S"))
@@ -1019,7 +1026,10 @@ def test_m1_mailbox_modules_run_with_cli_and_tel_poisoned(tmp_path):
         def ingest(db, msgs, local=False):
             rvy = Revery(db=db, rtr=Router()); kvy = Kevery(db=db, lax=False, local=local, rvy=rvy)
             kvy.registerReplyRoutes(router=rvy.rtr); Parser(framed=True, kvy=kvy, rvy=rvy).parse(ims=bytearray(msgs))
-        hby = Habery(name="post", base="east", temp=False, headDirPath=root, salt=Salter().qb64, version=Vrsn_2_0)
+        from keri.app.configing import Configer
+        cf = Configer(name="post", base="east", temp=False, reopen=True, headDirPath=root)
+        hby = Habery(name="post", base="east", temp=False, headDirPath=root, cf=cf, salt=Salter().qb64,
+                     version=Vrsn_2_0)
         m = hby.makeHab(name="box", transferable=False)
         mbx = storing.Mailboxer(name="box", base="east", headDirPath=root, temp=False)
         rh = Habery(name="r", temp=True, salt=Salter().qb64, version=Vrsn_2_0)

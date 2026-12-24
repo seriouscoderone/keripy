@@ -322,6 +322,7 @@ from keri.kering import Roles
 from keri.core import Salter, Kevery, Parser
 from keri.core import routing
 from keri.app import habbing, openHby
+from keri.app.configing import Configer
 from keri.app import mailboxing
 from keri.app.mailboxing import (MailboxPolicyError, MailboxPartialError, Binding, Grant,
                                  decodeBinding, readMailboxPolicy, assertWitnessEligible,
@@ -349,6 +350,8 @@ class World:
         os.mkdir(self.root, 0o700)
         self.port = port
         self.hby = habbing.Habery(name="post", base="east", temp=False, headDirPath=self.root,
+                                  cf=Configer(name="post", base="east", temp=False, reopen=True,
+                                              headDirPath=self.root),
                                   salt=Salter(raw=b"w102-m-salt-0001").qb64)
         self.hab = self.hby.makeHab(name="box", transferable=False)
         self.M = self.hab.pre
