@@ -11,7 +11,52 @@ from dataclasses import dataclass
 from hio.base import doing
 from hio.help import decking, ogler
 
+from ..kering import Version
+from .habbing import Habery
+from .indirecting import _ownedHttp, _witnessHttpError, _W1Limits
+from .watchserving import (WatchService, WatcherPolicyError, EvidenceDoer, ReplyDoer, watchApp,
+                           checkWatcherStores)
+
 logger = ogler.getLogger()
+
+
+def setupWatcher(*, hby, hab, httpHost, httpPort, owner, diagnostic):
+    """Assemble the W1 standalone watcher over admitted, borrowed handles.
+
+    Requires the open persistent V2 Habery of one completely provisioned
+    watcher root (exactly its ks, db and cf stores, an empty configuration),
+    hab the bound local W, the literal loopback host, the bound integer port
+    and callable owner(resource) and diagnostic(fixed_code). Validates before
+    allocating and constructs no fallback identity, listener, client or store:
+    no receipt, query, OOBI resolution, mailbox, registry or TEL component.
+    The HTTP servant and wrapper are registered with owner on construction and
+    nothing binds here. The driver prepends HaberyDoer; one Doist owns
+    recurrence.
+
+    Returns:
+        doers (list): [contained HTTP server doer, EvidenceDoer, ReplyDoer]"""
+    if not callable(owner) or not callable(diagnostic):
+        raise TypeError("owner and diagnostic must be callable")
+    if type(httpHost) is not str or httpHost != "127.0.0.1":
+        raise ValueError("watcher listens on 127.0.0.1 only")
+    if type(httpPort) is not int:
+        raise TypeError("httpPort must be an int")
+    if not 1 <= httpPort <= 65535:
+        raise ValueError("httpPort out of range")
+    if (not isinstance(hby, Habery) or hby.temp or not hby.db.opened or not hby.ks.opened
+            or getattr(hby, "version", Version).major != Version.major):
+        raise ValueError("watcher needs an open persistent V2 Habery")
+    if hby.habs.get(getattr(hab, "pre", None)) is not hab:
+        raise WatcherPolicyError("hab is not this habery's identifier")
+    service = WatchService(hby=hby, hab=hab, diagnostic=diagnostic)
+    checkWatcherStores(hby=hby, binding=service.binding)
+    if service.binding.http_port != httpPort:
+        raise ValueError("httpPort is not the bound location")
+    app = watchApp(service, errorHandler=_witnessHttpError(diagnostic, code="watcher.http.unhandled"))
+    httpDoer = _ownedHttp(host=httpHost, port=httpPort, app=app, owner=owner, diagnostic=diagnostic,
+                          limits=_W1Limits)
+    httpDoer.server.servant.onTick = service.beginTick
+    return [httpDoer, EvidenceDoer(service=service), ReplyDoer(service=service)]
 
 Stateage = namedtuple("Stateage", 'even ahead behind duplicitous')
 

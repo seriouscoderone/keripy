@@ -7,6 +7,7 @@ simple indirect mode demo support classes
 """
 import datetime
 import inspect
+from collections import namedtuple
 import platform
 import re
 import falcon
@@ -411,18 +412,22 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
     return doers
 
 
-def _ownedHttp(*, host, port, app, owner, diagnostic, mailbox=False):
+def _ownedHttp(*, host, port, app, owner, diagnostic, mailbox=False, limits=None):
     """Construct the owned plain HTTP servant and its HIO wrapper.
 
     Each is registered with owner immediately on construction, before enter;
     nothing binds here. On a registration failure the unregistered object is
     closed and the failure propagates. With diagnostic the doer is the R3(b)
     _ContainedServerDoer, otherwise the plain HIO ServerDoer. mailbox selects
-    the bounded M1 servant in place of the witness _TrackingServer.
+    the bounded M1 servant in place of the witness _TrackingServer. limits, a
+    private _HttpLimits such as _W1Limits, selects the same bounded servant
+    with those limits instead of the M1 ones.
 
     Returns:
         doer (http.ServerDoer): the HTTP server doer"""
-    if mailbox:
+    if limits is not None:
+        servant = _M1Servant(ha=(host, port), eha=None, bs=limits.read, wl=None, tymeout=0.0, limits=limits)
+    elif mailbox:
         servant = _M1Servant(ha=(host, port), eha=None, bs=_M1Servant.ReadPerTick, wl=None, tymeout=0.0)
     else:
         servant = _TrackingServer(ha=(host, port), eha=None, bufsize=8096, wl=None,
@@ -430,7 +435,7 @@ def _ownedHttp(*, host, port, app, owner, diagnostic, mailbox=False):
     _witnessRegister(owner, servant, servant.close)
     server = http.Server(host=host, port=port, app=app, servant=servant)
     _witnessRegister(owner, server, server.close)
-    if mailbox:
+    if mailbox or limits is not None:
         servant.reqs, servant.reps = server.reqs, server.reps
     if diagnostic is not None:
         return _ContainedServerDoer(server=server, diagnostic=diagnostic)
@@ -484,23 +489,38 @@ _M1Length = re.compile(rb"\A[0-9]{1,9}\Z")
 _M1Reasons = {400: b"Bad Request", 408: b"Request Timeout", 413: b"Content Too Large",
               414: b"URI Too Long", 431: b"Request Header Fields Too Large"}
 
+# The bounded servant's limits. The mailbox keeps the _M1Servant class values
+# and the _m1Gate defaults; a watcher passes _W1Limits (P7-W1 Limits table).
+_HttpLimits = namedtuple("_HttpLimits", ("clients accepts releases read write receive input output queue "
+                                         "line head headers headerBytes body attach oneShot"))
+_W1Limits = _HttpLimits(clients=16, accepts=2, releases=2, read=4096, write=4096,
+                        receive=1024 + 2 + 8192 + 2 + 32768, input=5.0, output=2.0, queue=32768,
+                        line=1024, head=1024 + 2 + 8192 + 2, headers=24, headerBytes=8192, body=32768,
+                        attach=4096, oneShot=True)
 
-def _m1Gate(buf):
+
+def _m1Gate(buf, limits=None):
     """Judge one staged M1 request before HIO sees any of it.
 
     Returns ("more",) while incomplete, ("refuse", status) for a request that
     must be refused before the parser, or ("ready", n) when the first n bytes
     are one complete request: CRLF framing, origin-form target, HTTP/1.x, at
     most 32 unique headers, no transfer coding, one decimal Content-Length
-    (required for bodies) within the body and attachment limits."""
+    (required for bodies) within the body and attachment limits. limits, an
+    _HttpLimits, replaces the M1 line, head, header count, body and
+    attachment limits and adds its aggregate limit on the header lines (each
+    with its CRLF, after the request line and before the empty line)."""
+    lineMax, headMax, headersMax, bodyMax, attachMax, headerBytes = (
+        (_M1Line, _M1Head, _M1Headers, _M1Body, _M1Attach, None) if limits is None
+        else (limits.line, limits.head, limits.headers, limits.body, limits.attach, limits.headerBytes))
     lineEnd = buf.find(b"\r\n")
     if lineEnd < 0:
-        if len(buf) > _M1Line:
+        if len(buf) > lineMax:
             return ("refuse", 414)
         if b"\n" in buf or b"\r" in buf[:-1]:
             return ("refuse", 400)
         return ("more",)
-    if lineEnd > _M1Line:
+    if lineEnd > lineMax:
         return ("refuse", 414)
     parts = buf[:lineEnd].split(b" ")
     if (len(parts) != 3 or not _M1Token.match(parts[0]) or not parts[1].startswith(b"/")
@@ -511,12 +531,14 @@ def _m1Gate(buf):
     if b"\n" in region.replace(b"\r\n", b"") or b"\r" in region.replace(b"\r\n", b"")[:-1]:
         return ("refuse", 400)
     if end < 0:
-        if len(buf) > _M1Head or buf.count(b"\r\n") - 1 > _M1Headers:
+        if (len(buf) > headMax or buf.count(b"\r\n") - 1 > headersMax
+                or (headerBytes is not None and len(buf) - lineEnd - 2 > headerBytes + 2)):
             return ("refuse", 431)
         return ("more",)
     head = end + 4
     lines = buf[lineEnd + 2:end].split(b"\r\n") if end > lineEnd else []
-    if head > _M1Head or len(lines) > _M1Headers:
+    if (head > headMax or len(lines) > headersMax
+            or (headerBytes is not None and end + 2 - (lineEnd + 2) > headerBytes)):
         return ("refuse", 431)
     seen = {}
     for line in lines:
@@ -534,11 +556,11 @@ def _m1Gate(buf):
         if not _M1Length.match(seen[b"content-length"]):
             return ("refuse", 400)
         length = int(seen[b"content-length"])
-        if length > _M1Body:
+        if length > bodyMax:
             return ("refuse", 413)
     elif parts[0] in (b"POST", b"PUT", b"PATCH"):
         return ("refuse", 400)
-    if len(seen.get(b"cesr-attachment", b"")) > _M1Attach:
+    if len(seen.get(b"cesr-attachment", b"")) > attachMax:
         return ("refuse", 413)
     if len(buf) < head + length:
         return ("more",)
@@ -1024,7 +1046,12 @@ class _M1Servant(_TrackingServer):
     recv per client per tick and pause while a request is pending. Every
     refusal before the parser answers with an empty no-store response and
     closes. HIO's own service, serviceReqs and serviceReps run unchanged, so
-    the R3(b) attribution of _ContainedServerDoer still applies."""
+    the R3(b) attribution of _ContainedServerDoer still applies.
+
+    limits, an _HttpLimits, replaces the class limits for this instance (the
+    watcher). Its oneShot serves one request per connection: reads stop after
+    the first release, the connection closes once that response is sent, and
+    any response, not only a stream, is cut beyond the output queue limit."""
 
     Clients = 32
     AcceptsPerTick = 4
@@ -1036,9 +1063,16 @@ class _M1Servant(_TrackingServer):
     OutputTime = 5.0
     QueueMax = 16384
 
-    def __init__(self, *pa, monotonic=None, **kwa):
+    def __init__(self, *pa, monotonic=None, limits=None, **kwa):
         super().__init__(*pa, **kwa)
         self.monotonic = monotonic if monotonic is not None else time.monotonic
+        self.limits = limits
+        self.oneShot = False
+        if limits is not None:
+            self.Clients, self.AcceptsPerTick, self.ReleasesPerTick = limits.clients, limits.accepts, limits.releases
+            self.ReadPerTick, self.WritePerTick, self.ReceiveMax = limits.read, limits.write, limits.receive
+            self.InputTime, self.OutputTime, self.QueueMax = limits.input, limits.output, limits.queue
+            self.oneShot = limits.oneShot
         self.conns = dict()
         self.reqs = dict()   # bound to the HTTP wrapper's views by _ownedHttp
         self.reps = dict()
@@ -1092,6 +1126,10 @@ class _M1Servant(_TrackingServer):
             if rep is not None and rep.ended and getattr(rep, "evented", False):
                 conn.closing = True          # no keep-alive reuse after a stream
                 continue
+            if self.oneShot and conn.released:
+                if not ix.rxbs and (rep is None or rep.ended):
+                    conn.closing = True      # one request per connection
+                continue
             if ix.rxbs or (rep is not None and not rep.ended):
                 conn.since = now             # one pending request; reads pause
                 continue
@@ -1108,7 +1146,7 @@ class _M1Servant(_TrackingServer):
                     conn.received += len(data)
                 elif ix.cutoff:
                     continue
-            verdict = _m1Gate(bytes(conn.stage)) if conn.stage else ("more",)
+            verdict = _m1Gate(bytes(conn.stage), self.limits) if conn.stage else ("more",)
             if verdict[0] == "refuse":
                 self._refuse(ix, conn, verdict[1])
             elif verdict[0] == "ready":
@@ -1139,7 +1177,8 @@ class _M1Servant(_TrackingServer):
                 continue
             if ix.txbs:
                 rep = self.reps.get(ca)
-                if rep is not None and getattr(rep, "evented", False) and len(ix.txbs) > self.QueueMax:
+                if (rep is not None and (self.oneShot or getattr(rep, "evented", False))
+                        and len(ix.txbs) > self.QueueMax):
                     self._cut(ca, ix)
                     continue
                 try:
