@@ -177,13 +177,17 @@ def _validators():
     from keri.cli.common import catalog
     spec = catalog.describe(("node", "run"))
     out = {}
-    for kind, name, embedded in (("ready", "node-ready-v1.schema.json", spec["item_schema"]),
-                                 ("stopped", "node-run-result-v1.schema.json", spec["result_schema"])):
-        with open(os.path.join(SCHEMA_DIR, name), "rb") as f:
-            packaged = json.loads(f.read())
-        assert packaged == embedded, kind                         # one schema, two published copies
-        Draft202012Validator.check_schema(packaged)
-        out[kind] = Draft202012Validator(packaged, registry=Registry())   # no remote references
+    for kind, stem, embedded in (("ready", "node-ready", spec["item_schema"]),
+                                 ("stopped", "node-run-result", spec["result_schema"])):
+        packaged = []
+        for version in ("1", "2"):
+            with open(os.path.join(SCHEMA_DIR, f"{stem}-v{version}.schema.json"), "rb") as f:
+                packaged.append(json.loads(f.read()))
+            Draft202012Validator.check_schema(packaged[-1])
+        # M1 (W-97 N, W-104/Q1 erratum): the descriptor embeds exactly the two packaged files under anyOf
+        assert embedded == {"anyOf": packaged}, kind
+        out[kind] = Draft202012Validator(packaged[0], registry=Registry())     # witness output stays v1
+        out[kind + "-v2"] = Draft202012Validator(packaged[1], registry=Registry())
     return out
 
 

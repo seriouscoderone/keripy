@@ -144,3 +144,98 @@ def test_r_installed_help_runs_cleanly(built):
     r = _installed_kli(built, ["--help"])
     assert r.returncode == 0 and r.stdout.startswith("usage: kli"), (r.returncode, r.stdout[:120], r.stderr[-300:])
     assert "klid" not in r.stdout
+
+
+# ---------------------------------------------------------------------------
+# M1 Wave 3 join (W-97 P7-M1 F7): the mailbox role from the clean install
+# ---------------------------------------------------------------------------
+
+M1_MODULES = ("keri/app/mailboxing.py", "keri/app/indirecting.py", "keri/app/storing.py",
+              "keri/cli/services/node_mailbox.py", "keri/cli/services/node_runtime.py",
+              "keri/cli/services/node_admission.py", "keri/cli/services/node_planning.py",
+              "keri/cli/services/node_coordination.py", "keri/cli/services/node_daemon.py",
+              "keri/cli/commands/node/run.spec.json", "keri/cli/commands/node/start.spec.json",
+              "keri/cli/common/schemas/node-profile-v2.schema.json",
+              "keri/cli/common/schemas/node-ready-v2.schema.json",
+              "keri/cli/common/schemas/node-run-result-v2.schema.json")
+
+
+def _installed_python(built, code):
+    built["home"].mkdir(exist_ok=True)
+    return subprocess.run([str(built["venv"] / "bin" / "python"), "-I", "-c", code], capture_output=True, text=True,
+                          timeout=180, cwd=str(built["home"]), stdin=subprocess.DEVNULL,
+                          env=_pkg._cold_env(built["home"]))
+
+
+def test_f7_wheel_sdist_and_install_carry_the_m1_modules_byte_for_byte(built):
+    local = {rel: (ROOT / "src" / rel).read_bytes() for rel in M1_MODULES}
+    with zipfile.ZipFile(built["wheel"]) as z:
+        assert {rel: z.read(rel) for rel in M1_MODULES} == local
+    with zipfile.ZipFile(built["wheel_from_sdist"]) as z:
+        assert {rel: z.read(rel) for rel in M1_MODULES} == local
+    with tarfile.open(built["sdist"]) as t:
+        members = {m.name.split("/", 1)[1]: m for m in t.getmembers() if m.isfile()}
+        assert {rel: t.extractfile(members["src/" + rel]).read() for rel in M1_MODULES} == local
+    site = pathlib.Path(_pkg._site_packages(built["venv"]))
+    assert {rel: (site / rel).read_bytes() for rel in M1_MODULES} == local
+
+
+def test_f7_the_installed_catalog_has_four_node_leaves_and_two_roles(built):
+    r = _installed_kli(built, ["capabilities", "--output", "json"])
+    assert r.returncode == 0 and r.stderr == "", r.stderr[-400:]
+    paths = sorted(" ".join(d["path"]) for d in json.loads(r.stdout)["data"]["commands"])
+    assert [p for p in paths if p.startswith("node ")] == ["node run", "node start", "node status", "node stop"]
+    for leaf in ("run", "start"):
+        r = _installed_kli(built, ["schema", "node", leaf, "--output", "json"])
+        assert r.returncode == 0, r.stderr[-400:]
+        d = json.loads(r.stdout)["data"]
+        assert d["input_schema"]["properties"]["role"] == {"type": "string", "enum": ["witness", "mailbox"],
+                                                           "default": "witness"}
+        ready = d["item_schema"] if leaf == "run" else d["result_schema"]
+        assert [b["$id"] for b in ready["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2"]
+    r = _installed_kli(built, ["node", "run", "--role", "watcher", "--head-dir", "/virtual/m1", "--name", "a",
+                               "--base", "", "--alias", "b", "--http", "5999", "--no-tcp", "--expected-aid", "BAAA",
+                               "--yes", "--output", "json"])
+    env = json.loads(r.stdout)
+    assert r.returncode == 2 and env["error"]["code"] == "UNSUPPORTED_CAPABILITY"   # still-gated negative role
+
+
+def test_f7_the_installed_mailbox_library_imports_with_the_cli_poisoned(built):
+    code = ("import sys\n"
+            "for m in ('keri.cli', 'keri.cli.common', 'keri.cli.commands', 'keri.cli.services'):\n"
+            "    sys.modules[m] = None\n"
+            "from keri.app import mailboxing, indirecting\n"
+            "assert callable(indirecting.setupMailbox) and callable(mailboxing.provisionMailbox)\n"
+            "print(sorted(m for m in sys.modules if m.startswith('keri.cli') and sys.modules[m] is not None))\n")
+    r = _installed_python(built, code)
+    assert r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr[-600:])
+
+
+def test_f7_installed_discovery_never_imports_a_node_service(built):
+    code = ("import sys, json\n"
+            "for m in ('keri.cli.services.node_mailbox', 'keri.cli.services.node_runtime',\n"
+            "          'keri.cli.services.node_witness', 'keri.app.mailboxing'):\n"
+            "    sys.modules[m] = None\n"
+            "from keri.cli.common import catalog\n"
+            "caps = catalog.capabilities()\n"
+            "for leaf in (('node', 'run'), ('node', 'start'), ('node', 'status'), ('node', 'stop')):\n"
+            "    catalog.describe(leaf)\n"
+            "print(json.dumps([len(caps['commands']), caps['catalog_revision']]))\n")
+    r = _installed_python(built, code)
+    assert r.returncode == 0, r.stderr[-800:]
+    count, revision = json.loads(r.stdout)
+    from keri.cli.common import catalog as local
+    assert count == 103 and revision == local.catalog_revision()
+
+
+def test_f7_the_installed_mailbox_driver_imports_no_cli_layer_by_ast(built):
+    import ast
+    site = pathlib.Path(_pkg._site_packages(built["venv"]))
+    tree = ast.parse((site / "keri/cli/services/node_mailbox.py").read_text(encoding="utf-8"))
+    mods = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mods.add("." * node.level + (node.module or ""))
+        elif isinstance(node, ast.Import):
+            mods.update(a.name for a in node.names)
+    assert mods == {"os", "hio.core", "...app", "...app.storing", "...kering"}, mods
