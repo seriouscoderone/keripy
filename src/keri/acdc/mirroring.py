@@ -331,14 +331,13 @@ def _anchors(batch, db, checkpoint):
         raise MirrorError("anchor-beyond-kel")
 
 
-def _rebuild(store, db, checkpoint, budget, meter, *, through=None):
+def _rebuild(store, db, checkpoint, budget, meter):
     """Replay committed rows from one on fresh state and check tip/complete.
 
     Returns (rebuilt, tip, complete) where tip is a Cursor or None and
     complete a Checkpoint or None. Rows must be exactly 1..tip.afterMasterSn,
     the tip must name the last row, and complete must be a prefix of the
-    rows whose frontier the replay reproduces. ``through`` stops the replay
-    early (a round only needs the tip).
+    rows whose frontier the replay reproduces.
     """
     rawTip, rawComplete, rows = _readMirror(store, budget, meter)
     tip = _decodeCursor(rawTip) if rawTip is not None else None
@@ -354,14 +353,13 @@ def _rebuild(store, db, checkpoint, budget, meter, *, through=None):
                                  or complete.lastMasterSn > height):
         raise MirrorError("conflict")
     rebuilt = _Rebuilt(rows=rows, saids={0: checkpoint.masterRipSaid}, roots={}, index={}, db=db)
-    last = height if through is None else min(height, through)
-    for sn in range(1, last + 1):
+    for sn in range(1, height + 1):
         meter.check()
         batch = _mirrored(br.decodeRecord, rows[sn], budget)
         _replay(batch, rebuilt, checkpoint.issuer, checkpoint.masterRipSaid, budget)
-    if through is None and tip is not None and tip.afterSaid != rebuilt.saids[height]:
+    if tip is not None and tip.afterSaid != rebuilt.saids[height]:
         raise MirrorError("conflict")
-    if complete is not None and complete.lastMasterSn <= last and (
+    if complete is not None and (
             rebuilt.saids[complete.lastMasterSn] != complete.lastUpdateSaid
             or rebuilt.roots[complete.lastMasterSn] != complete.mainRoot):
         raise MirrorError("conflict")
@@ -491,6 +489,9 @@ def ingestPage(*, baser, db, checkpoint, cursor, page, budget):
                 raise MirrorError("gap")
             if rebuilt.rows[sn] != raw:
                 raise MirrorError("conflict")
+            if (page.nextCursor != br.Cursor(checkpoint.masterRipSaid, checkpoint.tuid, sn, rebuilt.saids[sn])
+                    or page.done is not (sn == checkpoint.lastMasterSn)):
+                raise MirrorError("page-invalid")
             return Ingested(cursor=current, changed=False, complete=complete == checkpoint)
         if cursor != current:
             raise MirrorError("gap")
@@ -526,7 +527,10 @@ def syncRound(*, baser, db, checkpoint, fetch, budget):
     ``fetch(cursor)`` returns the Page for that cursor. The round starts at
     the committed tip, never at anything a lookup produced, requests at most
     the pages the pin still needs plus the terminal page, and stops at the
-    first refusal or once the pin is complete.
+    first refusal or once the pin is complete. The reader is never called
+    before the issuer KEL is checked and every committed row is replayed
+    and tip and complete are proven: a store that fails that proof refuses
+    with zero reader calls.
 
     Returns:
         Ingested: the last outcome.
@@ -536,7 +540,12 @@ def syncRound(*, baser, db, checkpoint, fetch, budget):
         raise MirrorError("page-invalid")
     budget = _mirrored(br._budget, budget)
     meter = _Meter(budget, budget.rebuild_seconds)
-    _, tip, complete = _rebuild(baser, db, checkpoint, budget, meter, through=0)
+    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles:
+        raise MirrorError("store-invalid")
+    if not isinstance(db, Baser) or not db.opened:
+        raise MirrorError("store-invalid")
+    _checkKel(db, checkpoint, budget)
+    _, tip, complete = _rebuild(baser, db, checkpoint, budget, meter)
     cursor = tip if tip is not None else br.startCursor(checkpoint)
     result = Ingested(cursor=cursor, changed=False, complete=complete == checkpoint)
     for _ in range(checkpoint.lastMasterSn - cursor.afterMasterSn + 1):

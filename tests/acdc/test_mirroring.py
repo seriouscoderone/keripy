@@ -413,6 +413,15 @@ def test_missing_signer_history_refuses_without_network(tmp_path, world, pages, 
         monkeypatch.setattr(socket, name, trap)
     bare = mirrorRoot(tmp_path, world, replay=b"", label="bare")
     assert refusal(bare, world.pin1, br.startCursor(world.pin1), pages.one[0]) == "kel-missing"
+    calls = []
+    with mirrored(bare) as (db, store):
+        assert reason(lambda: mr.syncRound(baser=store, db=db, checkpoint=world.pin1, fetch=calls.append,
+                                           budget=None)) == "kel-missing"
+        assert reason(lambda: mr.syncRound(baser=object(), db=db, checkpoint=world.pin1, fetch=calls.append,
+                                           budget=None)) == "store-invalid"
+        assert reason(lambda: mr.syncRound(baser=store, db=object(), checkpoint=world.pin1, fetch=calls.append,
+                                           budget=None)) == "store-invalid"
+    assert calls == []
     short = mirrorRoot(tmp_path, world, replay=world.replayK1, label="short")
     assert refusal(short, world.pin2, br.startCursor(world.pin2), pages.two[0]) == "kel-mismatch"
     assert view(short, world.pin2, observation(world)).complete is None
@@ -454,6 +463,12 @@ def test_conflicting_or_extra_stored_rows_fail_closed(tmp_path, world, pages):
     for index, (rows, code) in enumerate(cases):
         root = mirrorRoot(tmp_path, world, rows=rows, label=f"bad{index}")
         assert refusal(root, world.pin1, pages.one[1].priorCursor, pages.one[1]) == code, index
+        # A round proves the whole store before its first request: zero reader calls
+        calls = []
+        with mirrored(root) as (db, store):
+            assert reason(lambda: mr.syncRound(baser=store, db=db, checkpoint=world.pin1,
+                                               fetch=calls.append, budget=None)) == code, index
+        assert calls == [], index
         v = view(root, world.pin1, observation(world, world.kel2))
         assert ask(v, world.A, 0).status == "conflict", index
         assert mirrorRows(root) == rows
@@ -852,6 +867,14 @@ def test_frontier_and_extra_records_are_refused(tmp_path, world, pages):
     for p in pages.one:
         ingest(root, world.pin1, p.priorCursor, p)
     rows = mirrorRows(root)
+    # Exact redelivery still checks the page's own claims
+    u1 = replace(pages.two[0], checkpoint=world.pin1)
+    assert ingest(root, world.pin1, u1.priorCursor, replace(u1, done=True)).changed is False   # pin 1: final
+    for label, page in (("done", replace(pages.two[0], done=True)),
+                        ("next", replace(pages.two[0], nextCursor=pages.two[1].nextCursor))):
+        assert refusal(root, world.pin2, page.priorCursor, page) == "page-invalid", label
+    assert refusal(root, world.pin1, u1.priorCursor, u1) == "page-invalid"                      # done=False
+    assert mirrorRows(root) == rows
     extra = br.Page(checkpoint=world.pin1, priorCursor=pages.one[1].priorCursor, batch=world.pub2,
                     nextCursor=pages.two[1].nextCursor, done=False)
     assert refusal(root, world.pin1, extra.priorCursor, extra) == "record-extra"
