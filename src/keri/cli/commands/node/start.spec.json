@@ -6,7 +6,7 @@
     "start"
   ],
   "status": "upgraded",
-  "summary": "Start one witness or mailbox node as a detached background process on an existing, externally provisioned node, and return once that node reports ready (exit 0) or the start fails. Address: --node PROFILE, --head-dir, --name (default witness), --base, --alias, --http (default 5631) and --tcp (default 5632) or --no-tcp; KLI_NODE and KLI_HEAD_DIR apply when not shadowed. --role is witness (the default) or mailbox. A mailbox takes no address defaults and never TCP: it needs a v2 mailbox profile, or every one of --head-dir, --name, --base (empty allowed), --alias, --http and --no-tcp (KLI_HEAD_DIR alone does not do), plus one explicit --passcode-file or --passcode-fd; --tcp is refused. A v1 profile serves only a witness and a v2 profile only a mailbox. --expected-aid must come from independent custody records and --yes is required in every format. The keystore passcode is read once from --passcode-file or --passcode-fd only and handed to the node over a private pipe, never through arguments, the environment, a file or the log. --startup-timeout bounds launch, handoff and startup through the ready report (default 30 seconds); --lock-timeout bounds lock waits; --duration, when given, ends the node's service after that many seconds; --timeout and KLI_TIMEOUT are refused. Effects: a started witness holds the node lock and five installation locks while it runs; opens the existing keystore, database, credential store and mailbox for writing; binds loopback 127.0.0.1 listeners and answers witness KEL/TEL receipts, queries, mailbox and OOBI requests, which writes accepted events and receipts; may resolve names and contact peers. A mailbox holds the node lock and four installation locks instead; opens the existing keystore, database, configuration and mailbox store, and no credential store; binds one loopback 127.0.0.1 HTTP listener and answers authorized mailbox forward and query requests and its controller OOBI, which stores accepted forwarded messages. Process: launches one detached kli node run child of this installation in a new session; this process holds no lock, runs no service and exits after the handoff; nothing restarts the node. IPC: a private socket pair and pipe during the launch, then a private 0600 Unix socket in the node's run directory that kli node status and kli node stop use; no network control listener. Logs: the node's output goes to a bounded 0600 node.log in the run directory (1 MiB cap, fixed event classes and counts only, no rotation or deletion). --ready-file NAME additionally writes one 0600 ready file under the run directory. Success data is the node's ready report for the committed generation, v1 for a witness and v2 (role mailbox, tcp null) for a mailbox; JSON is final-only. Protocol: reads KERI 1.0 and 2.0; emits 2.0 by default, and 1.0 only when receipting a received 1.0 event.",
+  "summary": "Start one witness, mailbox or watcher node as a detached background process on an existing, externally provisioned node, and return once that node reports ready (exit 0) or the start fails. Address: --node PROFILE, --head-dir, --name (default witness), --base, --alias, --http (default 5631) and --tcp (default 5632) or --no-tcp; KLI_NODE and KLI_HEAD_DIR apply when not shadowed. --role is witness (the default), mailbox or watcher. A mailbox or watcher takes no address defaults and never TCP: it needs a profile of its own role (v2 mailbox, v3 watcher), or every one of --head-dir, --name, --base (empty allowed), --alias, --http and --no-tcp (KLI_HEAD_DIR alone does not do), plus one explicit --passcode-file or --passcode-fd; --tcp is refused. A v1 profile serves only a witness, a v2 profile only a mailbox and a v3 profile only a watcher. --expected-aid must come from independent custody records and --yes is required in every format. The keystore passcode is read once from --passcode-file or --passcode-fd only and handed to the node over a private pipe, never through arguments, the environment, a file or the log. --startup-timeout bounds launch, handoff and startup through the ready report (default 30 seconds); --lock-timeout bounds lock waits; --duration, when given, ends the node's service after that many seconds; --timeout and KLI_TIMEOUT are refused. Effects: a started witness holds the node lock and five installation locks while it runs; opens the existing keystore, database, credential store and mailbox for writing; binds loopback 127.0.0.1 listeners and answers witness KEL/TEL receipts, queries, mailbox and OOBI requests, which writes accepted events and receipts; may resolve names and contact peers. A mailbox holds the node lock and four installation locks instead; opens the existing keystore, database, configuration and mailbox store, and no credential store; binds one loopback 127.0.0.1 HTTP listener and answers authorized mailbox forward and query requests and its controller OOBI, which stores accepted forwarded messages. A watcher holds the node lock and three installation locks instead; opens the existing keystore, database and configuration, and no credential or mailbox store; binds one loopback 127.0.0.1 HTTP listener and answers its controller OOBI and the watch updates and state requests of its one authorized controller, querying the pinned loopback witnesses of at most eight observed identifiers, which stores verified observations; it never receipts. Process: launches one detached kli node run child of this installation in a new session; this process holds no lock, runs no service and exits after the handoff; nothing restarts the node. IPC: a private socket pair and pipe during the launch, then a private 0600 Unix socket in the node's run directory that kli node status and kli node stop use; no network control listener. Logs: the node's output goes to a bounded 0600 node.log in the run directory (1 MiB cap, fixed event classes and counts only, no rotation or deletion). --ready-file NAME additionally writes one 0600 ready file under the run directory. Success data is the node's ready report for the committed generation, v1 for a witness, v2 (role mailbox, tcp null) for a mailbox and v3 (role watcher, tcp null) for a watcher; JSON is final-only. Protocol: reads KERI 1.0 and 2.0; emits 2.0 by default, and 1.0 only when receipting a received 1.0 event.",
   "mutability": "network-coord",
   "effects": [
     "read",
@@ -62,7 +62,8 @@
         "type": "string",
         "enum": [
           "witness",
-          "mailbox"
+          "mailbox",
+          "watcher"
         ],
         "default": "witness"
       },
@@ -383,6 +384,82 @@
           "oobis"
         ],
         "title": "Standalone mailbox node-ready v2",
+        "type": "object"
+      },
+      {
+        "$defs": {
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "$id": "urn:keri:kli:node-ready:3",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "generation": {
+            "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+            "type": "string"
+          },
+          "kind": {
+            "const": "keri.node.ready"
+          },
+          "oobis": {
+            "items": {
+              "maxLength": 1024,
+              "pattern": "^http://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/oobi/[A-Za-z0-9_-]+/controller(?![\\s\\S])",
+              "type": "string"
+            },
+            "maxItems": 1,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "pid": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ports": {
+            "additionalProperties": false,
+            "properties": {
+              "http": {
+                "$ref": "#/$defs/port"
+              },
+              "tcp": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "http",
+              "tcp"
+            ],
+            "type": "object"
+          },
+          "role": {
+            "const": "watcher"
+          },
+          "schema_version": {
+            "const": "3"
+          }
+        },
+        "required": [
+          "schema_version",
+          "kind",
+          "role",
+          "pid",
+          "generation",
+          "aid",
+          "ports",
+          "oobis"
+        ],
+        "title": "Standalone watcher node-ready v3",
         "type": "object"
       }
     ]

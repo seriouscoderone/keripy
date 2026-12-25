@@ -17,6 +17,10 @@ W-104 (M1 section N, P7-M1-mailbox.md at keripy-wt-arch dda20f22): start
 and the child dispatch for ``--role mailbox`` with both services doubled
 (the role-aware S half is the parallel Wave 2 item); status and stop stay
 role-free.
+
+W-119 (W1 section N, P7-W1-watcher.md at keripy-wt-arch 18328b19): the
+same for ``--role watcher`` with the frozen v3 ready document; the watcher
+services stay doubled (parallel Wave 2), status and stop stay role-free.
 """
 import errno
 import json
@@ -195,9 +199,10 @@ def test_start_takes_exactly_the_run_inputs_with_the_same_effects():
     assert start["protocol_versions"] == run["protocol_versions"]
     assert start["exit_codes"] == run["exit_codes"]
     schemas = os.path.join(os.path.dirname(node_options.__file__), "schemas")
-    v1, v2 = (json.loads(open(os.path.join(schemas, f"node-ready-v{n}.schema.json"), "rb").read()) for n in (1, 2))
-    assert start["result_schema"] == {"anyOf": [v1, v2]}       # exactly the packaged ready pair, v1 then v2
-    assert start["input_schema"]["properties"]["role"]["enum"] == ["witness", "mailbox"]
+    v1, v2, v3 = (json.loads(open(os.path.join(schemas, f"node-ready-v{n}.schema.json"), "rb").read())
+                  for n in (1, 2, 3))
+    assert start["result_schema"] == {"anyOf": [v1, v2, v3]}   # exactly the packaged ready documents, in order
+    assert start["input_schema"]["properties"]["role"]["enum"] == ["witness", "mailbox", "watcher"]
     for word in ("Process:", "IPC:", "Logs:", "detached", "new session", "0600", "node.log", "1 MiB",
                  "--passcode-file", "--passcode-fd", "kli node status", "kli node stop"):
         assert word in start["summary"], word
@@ -253,7 +258,7 @@ def test_the_d2_result_shapes_are_closed_and_tied_to_state():
     (("--timeout", "5"), "UNSUPPORTED_CAPABILITY", "--timeout"),
     (("--dry-run",), "UNRECOGNIZED_ARGUMENT", None),
     (("--confirm-token", "x"), "UNRECOGNIZED_ARGUMENT", None),
-    (("--role", "watcher"), "UNSUPPORTED_CAPABILITY", "--role"),
+    (("--role", "backer"), "UNSUPPORTED_CAPABILITY", "--role"),
     (("--role", "Witness"), "INVALID_ARGUMENT", "--role"),
     (("--startup-timeout", "0"), "INVALID_ARGUMENT", "--startup-timeout"),
     (("--duration", "nan"), "INVALID_ARGUMENT", "--duration"),
@@ -1118,8 +1123,9 @@ def test_mailbox_start_success_that_is_not_this_requests_v2_report_is_internal(d
     assert code == 1 and one_error(out, "INTERNAL_ERROR")
 
 
-def test_a_witness_start_refuses_a_v2_report(daemon, clean_env, capsys):
-    daemon.start = lambda address, kw: ok(ready2_for(address))
+@pytest.mark.parametrize("shape", ["v2", "v3"])
+def test_a_witness_start_refuses_a_v2_or_v3_report(daemon, clean_env, capsys, shape):
+    daemon.start = lambda address, kw: ok((ready2_for if shape == "v2" else ready3_for)(address))
     code, out, err = main(capsys, *START, "--no-tcp", "--output", "json")
     assert code == 1 and one_error(out, "INTERNAL_ERROR")
     daemon.start = lambda address, kw: ok(ready_for(address))
@@ -1127,9 +1133,10 @@ def test_a_witness_start_refuses_a_v2_report(daemon, clean_env, capsys):
     assert code == 0 and daemon.calls[-1][2]["role"] == "witness"
 
 
+@pytest.mark.parametrize("role", ["mailbox", "watcher"])
 @pytest.mark.parametrize("argv", [STATUS, STOP])
-def test_status_and_stop_stay_role_free_for_a_mailbox_node(daemon, clean_env, capsys, argv):
-    code, out, err = main(capsys, *argv, "--role", "mailbox", "--output", "json")
+def test_status_and_stop_stay_role_free_for_a_mailbox_or_watcher_node(daemon, clean_env, capsys, argv, role):
+    code, out, err = main(capsys, *argv, "--role", role, "--output", "json")
     assert code == 2 and one_error(out, "UNRECOGNIZED_ARGUMENT") and daemon.calls == []
     code, out, err = main(capsys, *argv, "--output", "json")
     assert code == 0 and "role" not in daemon.calls[-1][2]
@@ -1183,4 +1190,149 @@ def test_the_child_never_forwards_a_mailbox_report_of_the_wrong_branch(child_env
 
 def test_a_mailbox_child_launch_with_a_profile_is_refused(launcher, capsys):
     assert launcher.child_main(["7", "8", "9", "--", *MBX_RUN_ARGV, "--node", "/srv/p.json"]) == 2
+    assert capsys.readouterr() == ("", "")
+
+
+# ---------------------------------------------------------------------------
+# W-119 (W1 N): start and the child dispatch for --role watcher
+# ---------------------------------------------------------------------------
+
+WATCH_ADDR = ("--head-dir", "/srv/nodes/watch", "--name", "watch", "--base", "east", "--alias", "eye",
+              "--http", "5651", "--no-tcp")
+WATCH_START = ("node", "start", "--role", "watcher", *WATCH_ADDR, "--expected-aid", AID, "--yes")
+
+
+def ready3_for(address, *, pid=CHILD_PID, aid=AID, generation=GEN):
+    return MappingProxyType({"schema_version": "3", "kind": "keri.node.ready", "role": "watcher", "pid": pid,
+                             "generation": generation, "aid": aid,
+                             "ports": MappingProxyType({"http": address.http_port, "tcp": address.tcp_port}),
+                             "oobis": (f"http://127.0.0.1:{address.http_port}/oobi/{aid}/controller",)})
+
+
+STOPPED3 = {"schema_version": "3", "kind": "keri.node.stopped", "role": "watcher", "generation": GEN, "aid": AID,
+            "reason": "duration-expired"}
+
+
+def test_watcher_start_calls_the_seam_with_the_role_and_returns_the_v3_report(daemon, clean_env, capsys):
+    from keri.cli.services.node_planning import NodeAddress
+    daemon.start = lambda address, kw: ok(ready3_for(address))
+    code, out, err = _start_mbx(capsys, "--output", "json", "--duration", "30", argv=WATCH_START)
+    assert code == 0 and err == "", (out, err)
+    [(kind, address, kw, _)] = daemon.calls
+    assert kind == "start" and type(address) is NodeAddress and set(kw) == START_KEYWORDS | {"secret_seen"}
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/watch", "watch", "east", "eye", 5651, None)
+    assert kw["role"] == "watcher" and kw["duration_s"] == 30.0 and kw["secret_seen"] == SECRET
+    [rec] = records(out)
+    assert rec["ok"] is True and rec["data"] == {**ready3_for(address), "ports": {"http": 5651, "tcp": None},
+                                                 "oobis": [f"http://127.0.0.1:5651/oobi/{AID}/controller"]}
+    assert SECRET not in out
+
+
+def test_watcher_start_human_output_is_one_started_line(daemon, clean_env, capsys):
+    daemon.start = lambda address, kw: ok(ready3_for(address))
+    code, out, err = _start_mbx(capsys, argv=WATCH_START)
+    assert code == 0 and err == ""
+    assert out == (f"watcher started: aid {AID} pid {CHILD_PID} http 5651 tcp disabled "
+                   f"oobi http://127.0.0.1:5651/oobi/{AID}/controller generation {GEN}\n")
+
+
+@pytest.mark.parametrize("extra,code,exit_code", [
+    ((), "INPUT_REQUIRED", 8),                                                   # no explicit passcode source
+    (("--tcp", "5642", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    (("--passcode-fd", "9", "--timeout", "5"), "UNSUPPORTED_CAPABILITY", 2),
+    (("--passcode-fd", "9", "--once"), "UNSUPPORTED_CAPABILITY", 2),
+])
+def test_watcher_start_refusals_happen_before_any_input_or_effect(daemon, clean_env, spies, capsys, extra, code,
+                                                                  exit_code):
+    argv = WATCH_START if extra[:1] != ("--tcp",) else \
+        ("node", "start", "--role", "watcher", "--head-dir", "/srv/nodes/watch", "--alias", "eye", "--expected-aid",
+         AID, "--yes")
+    got, out, err = main(capsys, *argv, *extra, "--output", "json")
+    assert got == exit_code and one_error(out, code) and daemon.calls == [] and spies == []
+
+
+def test_watcher_start_without_consent_needs_confirmation_before_the_secret(daemon, clean_env, spies, capsys):
+    argv = tuple(a for a in WATCH_START if a != "--yes")
+    got, out, err = main(capsys, *argv, "--output", "json")
+    assert got == 8 and one_error(out, "CONFIRMATION_REQUIRED") and daemon.calls == [] and spies == []
+
+
+def test_watcher_start_with_a_missing_explicit_field_stops_before_secrets(daemon, clean_env, spies, capsys):
+    argv = tuple(a for a in WATCH_START if a != "--no-tcp")
+    got, out, err = main(capsys, *argv, "--passcode-fd", "9", "--output", "json")
+    assert got == 2 and one_error(out, "INVALID_ARGUMENT") and daemon.calls == [] and spies == ["resolve"]
+
+
+@pytest.mark.parametrize("damage", ["v1", "v2", "tcp", "own-pid", "float-pid", "bool-http", "aid", "role", "oobi",
+                                    "version"])
+def test_watcher_start_success_that_is_not_this_requests_v3_report_is_internal(daemon, clean_env, capsys, damage):
+    def value(address):
+        good = ready3_for(address)
+        return {"v1": ready_for(address), "v2": ready2_for(address),
+                "tcp": {**good, "ports": {"http": 5651, "tcp": 5642}},
+                "own-pid": {**good, "pid": os.getpid()}, "float-pid": {**good, "pid": float(CHILD_PID)},
+                "bool-http": {**good, "ports": {"http": True, "tcp": None}},
+                "aid": ready3_for(address, aid="Bother"), "role": {**good, "role": "mailbox"},
+                "oobi": {**good, "oobis": ["http://127.0.0.1:5651/oobi/Bother/controller"]},
+                "version": {**good, "schema_version": "2"}}[damage]
+    daemon.start = lambda address, kw: ok(value(address))
+    code, out, err = _start_mbx(capsys, "--output", "json", argv=WATCH_START)
+    assert code == 1 and one_error(out, "INTERNAL_ERROR")
+
+
+def test_a_mailbox_start_refuses_a_v3_report(daemon, clean_env, capsys):
+    daemon.start = lambda address, kw: ok(ready3_for(address))
+    code, out, err = _start_mbx(capsys, "--output", "json")
+    assert code == 1 and one_error(out, "INTERNAL_ERROR")
+
+
+# The ordinary node run argv S's node_daemon._run_argv builds for a watcher:
+# the resolved explicit fields, --no-tcp and the explicit role; no profile.
+WATCH_RUN_ARGV = ["node", "run", "--head-dir", "/srv/nodes/watch", "--name", "watch", "--base", "east", "--alias",
+                  "eye", "--http", "5651", "--no-tcp", "--role", "watcher", "--expected-aid", AID, "--yes",
+                  "--startup-timeout", "9.5", "--non-interactive", "--output", "ndjson"]
+
+
+def test_the_child_dispatches_a_watcher_run_and_forwards_only_the_v3_report(child_env, capsys):
+    d, rt = child_env.daemon, child_env.runtime
+
+    def behaviour(address, kw):
+        kw["secret_seen"] = kw["passcode"]()
+        kw["publish"](ready3_for(address, pid=os.getpid()))
+        return ServiceOutcome(value=dict(STOPPED3), failure=None, observation=_obs(stage="drain"))
+    rt.behaviour = behaviour
+    code = run_module.child_main(["101", "102", "103", "--", *WATCH_RUN_ARGV])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    [(address, kw)] = rt.calls
+    assert kw["role"] == "watcher" and kw["secret_seen"] == SECRET and is_closed(child_env.secret_fd)
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/watch", "watch", "east", "eye", 5651, None)
+    assert len(d.published) == 1 and d.published[0]["schema_version"] == "3"
+    assert d.published[0]["ports"] == {"http": 5651, "tcp": None} and d.published[0]["pid"] == os.getpid()
+    recs = records(out)
+    assert len(recs) == 1 and recs[0]["data"] == STOPPED3 and SECRET not in out + err
+
+
+@pytest.mark.parametrize("damage", ["v1", "v2", "tcp"])
+def test_the_child_never_forwards_a_watcher_report_of_the_wrong_branch(child_env, capsys, damage):
+    d, rt = child_env.daemon, child_env.runtime
+
+    def behaviour(address, kw):
+        kw["passcode"]()
+        good = ready3_for(address, pid=os.getpid())
+        bad = {"v1": ready_for(address, pid=os.getpid()), "v2": ready2_for(address, pid=os.getpid()),
+               "tcp": {**good, "ports": {"http": 5651, "tcp": 5642}}}[damage]
+        with pytest.raises(Exception):
+            kw["publish"](bad)
+        return ServiceOutcome(value=dict(STOPPED3), failure=None, observation=_obs(stage="drain"))
+    rt.behaviour = behaviour
+    code = run_module.child_main(["101", "102", "103", "--", *WATCH_RUN_ARGV])
+    out, err = capsys.readouterr()
+    assert code == 1 and d.published == [] and records(out)[-1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_a_watcher_child_launch_with_a_profile_is_refused(launcher, capsys):
+    assert launcher.child_main(["7", "8", "9", "--", *WATCH_RUN_ARGV, "--node", "/srv/p.json"]) == 2
     assert capsys.readouterr() == ("", "")

@@ -4,14 +4,15 @@ keri.cli.commands.node.start module
 
 ``kli node start``: the detached node adapter (ADR-011 D; W-80 packet at
 keripy-wt-arch 22ba121a, "D seam and process boundary"; W-91), for a witness
-or, since M1 section N (P7-M1-mailbox.md at dda20f22), a mailbox. It is reached
+or, since M1 section N (P7-M1-mailbox.md at dda20f22), a mailbox, or, since W1
+section N (P7-W1-watcher.md at 18328b19), a watcher. It is reached
 only through the entrypoint's node branch, which has already admitted every
 option exactly as for ``kli node run``, refused the controls the leaf does
 not take, required consent, made the startup budget from the original start
 and installed the flag-only SIGINT/SIGTERM observers.
 
 The adapter verifies the packaged ready schemas the result must match
-(both alternatives; the admitted role's branch is checked), resolves the
+(every alternative; the admitted role's branch is checked), resolves the
 address once for that role, reads the passcode once into a single-use
 capability, then imports the service and calls the frozen ``start_node``
 seam with its exact keywords. Launch, the private hand-off and the secret

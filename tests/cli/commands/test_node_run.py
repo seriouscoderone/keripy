@@ -14,6 +14,10 @@ W-104 (M1 section N, P7-M1-mailbox.md at keripy-wt-arch dda20f22) adds the
 mailbox role through the same entrypoint. The service is still the
 recording stand-in: the S half (role-aware run_node) is the parallel Wave 2
 item, so these tests pin only what crosses the frozen seam.
+
+W-119 (W1 section N, P7-W1-watcher.md at keripy-wt-arch 18328b19) adds the
+watcher role the same way, with the frozen v3 ready and stopped documents;
+the watcher service is again the parallel Wave 2 item and stays doubled.
 """
 import json
 import os
@@ -300,7 +304,7 @@ def test_a_signal_is_observed_by_the_seam_and_marks_the_shared_cancel(seam, clea
 REFUSALS = [
     (("node", "run", *ADDR, "--expected-aid", AID), {}, "CONFIRMATION_REQUIRED", 8),
     (("node", "run", *ADDR, "--yes"), {}, "INVALID_ARGUMENT", 2),
-    ((*RUN, "--role", "watcher"), {}, "UNSUPPORTED_CAPABILITY", 2),
+    ((*RUN, "--role", "backer"), {}, "UNSUPPORTED_CAPABILITY", 2),
     ((*RUN, "--role", "nosuch"), {}, "INVALID_ARGUMENT", 2),
     ((*RUN, "--timeout", "5"), {}, "UNSUPPORTED_CAPABILITY", 2),
     (RUN, {"KLI_TIMEOUT": "5"}, "UNSUPPORTED_CAPABILITY", 2),
@@ -753,13 +757,20 @@ def test_a_mailbox_profile_is_read_once_and_the_child_never_needs_it(seam, clean
     assert prof not in out and SECRET not in out + err
 
 
+PROFILE_V3 = {"schema_version": "3", "kind": "keri.node.profile", "role": "watcher", "head_dir": "/srv/nodes/watch",
+              "name": "watch", "base": "east", "alias": "eye", "http_port": 5651, "tcp_port": None}
+
+
 @pytest.mark.parametrize("doc,role", [(PROFILE_V1, "mailbox"), (PROFILE_V2, "witness"),
-                                      ({**PROFILE_V2, "tcp_port": 5642}, "mailbox")])
+                                      ({**PROFILE_V2, "tcp_port": 5642}, "mailbox"), (PROFILE_V3, "witness"),
+                                      (PROFILE_V3, "mailbox"), (PROFILE_V2, "watcher"), (PROFILE_V1, "watcher"),
+                                      ({**PROFILE_V3, "tcp_port": 5642}, "watcher"),
+                                      ({**PROFILE_V3, "role": "mailbox"}, "watcher")])
 def test_the_wrong_profile_for_the_role_stops_before_secrets(seam, clean_env, spies, profile_dir, capsys, doc, role):
     prof = _write_profile(profile_dir, doc)
     argv = ["node", "run", "--node", prof, "--expected-aid", AID, "--yes", "--output", "json"]
-    if role == "mailbox":
-        argv[2:2] = ["--role", "mailbox"]
+    if role != "witness":
+        argv[2:2] = ["--role", role]
         argv += ["--passcode-fd", "9"]
     code, out, err = main(capsys, *argv)
     assert code == 2 and spies == ["resolve"] and seam.calls == []
@@ -799,25 +810,206 @@ def test_a_mailbox_success_of_the_wrong_branch_is_internal(seam, clean_env, caps
     assert recs[1]["data"] is None and recs[1]["error"]["code"] == "INTERNAL_ERROR"
 
 
-def test_a_witness_run_is_unchanged_and_refuses_the_mailbox_shape(seam, clean_env, capsys):
+@pytest.mark.parametrize("shape", ["v2", "v3"])
+def test_a_witness_run_is_unchanged_and_refuses_the_mailbox_and_watcher_shapes(seam, clean_env, capsys, shape):
     code, out, err = main(capsys, *RUN, "--output", "json")
     assert code == 0 and records(out)[0]["data"] == dict(STOPPED) and seam.calls[0][1]["role"] == "witness"
 
-    def publish_v2(address, kw):
+    def publish_other(address, kw):
         with pytest.raises(Exception):
-            kw["publish"](ready2_for(address))
+            kw["publish"]((ready2_for if shape == "v2" else ready3_for)(address))
         return ServiceOutcome(value=STOPPED, failure=None, observation=_obs())
-    seam.behaviour = publish_v2
+    seam.behaviour = publish_other
     code, out, err = main(capsys, *RUN, "--output", "json")
     assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
 
 
-def test_the_run_descriptor_offers_two_roles_and_embeds_both_alternatives():
+def test_the_run_descriptor_offers_three_roles_and_embeds_every_alternative_in_order():
     from keri.cli.common import catalog
     d = catalog.describe(("node", "run"))
     role = d["input_schema"]["properties"]["role"]
-    assert role == {"type": "string", "enum": ["witness", "mailbox"], "default": "witness"}
+    assert role == {"type": "string", "enum": ["witness", "mailbox", "watcher"], "default": "witness"}
     assert d["item_schema"] == node_options.embedded("ready") and d["result_schema"] == node_options.embedded("stopped")
-    assert [b["$id"] for b in d["item_schema"]["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2"]
-    for word in ("witness (the default) or mailbox", "--no-tcp", "four installation locks", "v2"):
+    assert [b["$id"] for b in d["item_schema"]["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
+                                                             "urn:keri:kli:node-ready:3"]
+    assert [b["$id"] for b in d["result_schema"]["anyOf"]] == [f"urn:keri:kli:node-run-result:{v}" for v in (1, 2, 3)]
+    for word in ("witness (the default), mailbox or watcher", "--no-tcp", "four installation locks",
+                 "three installation locks", "v2", "v3 (role watcher, tcp null)", "it never receipts"):
         assert word in d["summary"], word
+
+
+# ---------------------------------------------------------------------------
+# W-119 (W1 N): --role watcher through the real entrypoint, service doubled
+# ---------------------------------------------------------------------------
+
+WATCH_ADDR = ("--head-dir", "/srv/nodes/watch", "--name", "watch", "--base", "east", "--alias", "eye",
+              "--http", "5651", "--no-tcp")
+WATCH_RUN = ("node", "run", "--role", "watcher", *WATCH_ADDR, "--expected-aid", AID, "--yes")
+
+
+def ready3_for(address, aid=AID, pid=None):
+    return MappingProxyType({"schema_version": "3", "kind": "keri.node.ready", "role": "watcher",
+                             "pid": os.getpid() if pid is None else pid, "generation": GEN, "aid": aid,
+                             "ports": MappingProxyType({"http": address.http_port, "tcp": address.tcp_port}),
+                             "oobis": (f"http://127.0.0.1:{address.http_port}/oobi/{aid}/controller",)})
+
+
+STOPPED3 = MappingProxyType({"schema_version": "3", "kind": "keri.node.stopped", "role": "watcher",
+                             "generation": GEN, "aid": AID, "reason": "duration-expired"})
+
+
+def watcher_success(address, kw):
+    kw["publish"](ready3_for(address))
+    return ServiceOutcome(value=STOPPED3, failure=None, observation=_obs())
+
+
+def test_watcher_reaches_the_seam_with_the_explicit_address_role_and_capability(seam, clean_env, capsys):
+    from keri.cli.services.node_planning import NodeAddress
+    got = []
+
+    def consume(address, kw):
+        got.append(kw["passcode"]())
+        return watcher_success(address, kw)
+    seam.behaviour = consume
+    code, out, err = _mbx(capsys, "--output", "ndjson", "--duration", "30", argv=WATCH_RUN)
+    assert code == 0 and err == "", err
+    address, kw, _ = seam.calls[0]
+    assert set(kw) == KEYWORDS and type(address) is NodeAddress
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/watch", "watch", "east", "eye", 5651, None)
+    assert kw["role"] == "watcher" and kw["expected_aid"] == AID and kw["duration_s"] == 30.0 and got == [SECRET]
+    recs = records(out)
+    assert [(r["meta"]["record_type"], r["meta"]["sequence"]) for r in recs] == [("item", 0), ("result", 1)]
+    assert recs[0]["data"] == {**ready3_for(address), "ports": {"http": 5651, "tcp": None},
+                               "oobis": [f"http://127.0.0.1:5651/oobi/{AID}/controller"]}
+    assert recs[1]["data"] == dict(STOPPED3) and SECRET not in out + err
+
+
+@pytest.mark.parametrize("mode", ["json", "human"])
+def test_watcher_json_is_final_only_and_human_names_the_role(seam, clean_env, capsys, mode):
+    seam.behaviour = watcher_success
+    code, out, err = _mbx(capsys, "--output", mode, argv=WATCH_RUN)
+    assert code == 0 and err == ""
+    if mode == "json":
+        recs = records(out)
+        assert len(recs) == 1 and recs[0]["data"] == dict(STOPPED3)
+    else:
+        first, last = out.splitlines()
+        assert first.startswith(f"watcher ready: aid {AID} http 5651 tcp disabled oobi ")
+        assert last == f"watcher stopped: duration expired, generation {GEN}"
+
+
+WATCH_REFUSALS = [
+    (("node", "run", "--role", "watcher", *WATCH_ADDR, "--expected-aid", AID, "--yes"), "INPUT_REQUIRED", 8),
+    ((*WATCH_RUN[:-1], "--passcode-fd", "9"), "CONFIRMATION_REQUIRED", 8),
+    (("node", "run", "--role", "watcher", *WATCH_ADDR, "--yes", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    (("node", "run", "--role", "watcher", "--head-dir", "/srv/nodes/watch", "--alias", "eye", "--tcp", "5642",
+      "--expected-aid", AID, "--yes", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    ((*WATCH_RUN, "--passcode-fd", "9", "--role", "watcher"), "INVALID_ARGUMENT", 2),
+    ((*WATCH_RUN, "--passcode-fd", "9", "--timeout", "5"), "UNSUPPORTED_CAPABILITY", 2),
+    ((*WATCH_RUN, "--passcode-fd", "9", "--dry-run"), "UNRECOGNIZED_ARGUMENT", 2),
+    ((*WATCH_RUN, "--passcode-fd", "9", "--once"), "UNSUPPORTED_CAPABILITY", 2),
+    (("node", "run", "--role", "Watcher", *WATCH_ADDR, "--expected-aid", AID, "--yes", "--passcode-fd", "9"),
+     "INVALID_ARGUMENT", 2),
+]
+
+
+@pytest.mark.parametrize("argv,code,exit_code", WATCH_REFUSALS, ids=[str(i) for i in range(len(WATCH_REFUSALS))])
+@pytest.mark.parametrize("mode", ["json", "ndjson", "human"])
+def test_watcher_refusals_happen_before_profile_secret_import_or_service(seam, clean_env, spies, monkeypatch, capsys,
+                                                                         argv, code, exit_code, mode):
+    monkeypatch.delitem(sys.modules, "keri.cli.commands.node.run", raising=False)
+    got, out, err = main(capsys, "--output", mode, *argv)
+    assert got == exit_code and seam.calls == [] and spies == []
+    assert "keri.cli.commands.node.run" not in sys.modules
+    if mode == "human":
+        assert out == "" and f"[{code}]" in err
+    else:
+        recs = records(out)
+        assert err == "" and len(recs) == 1 and recs[0]["error"]["code"] == code
+
+
+@pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
+def test_a_watcher_address_missing_an_explicit_field_stops_before_secrets(seam, clean_env, spies, monkeypatch,
+                                                                         capsys, missing):
+    monkeypatch.setenv("KLI_HEAD_DIR", "/srv/nodes/watch")
+    address = list(WATCH_ADDR)
+    i = address.index(missing)
+    del address[i:i + (1 if missing == "--no-tcp" else 2)]
+    code, out, err = main(capsys, "node", "run", "--role", "watcher", *address, "--expected-aid", AID, "--yes",
+                          "--passcode-fd", "9", "--output", "json")
+    assert code == 2 and spies == ["resolve"] and seam.calls == []
+    assert records(out)[0]["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_a_watcher_profile_is_read_once_and_the_child_never_needs_it(seam, clean_env, profile_dir, monkeypatch,
+                                                                     capsys):
+    from keri.cli.common import node_addressing
+    prof = _write_profile(profile_dir, PROFILE_V3)
+    reads = []
+    real = node_addressing._read_profile
+    monkeypatch.setattr(node_addressing, "_read_profile", lambda path: reads.append(1) or real(path))
+    monkeypatch.setenv("KLI_NODE", "/virtual/" + SECRET + "/ignored.json")      # shadowed by --node
+    seam.behaviour = watcher_success
+    code, out, err = _mbx(capsys, "--output", "json", argv=("node", "run", "--role", "watcher", "--node", prof,
+                                                            "--expected-aid", AID, "--yes"))
+    assert code == 0 and reads == [1], (out, err)
+    address = seam.calls[0][0]
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/watch", "watch", "east", "eye", 5651, None)
+    assert prof not in out and SECRET not in out + err
+
+
+@pytest.mark.parametrize("bad", ["v1-ready", "v2-ready", "tcp", "float-pid", "other-pid", "aid", "mailbox-role"])
+def test_a_watcher_ready_of_the_wrong_branch_is_refused_before_any_item(seam, clean_env, capsys, bad):
+    refused = []
+
+    def publish_bad(address, kw):
+        data = {"v1-ready": ready_for(address), "v2-ready": ready2_for(address),
+                "tcp": {**ready3_for(address), "ports": {"http": 5651, "tcp": 5642}},
+                "float-pid": {**ready3_for(address), "pid": float(os.getpid())},
+                "other-pid": ready3_for(address, pid=os.getpid() + 1), "aid": ready3_for(address, aid="Bother"),
+                "mailbox-role": {**ready3_for(address), "role": "mailbox"}}[bad]
+        try:
+            kw["publish"](data)
+        except Exception as error:                      # noqa: BLE001 - the service sees the refusal
+            refused.append(type(error).__name__)
+        return ServiceOutcome(value=STOPPED3, failure=None, observation=_obs())
+    seam.behaviour = publish_bad
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=WATCH_RUN)
+    recs = records(out)
+    assert refused == ["KliError"] and code == 1
+    assert len(recs) == 1 and recs[0]["meta"]["record_type"] == "result" and recs[0]["data"] is None
+    assert recs[0]["error"]["code"] == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("value", [STOPPED, STOPPED2, {**STOPPED3, "role": "mailbox"},
+                                   {**STOPPED3, "schema_version": "2"}, {**STOPPED3, "generation": "f" * 32},
+                                   {**STOPPED3, "reason": "signal"}])
+def test_a_watcher_success_of_the_wrong_branch_is_internal(seam, clean_env, capsys, value):
+    def wrong(address, kw):
+        kw["publish"](ready3_for(address))
+        return ServiceOutcome(value=value, failure=None, observation=_obs())
+    seam.behaviour = wrong
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=WATCH_RUN)
+    recs = records(out)
+    assert code == 1 and [r["meta"]["record_type"] for r in recs] == ["item", "result"]
+    assert recs[1]["data"] is None and recs[1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_a_mailbox_run_refuses_the_v3_watcher_ready_and_stopped(seam, clean_env, capsys):
+    def publish_v3(address, kw):
+        with pytest.raises(Exception):
+            kw["publish"](ready3_for(address))
+        return ServiceOutcome(value=STOPPED2, failure=None, observation=_obs())
+    seam.behaviour = publish_v3
+    code, out, err = _mbx(capsys, "--output", "json")
+    assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
+
+    def stopped_v3(address, kw):
+        kw["publish"](ready2_for(address))
+        return ServiceOutcome(value=STOPPED3, failure=None, observation=_obs())
+    seam.behaviour = stopped_v3
+    code, out, err = _mbx(capsys, "--output", "ndjson")
+    recs = records(out)
+    assert code == 1 and recs[-1]["error"]["code"] == "INTERNAL_ERROR"

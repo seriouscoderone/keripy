@@ -62,6 +62,11 @@ setup(
             'node-profile-v2.schema.json',
             'node-ready-v2.schema.json',
             'node-run-result-v2.schema.json',
+            # W-119 (W1 section N, P7-W1-watcher.md at keripy-wt-arch 18328b19):
+            # the frozen v3 watcher alternatives of the three node schemas.
+            'node-profile-v3.schema.json',
+            'node-ready-v3.schema.json',
+            'node-run-result-v3.schema.json',
         ],
         **{
             name: ['*.spec.json']
