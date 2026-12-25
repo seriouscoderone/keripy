@@ -90,12 +90,17 @@ detached node's ready document has been checked. `kli node status --head-dir R`
 reports the live generation. `kli node stop --head-dir R --generation G --yes`
 stops only that generation.
 
-Every start checks, while every store is still read-only: the keystore
-passcode, that M matches `--expected-aid`, that the binding is complete and
-names exactly this root (including its inode), that every grant still
-verifies against its accepted evidence, and that the deny control matches
-the binding's epoch. Any failure ends the start with `INVALID_STATE` (or
-`KEYSTORE_AUTH_FAILED`) before any store is reopened for writing.
+Every start checks, while every store is still read-only, that M matches
+`--expected-aid`, that the binding is complete and names exactly this root
+(including its inode), that every grant still verifies against its accepted
+evidence, and that the deny control matches the binding's epoch. Any of
+these failures ends the start with `INVALID_STATE` before any store is
+reopened for writing.
+
+The keystore passcode is checked later: the stores are reopened for writing
+first, and the passcode is read when the keystore is unlocked to build the
+node. A wrong passcode ends the start with `KEYSTORE_AUTH_FAILED` and writes
+nothing to the stores.
 
 ## What the node serves
 

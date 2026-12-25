@@ -776,7 +776,7 @@ def test_f6_wrong_profile_schema_and_implicit_role_flips_are_usage_failures(worl
     assert claim_files(w) == []                                   # nothing reached the installation locks
 
 
-def test_f6_wrong_aid_and_wrong_passcode_fail_before_any_writable_open(world):
+def test_f6_a_wrong_aid_fails_before_any_writable_open_and_a_wrong_passcode_writes_nothing(world):
     w = world
     other = "B" + w.M[1:-1] + ("A" if w.M[-1] != "A" else "B")
     _refused(w, run_argv(w, *by_profile(w), duration="1", expected=other), "INVALID_STATE")
