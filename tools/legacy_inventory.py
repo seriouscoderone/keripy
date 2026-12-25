@@ -15,6 +15,16 @@ fingerprints. ``complete`` means only that the declared checks ran;
 ``refused`` marks unsafe input, ``ambiguous`` unresolved ownership and
 ``incomplete`` missing, corrupt, interrupted or over-budget data. There is
 no migration readiness verdict.
+
+ADR-014 L1=A (keripy-wt-arch b6f1866b, lines 374-395) adds three metadata-only
+owner kinds for the Baser (keri/db), Keeper (keri/ks) and ACDC RegBaser
+(keri/acdc/reg) environments of a Habery, at <tail>/[<base>/]<haberyName>.
+Their stores are located, identity-checked and grouped exactly like the
+legacy stores, but never opened: no LMDB call of any kind reaches them, and
+an explicit Reger or Mailboxer path naming one of their trees is refused.
+checked_inventory_v1 wraps inventory in a closed {reason, summaries} result
+that reports a malformed or empty owner collection as owners-invalid; the
+inventory tuple API is unchanged.
 """
 
 import errno
@@ -27,8 +37,8 @@ from dataclasses import dataclass, field
 
 import lmdb
 
-__all__ = ["Owner", "Evidence", "Budget", "Summary", "inventory", "LIMITS", "MANIFEST", "REASONS",
-           "STATUSES"]
+__all__ = ["Owner", "Evidence", "Budget", "Summary", "CheckedInventory", "inventory",
+           "checked_inventory_v1", "LIMITS", "MANIFEST", "REASONS", "STATUSES", "TAILS", "WHOLE_RUN"]
 
 # ---------------------------------------------------------------- frozen vocabulary
 
@@ -40,15 +50,20 @@ REASONS = frozenset({
     "unsupported-platform", "evidence-absent", "snapshot-not-directory", "snapshot-not-readonly",
     "budget-invalid", "owners-invalid", "owners-over-limit", "owner-invalid", "duplicate-slot",
     "unsafe-path", "link-traversal", "special-file", "mount-transition", "foreign-writable",
-    "unexpected-entry", "multiple-links",
+    "unexpected-entry", "multiple-links", "metadata-store",
     # ambiguous: ownership that cannot be resolved to one claimant
     "shared-store", "path-mismatch",
     # incomplete: missing, corrupt, interrupted or over budget
     "store-missing", "data-missing", "table-absent", "flags-mismatch", "unsupported-table",
     "malformed-key", "lmdb-error", "io-error", "changed-during-read", "cancelled", "over-budget",
     # informational: reported, never repaired
-    "lock-missing", "topic-nonzero-start",
+    "lock-missing", "topic-nonzero-start", "metadata-only",
 })
+
+# Whole-run refusals in the order they are checked. checked_inventory_v1
+# reports one of these with zero summaries; inventory gives every owner it.
+WHOLE_RUN = ("owners-invalid", "budget-invalid", "owners-over-limit", "unsupported-platform",
+             "evidence-absent", "snapshot-not-directory", "snapshot-not-readonly")
 
 # Packet bounds (lines 481-486). A Budget may lower any of them, never raise.
 LIMITS = dict(owners=32, environments=64, tables=128, file_bytes=1 << 30, total_bytes=4 << 30,
@@ -81,7 +96,15 @@ REGER_PENDING = ("oots", "twes", "taes", "tpwe.", "tmse.", "tede.")
 MAILBOX_INSPECTED = ("tpcs.", "msgs.")
 
 KINDS = {"default-reger": "reger", "default-mailboxer": "mailboxer",
-         "explicit-reger": "reger", "explicit-mailboxer": "mailboxer"}
+         "explicit-reger": "reger", "explicit-mailboxer": "mailboxer",
+         "metadata-db": "db", "metadata-ks": "ks", "metadata-acdc": "acdc"}
+# Metadata-only stores: the LMDBer tails of Baser, Keeper and RegBaser at this
+# tree. They are located and stat-checked, never opened (ADR-014 L1=A).
+TAILS = {"db": ("keri", "db"), "ks": ("keri", "ks"), "acdc": ("keri", "acdc", "reg")}
+# An openable (Reger or Mailboxer) owner whose head or path names one of these
+# trees, under the primary or the alternate root, is refused as metadata-store.
+_ROOTS = frozenset({"keri", ".keri"})
+_METADATA_TREES = frozenset({"db", "ks", "acdc", "clean"})
 ROLES = frozenset({"witness", "issuer", "watcher", "controller", "other"})
 ENV_FILES = frozenset({"data.mdb", "lock.mdb"})
 
@@ -248,7 +271,15 @@ def _expected(owner):
         return ("keri", "reg", owner.habName)
     if owner.kind == "default-mailboxer":
         return ("keri", "mbx") + ((owner.base,) if owner.base else ()) + (owner.alias,)
+    store = KINDS[owner.kind]
+    if store in TAILS:
+        return TAILS[store] + ((owner.base,) if owner.base else ()) + (owner.haberyName,)
     return None
+
+
+def _namesMetadataTree(segments):
+    """True if a keri or .keri segment is followed by a metadata-only tree."""
+    return any(a in _ROOTS and b in _METADATA_TREES for a, b in zip(segments, segments[1:]))
 
 
 def _checkOwner(owner):
@@ -270,7 +301,10 @@ def _checkOwner(owner):
     if (type(ident) is not tuple or len(ident) != 2
             or any(type(v) is not int or v < 0 for v in ident)):
         raise _Refuse("owner-invalid")
-    return _segments(owner.headSlot), _segments(owner.actualRelativePath)
+    head, rel = _segments(owner.headSlot), _segments(owner.actualRelativePath)
+    if KINDS[owner.kind] in MANIFEST and _namesMetadataTree(head + rel):
+        raise _Refuse("metadata-store")         # never open a Baser, Keeper or RegBaser as Reger or Mailboxer
+    return head, rel
 
 
 def _readonlyMount(fd):
@@ -566,6 +600,8 @@ def _inspectMailbox(env, txn, present, meter, counts):
 def _inspect(owner, loc, meter):
     """Open one verified environment read-only, inspect, close. Returns fields."""
     store = KINDS[owner.kind]
+    if store not in MANIFEST:
+        raise RuntimeError("metadata-only store reached inspection")     # an invariant, never a result
     manifest = MANIFEST[store]
     meter.environments += 1
     if meter.environments > meter.budget.environments:
@@ -616,6 +652,30 @@ def _summary(slot, status, reasons=(), group=None, **fields):
     return Summary(slot=slot, status=status, reasons=tuple(sorted(set(reasons))), group=group, **fields)
 
 
+def _wholeRun(snapshot_fd, owners, budget):
+    """The first whole-run refusal (WHOLE_RUN order) and the snapshot stat, or (None, stat)."""
+    if not isinstance(owners, (list, tuple)) or not owners:
+        return "owners-invalid", None
+    if not _validBudget(budget):
+        return "budget-invalid", None
+    if len(owners) > budget.owners:
+        return "owners-over-limit", None
+    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+        return "unsupported-platform", None
+    ev = budget.evidence
+    if not (ev.shutdown is True and ev.image is True and ev.backup is True):
+        return "evidence-absent", None
+    try:
+        root = os.fstat(snapshot_fd)
+    except (OSError, TypeError, ValueError):
+        return "snapshot-not-directory", None
+    if not stat.S_ISDIR(root.st_mode):
+        return "snapshot-not-directory", None
+    if not _readonlyMount(snapshot_fd):
+        return "snapshot-not-readonly", None
+    return None, root
+
+
 def inventory(*, snapshot_fd, owners, budget):
     """Inventory declared legacy stores on a verified read-only snapshot.
 
@@ -628,6 +688,11 @@ def inventory(*, snapshot_fd, owners, budget):
     Returns:
         tuple of Summary, one per owner in input order.
     """
+    return _run(snapshot_fd, owners, budget)[1]
+
+
+def _run(snapshot_fd, owners, budget):
+    """Both entry points: (whole-run refusal or None, tuple of Summary)."""
     slots = [o.opaqueSlot if isinstance(o, Owner) and type(o.opaqueSlot) is str
              and _TOKEN.fullmatch(o.opaqueSlot) else "" for o in (owners if isinstance(owners, (list, tuple))
                                                                    else ())]
@@ -635,25 +700,9 @@ def inventory(*, snapshot_fd, owners, budget):
     def everyone(reason):
         return tuple(_summary(slot, "refused", (reason,)) for slot in slots)
 
-    if not isinstance(owners, (list, tuple)) or not owners:
-        return everyone("owners-invalid")
-    if not _validBudget(budget):
-        return everyone("budget-invalid")
-    if len(owners) > budget.owners:
-        return everyone("owners-over-limit")
-    if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
-        return everyone("unsupported-platform")
-    ev = budget.evidence
-    if not (ev.shutdown is True and ev.image is True and ev.backup is True):
-        return everyone("evidence-absent")
-    try:
-        root = os.fstat(snapshot_fd)
-    except (OSError, TypeError, ValueError):
-        return everyone("snapshot-not-directory")
-    if not stat.S_ISDIR(root.st_mode):
-        return everyone("snapshot-not-directory")
-    if not _readonlyMount(snapshot_fd):
-        return everyone("snapshot-not-readonly")
+    refusal, root = _wholeRun(snapshot_fd, owners, budget)
+    if refusal is not None:
+        return refusal, everyone(refusal)
 
     results = [None] * len(owners)
     located = {}
@@ -715,7 +764,12 @@ def inventory(*, snapshot_fd, owners, budget):
             if not loc.lock:
                 reasons.add("lock-missing")
             try:
-                fields, more = _inspect(owner, loc, meter)
+                if KINDS[owner.kind] in TAILS:
+                    # metadata only: the walk's identities rechecked, nothing opened or read
+                    meter.check()
+                    fields, more = {}, {"metadata-only"}
+                else:
+                    fields, more = _inspect(owner, loc, meter)
                 if not _restat(loc):
                     raise _Incomplete("changed-during-read")
             except _Incomplete as ex:
@@ -742,4 +796,37 @@ def inventory(*, snapshot_fd, owners, budget):
         # never report a clean inventory for a partial scan
         results = [_summary(r.slot, "incomplete", r.reasons + (stopped,), r.group)
                    if r.status == "complete" else r for r in results]
-    return tuple(results)
+    return None, tuple(results)
+
+
+@dataclass(frozen=True)
+class CheckedInventory:
+    """The closed result of checked_inventory_v1: exactly a reason and summaries.
+
+    reason is None when the owner collection was accepted and summaries
+    holds one Summary per owner, in input order, with per-owner refusals
+    (owner-invalid, duplicate-slot, ...) inside them. Otherwise reason is
+    the first WHOLE_RUN code and summaries is empty.
+    """
+    reason: object
+    summaries: tuple
+
+
+def checked_inventory_v1(*, snapshot_fd, owners, budget):
+    """Version 1 of the checked wrapper around inventory.
+
+    The collection is validated before any element is read: it must be
+    exactly a list or tuple of 1 to LIMITS["owners"] entries (owners-invalid
+    if not a list or tuple, or empty; owners-over-limit if longer). It is
+    then copied once and run exactly as inventory runs it, with the
+    whole-run checks evaluated once.
+
+    Returns:
+        CheckedInventory
+    """
+    if type(owners) not in (list, tuple) or len(owners) == 0:
+        return CheckedInventory(reason="owners-invalid", summaries=())
+    if len(owners) > LIMITS["owners"]:
+        return CheckedInventory(reason="owners-over-limit", summaries=())
+    refusal, summaries = _run(snapshot_fd, tuple(owners), budget)
+    return CheckedInventory(reason=refusal, summaries=() if refusal is not None else summaries)
