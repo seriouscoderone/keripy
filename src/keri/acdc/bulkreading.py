@@ -688,16 +688,39 @@ def _checkLocal(store, txn, batch, anchors):
 
 
 def _signatures(stream, budget):
-    """Count indexed signatures per group in the reply before verification."""
+    """Prove the reply is exactly one complete message, then count indexed
+    signatures per group before verification.
+
+    ``Parser.parse(framed=False)`` drives its parsator until it stops, and on
+    fixed bytes a short stream makes the parsator wait for bytes that never
+    arrive, so it never returns (W-115/Q2). Here a direct ``groupParsator``
+    over a private copy takes exactly one step. Every yield inside it waits
+    for more input, so a complete stream stops at once. Only an immediate
+    stop with exactly one parsed message and no remaining bytes passes. A
+    yield (short or oversized framing, a trailing partial message), any
+    error, zero or several messages, or leftover bytes refuse as
+    batch-invalid. The generator is always closed. Because this runs before
+    every ``ingestSitBatch`` call in this module and in mirroring, those
+    unbounded reparses only ever see a stream already proven complete.
+    """
+    buf = bytearray(stream)
+    parsator = Parser(version=Vrsn_2_0).groupParsator(ims=buf, version=Vrsn_2_0, framed=False,
+                                                       processive=False)
     try:
-        parsed = Parser(version=Vrsn_2_0).parse(ims=bytearray(stream), framed=False,
-                                                processive=False)
+        next(parsator)
+    except StopIteration as ex:
+        parsed = ex.value
     except Exception:
         raise BulkReadError("batch-invalid") from None
-    for message in parsed or ():
-        for group in message.tsgs:
-            if len(group[3]) > budget.signatures:
-                raise BulkReadError("over-budget")
+    else:
+        raise BulkReadError("batch-invalid")           # it waited for more bytes: incomplete
+    finally:
+        parsator.close()
+    if type(parsed) is not list or len(parsed) != 1 or buf:
+        raise BulkReadError("batch-invalid")
+    for group in parsed[0].tsgs:
+        if len(group[3]) > budget.signatures:
+            raise BulkReadError("over-budget")
 
 
 def _readRecords(store, budget, meter):

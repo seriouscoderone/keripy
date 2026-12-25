@@ -19,6 +19,7 @@ import contextlib
 import gc
 import hashlib
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -36,7 +37,8 @@ from keri.acdc.regbasing import RegBaser
 from keri.acdc.registraring import PublishedBatch
 from keri.app import openHby
 from keri.app.configing import Configer
-from keri.core import Noncer
+from keri.core import Counter, Noncer
+from keri.core.serdering import SerderKERI
 from keri.core.signing import Tiers
 from keri.db.dbing import LMDBer
 
@@ -1156,3 +1158,162 @@ def test_event_nesting_cap_at_limit_and_limit_minus_one(world):
     raw = br.encodeRecord(world.pub1)
     assert same(br.decodeRecord(raw, budget=br.Budget(nesting=deepest)), world.pub1)
     assert reason(lambda: br.decodeRecord(raw, budget=br.Budget(nesting=deepest - 1))) == "over-budget"
+
+
+# ---------------------------------------------------------------- W-116: bounded reply parse (W-115/Q2)
+
+def inChild(target, seconds=30):
+    """Run target() in a forked child: a hang fails as "hung", never hangs the suite.
+    Returns ("ok", value), ("refused", reason) or ("hung", None)."""
+    ctx = multiprocessing.get_context("fork")
+    queue = ctx.Queue()
+
+    def run():
+        try:
+            queue.put(("ok", target()))
+        except Exception as ex:
+            queue.put(("refused", getattr(ex, "reason", repr(ex))))
+
+    child = ctx.Process(target=run)
+    child.start()
+    child.join(seconds)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        return ("hung", None)
+    return queue.get(timeout=10)
+
+
+def oversized(stream, delta):
+    """The reply with its attachment group count changed by delta, contents intact."""
+    raw = bytearray(stream)
+    size = SerderKERI(raw=bytearray(raw)).size
+    ctr = Counter(qb64b=bytearray(raw[size:]), version=Vrsn_2_0)
+    new = Counter(code=ctr.code, count=ctr.count + delta, version=Vrsn_2_0).qb64b
+    assert len(new) == len(ctr.qb64b)
+    raw[size:size + len(new)] = new
+    return bytes(raw)
+
+
+def groupOnly():
+    """A generic group counter with nothing after it: the parser consumes the
+    counter, then waits for the group's bytes with an empty buffer."""
+    return Counter(code=br.Parser(version=Vrsn_2_0).sucodes.GenericGroup, count=1, version=Vrsn_2_0).qb64b
+
+
+def variants(stream):
+    """Every short or malformed framing of one complete signed reply."""
+    return {
+        "group-counter-only": groupOnly(),
+        "cut-1": stream[:-1], "cut-4": stream[:-4], "cut-40": stream[:-40],
+        "oversized-count": oversized(stream, 1), "undersized-count": oversized(stream, -1),
+        "empty": b"", "trailing-partial": stream + stream[:20], "trailing-complete": stream + stream,
+    }
+
+
+def test_signatures_take_one_bounded_step_on_every_framing(world):
+    for batch in (world.pub1, world.pub2):
+        stream = bytes(batch.stream)
+        assert inChild(lambda: br._signatures(stream, br._budget(None))) == ("ok", None)
+        for label, bad in variants(stream).items():
+            # The codec frames fields by length, so every variant still decodes
+            assert br.decodeRecord(br.encodeRecord(replace(batch, stream=bad))).stream == bad, label
+            assert inChild(lambda: br._signatures(bad, br._budget(None))) == ("refused", "batch-invalid"), label
+
+
+def test_signatures_close_the_parsator_on_every_path(world):
+    stream = bytes(world.pub2.stream)
+
+    def body():
+        closed = []
+        real = br.Parser.groupParsator
+
+        def tracked(self, **kwa):
+            gen = real(self, **kwa)
+
+            class Tracked:
+                def __next__(self_):
+                    return next(gen)
+
+                def close(self_):
+                    gen.close()
+                    closed.append(gen.gi_frame is None)                  # finished, not suspended
+            return Tracked()
+
+        br.Parser.groupParsator = tracked                                # only inside the forked child
+        outcomes = [br._signatures(stream, br._budget(None))]
+        for bad in (stream[:-4], stream + stream[:20], b""):
+            try:
+                br._signatures(bad, br._budget(None))
+                outcomes.append("accepted")
+            except br.BulkReadError as ex:
+                outcomes.append(ex.reason)
+        return outcomes, closed
+
+    assert inChild(body) == ("ok", ([None, "batch-invalid", "batch-invalid", "batch-invalid"],
+                                    [True, True, True, True]))
+
+
+def test_open_publication_refuses_a_short_stream_record(tmp_path, world):
+    for label, bad in variants(bytes(world.pub1.stream)).items():
+        root = provisioned(tmp_path / label, world, stage=1, batches=[replace(world.pub1, stream=bad)])
+
+        def attempt():
+            with opened(root) as (db, store):
+                br.openPublication(baser=store, db=db, checkpoint=world.pin1)
+
+        reg = root / "keri" / "acdc" / "reg" / NAME                   # the publication store
+        before = treeHash(reg)
+        assert inChild(attempt) == ("refused", "batch-invalid"), label
+        assert treeHash(reg) == before, label
+
+
+def mirrorFor(root, world):
+    """An observer mirror root (fixture only): Baser with I's KEL, RegBaser with
+    the fixed tables and an empty bulkmirror. table."""
+    root.mkdir(parents=True)
+    root = Path(os.path.realpath(root))
+    with habery(root) as oh:
+        oh.makeHab(name=NAME)
+        oh.psr.parse(ims=bytearray(world.replay2))
+    rb = RegBaser(name=NAME, headDirPath=str(root), reopen=False)
+    LMDBer.reopen(rb, exact="fresh")
+    try:
+        with rb.env.begin(write=True) as txn:
+            for name in br.STORE_TABLES + (br.MIRROR_TABLE,):
+                rb.env.open_db(name.encode(), txn=txn)
+    finally:
+        rb.close()
+    return root
+
+
+def test_mirror_round_refuses_a_short_stream_page_and_retries_cleanly(tmp_path, world):
+    from keri.acdc import mirroring as mr
+    honest = serve(provisioned(tmp_path, world, stage=1), world.pin1, world=world)
+    for label, bad in variants(bytes(world.pub1.stream)).items():
+        root = mirrorFor(tmp_path / f"O-{label}", world)
+        tampered = replace(honest[0], batch=replace(world.pub1, stream=bad))
+
+        def attempt():
+            with habery(root) as oh:
+                store = mr._MirrorStore(name=NAME, headDirPath=str(root)).openExisting()
+                try:
+                    try:
+                        mr.syncRound(baser=store, db=oh.db, checkpoint=world.pin1,
+                                     fetch=lambda cursor: tampered, budget=None)
+                    except mr.MirrorError as ex:
+                        refusal = ex.reason
+                    else:
+                        refusal = None
+                    with store.env.begin() as txn:
+                        rows = list(txn.cursor(db=store.handles[br.MIRROR_TABLE]))
+                    busy = store._busy
+                    # The same store accepts the honest page at once: busy was released
+                    pages = {p.priorCursor: p for p in honest}
+                    out = mr.syncRound(baser=store, db=oh.db, checkpoint=world.pin1,
+                                       fetch=lambda cursor: pages[cursor], budget=None)
+                    return refusal, len(rows), busy, out.complete
+                finally:
+                    store.close()
+
+        assert inChild(attempt) == ("ok", ("batch-invalid", 0, False, True)), label
