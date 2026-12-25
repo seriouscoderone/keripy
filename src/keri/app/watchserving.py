@@ -16,6 +16,8 @@ reservation ``m1policy.``. Its rows:
     binding                 the closed binding object (≤ 16 KiB)
     clock                   {dt}: the persistent nondecreasing UTC floor
     watch:C:W:O             {dt,enabled,frame,said}: the accepted signed update
+    event:O:sn:said, conflict:O, pending:O
+                            witness evidence (keri.app.watchevidence)
 
 Values are strict canonical UTF-8 JSON; frames are unpadded base64url of the
 exact received bytes. The service signs nothing but W's own controller
@@ -586,6 +588,7 @@ class WatchService:
         self.fault = None
         self.tickRequests = 0
         self.watches = {}
+        self.evidenceRows = []
         self.usage, self.count, self.floor = self._scan()
         try:
             now = self._now()
@@ -593,6 +596,8 @@ class WatchService:
             raise WatcherPolicyError("clock unavailable") from None
         if now < self.floor:
             raise WatcherPolicyError("clock is below the persistent floor")
+        from .watchevidence import EvidenceEngine     # imports this module
+        self.evidence = EvidenceEngine(service=self)
 
     # --- startup ---------------------------------------------------------------------
 
@@ -616,6 +621,8 @@ class WatchService:
                     raise WatcherPolicyError("binding changed")
             elif key == ClockKey:
                 floor = self._decodeClock(raw)
+            elif key.startswith((b"event:", b"conflict:", b"pending:")):
+                self.evidenceRows.append((key, raw))      # validated by the evidence engine
             else:
                 oid = self._watchOid(key)
                 doc = self._decodeRow(raw)
@@ -974,6 +981,58 @@ class WatchService:
         self.watches[oid] = (serder.said, kind == "add", us)
         return Reply(status=204, headers=(NoStore,), body=b"")
 
+    def commitEvidence(self, *, oid, generation, puts=(), deletes=(), reserve=False):
+        """Writes witness evidence rows and the clock floor in one Baser
+        transaction, after the binding and, with generation, oid's accepted
+        enabling add are rechecked inside it. Returns False, writing nothing,
+        when that add is no longer generation. The quota leaves the reserve to
+        cuts and, with reserve, conflict latches.
+
+        Raises:
+            _Refusal(507): quota, row limit or map full; nothing written
+            _Fault: clock rollback, a changed binding or store failure"""
+        if self.fault is not None:
+            raise _Fault("faulted")
+        now = self._now()
+        if now < self.floor:
+            raise _Fault("clock rollback")
+        clock = _clockRaw(now)
+        try:
+            with self.db.env.begin(write=True) as txn:
+                wdb, raw = self._bindingRaw(txn)
+                if raw != self.raw:
+                    raise _Fault("binding changed")
+                if generation is not None:
+                    cur = txn.get(self._key(oid), db=wdb)
+                    doc = None if cur is None else self._decodeRow(bytes(cur))
+                    if doc is None or not doc["enabled"] or doc["said"] != generation:
+                        return False
+                delta, count = len(clock) - len(_clockRaw(self.floor)), self.count
+                for key, value in puts:
+                    old = txn.get(key, db=wdb)
+                    delta += len(key) + len(value) - (0 if old is None else len(key) + len(old))
+                    count += old is None
+                for key in deletes:
+                    old = txn.get(key, db=wdb)
+                    if old is not None:
+                        delta -= len(key) + len(old)
+                        count -= 1
+                if self.usage + delta > (Quota if reserve else Quota - Reserve) or count > MaxRows:
+                    raise _Refusal(507)
+                for key, value in puts:
+                    txn.put(key, value, db=wdb)
+                for key in deletes:
+                    txn.delete(key, db=wdb)
+                txn.put(ClockKey, clock, db=wdb)
+        except lmdb.MapFullError:
+            raise _Refusal(507) from None
+        except (lmdb.Error, WatcherPolicyError):
+            raise _Fault("evidence commit failed") from None
+        self.usage += delta
+        self.count = count
+        self.floor = now
+        return True
+
     def _commit(self, key, value, old, clock):
         """Rechecks the grant and binding, then writes the row and the clock
         floor in one Baser transaction if the row is still the one ordered."""
@@ -1020,16 +1079,28 @@ def watchApp(service, errorHandler):
 
 
 class EvidenceDoer(doing.Doer):
-    """Evidence step for the watch graph, every tock (0.25 s). Before evidence
-    acquisition exists it runs the maintenance recheck; raising ends the graph."""
+    """Evidence step for the watch graph, every Doist tick (tock 0.0): the
+    maintenance recheck at most every CheckTime seconds, then one tick of the
+    service's EvidenceEngine, which owns and drives every witness client.
+    Raising ends the graph; exit closes every client."""
 
-    def __init__(self, service, tock=0.25, **kwa):
+    CheckTime = 0.25
+
+    def __init__(self, service, tock=0.0, **kwa):
         super().__init__(tock=tock, **kwa)
         self.service = service
+        self.checked = None
 
     def recur(self, tyme):
-        self.service.check()
+        now = self.service.monotonic()
+        if self.checked is None or now - self.checked >= self.CheckTime or self.service.fault is not None:
+            self.service.check()
+            self.checked = now
+        self.service.evidence.recur()
         return False
+
+    def exit(self):
+        self.service.evidence.close()
 
 
 class ReplyDoer(doing.Doer):
