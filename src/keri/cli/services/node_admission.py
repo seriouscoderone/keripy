@@ -492,10 +492,11 @@ class _Inspection:
     def check_binding(self, role, expected_aid):
         """While every store is still readonly and under both locks (W-97
         P7-M1 S.3-4): a witness store must carry no m1policy. reservation; a
-        mailbox root must be completely provisioned for exactly this head,
-        name, base, alias and expected AID, every grant must verify against
-        accepted evidence and the deny control must read for the binding.
-        Refuses invalid_state otherwise. Returns None."""
+        mailbox root must be completely provisioned (checkMailboxProvisioned,
+        which also reads the deny control for the binding) for exactly this
+        head, name, base, alias and expected AID, and every grant must verify
+        against accepted evidence. Refuses invalid_state otherwise. Returns
+        None."""
         self._continuous()
         db = self._probes["db"][0]
         ok = False
@@ -509,7 +510,6 @@ class _Inspection:
                         and b.base == self._base and b.alias == self._leaves["alias"]):
                     for grant in b.grants:
                         mailboxing.checkGrant(db, b.aid, grant)
-                    mailboxing.readMailboxDeny(binding=b)
                     ok = True
         except mailboxing.MailboxPolicyError:
             ok = False

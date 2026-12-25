@@ -475,3 +475,36 @@ def test_module_imports_no_cli_layer_in_a_fresh_process():
                        stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stderr[-400:]
     assert "keri.cli.common" not in r.stdout and "keri.cli.commands" not in r.stdout
+
+
+@pytest.mark.parametrize("field", ["aid", "root", "name", "base", "alias"])
+def test_admission_compares_the_binding_itself_with_the_address_and_expected_aid(sandbox, monkeypatch, field):
+    """The library's own store checks imply most of these equalities; this
+    pins admission's direct comparison, independent of them."""
+    import dataclasses
+    fx = provision(sandbox)
+    real = mailboxing.checkMailboxProvisioned
+    other = {"aid": "B" + "A" * 43, "root": fx.head + "x", "name": "other", "base": "other", "alias": "other"}
+
+    def skewed(**kw):
+        # no grants: checkGrant cannot mask the comparison under test
+        return dataclasses.replace(real(**kw), grants=(), **{field: other[field]})
+    monkeypatch.setattr(mailboxing, "checkMailboxProvisioned", skewed)
+    reopens = Reopens(monkeypatch)
+    res = run(fx)
+    assert failure(res) == STATE
+    assert reopens.writable() == [] and res.uses["passcode"] == 0 and res.published == []
+    assert_released(fx)
+
+
+def test_admission_accepts_the_unskewed_binding_through_the_same_seam(sandbox, monkeypatch):
+    fx = provision(sandbox)
+    real = mailboxing.checkMailboxProvisioned
+    calls = []
+
+    def counted(**kw):
+        calls.append(sorted(kw))
+        return real(**kw)
+    monkeypatch.setattr(mailboxing, "checkMailboxProvisioned", counted)
+    res = run(fx)
+    assert failure(res) is None and calls and calls[0] == ["db", "mbx"]
