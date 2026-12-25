@@ -2,9 +2,10 @@
 """
 keri.app.watchserving module
 
-W1 standalone watcher, Sections S and E of
+W1 standalone watcher, Sections S, E and Q of
 docs/decisions/work-packets/P7-W1-watcher.md: the private policy reservation,
-offline provisioning and the direct signed enrollment and removal plane.
+offline provisioning, the direct signed enrollment and removal plane and the
+direct signed key state reply to C's signed ksn query.
 
 The policy lives in the opt-in non-dupsort Baser named database ``w1.``. Only
 provisionWatcher creates it, with the binding and the clock floor in the same
@@ -16,13 +17,14 @@ reservation ``m1policy.``. Its rows:
     binding                 the closed binding object (≤ 16 KiB)
     clock                   {dt}: the persistent nondecreasing UTC floor
     watch:C:W:O             {dt,enabled,frame,said}: the accepted signed update
+    query:C:W:O             {dt,said}: the latest accepted signed ksn query
     event:O:sn:said, conflict:O, pending:O
                             witness evidence (keri.app.watchevidence)
 
 Values are strict canonical UTF-8 JSON; frames are unpadded base64url of the
 exact received bytes. The service signs nothing but W's own controller
-discovery material: no receipts, TEL, mailbox, OOBI resolution or general
-dispatch. It imports no CLI module.
+discovery material and its /ksn/W state replies: no receipts, TEL, mailbox,
+OOBI resolution or general dispatch. It imports no CLI module.
 """
 import base64
 import datetime
@@ -38,7 +40,7 @@ import lmdb
 from hio.base import doing
 
 from ..kering import Roles, Kinds, Version
-from ..core import Prefixer, Parser, Verfer
+from ..core import Prefixer, Parser, Verfer, Cigar, MtrDex, eventing
 from ..db.dbing import LMDBer
 from ..help import helping
 
@@ -528,14 +530,18 @@ _Length = re.compile(r"\A[0-9]{1,5}\Z")
 _OobiPath = re.compile(r"\A/oobi/([^/]+)/controller\Z")
 _Route = re.compile(r"\A/watcher/([^/]+)/(add|cut)\Z")
 _RpyKeys = ("v", "t", "d", "i", "dt", "r", "a")
+_QryKeys = ("v", "t", "d", "i", "dt", "r", "rr", "q")
 
 
 @dataclass(frozen=True)
 class Reply:
-    """One framework-free response: status, (name, value) headers, bytes body."""
+    """One framework-free response: status, (name, value) headers, bytes body.
+    A deferred 200 carries instead a stream of exactly length body bytes."""
     status: int
     headers: tuple
     body: bytes
+    stream: object = None
+    length: int = 0
 
 
 def _error(status):
@@ -555,11 +561,13 @@ class _Fault(Exception):
 
 
 class WatchService:
-    """The S/E request plane over one completely provisioned watcher root.
+    """The S/E/Q request plane over one completely provisioned watcher root.
 
     Single threaded under the existing Doist; no LMDB transaction crosses a
     yield. handle() answers one complete request with a Reply. A signed
-    update is committed in one Baser transaction before 204. Integrity, clock
+    update is committed in one Baser transaction before 204. An accepted
+    state request commits its query floor first, then answers 200 with a
+    deferred body that ReplyDoer signs (serviceReplies). Integrity, clock
     or policy uncertainty latches a fault: later requests get 503 and check()
     raises, which ends the graph through EvidenceDoer and ReplyDoer.
 
@@ -573,6 +581,8 @@ class WatchService:
     JsonDepth = 12
     Skew = 30_000_000           # microseconds either side of UTC
     RequestsPerTick = 2
+    RepliesMax = 8              # pending state replies, one per tuple
+    ReplyTime = 5.0             # seconds from acceptance to a signed reply
 
     def __init__(self, *, hby, hab, diagnostic, clock=None, monotonic=None):
         if not callable(diagnostic):
@@ -588,6 +598,9 @@ class WatchService:
         self.fault = None
         self.tickRequests = 0
         self.watches = {}
+        self.queries = {}
+        self.replies = []
+        self.tickSigned = False
         self.evidenceRows = []
         self.usage, self.count, self.floor = self._scan()
         try:
@@ -623,6 +636,8 @@ class WatchService:
                 floor = self._decodeClock(raw)
             elif key.startswith((b"event:", b"conflict:", b"pending:")):
                 self.evidenceRows.append((key, raw))      # validated by the evidence engine
+            elif key.startswith(b"query:"):
+                self.queries[self._watchOid(key, b"query")] = self._decodeQuery(raw)
             else:
                 oid = self._watchOid(key)
                 doc = self._decodeRow(raw)
@@ -651,18 +666,30 @@ class WatchService:
             raise WatcherPolicyError("clock not canonical")
         return us
 
-    def _watchOid(self, key):
+    def _watchOid(self, key, prefix=b"watch"):
         try:
             parts = key.decode("ascii").split(":")
         except UnicodeError:
             raise WatcherPolicyError("unrecognized row") from None
-        if (len(parts) != 4 or parts[0] != "watch" or parts[1] != self.binding.controller
+        if (len(parts) != 4 or parts[0] != prefix.decode("ascii") or parts[1] != self.binding.controller
                 or parts[2] != self.binding.aid or self.binding.subject(parts[3]) is None):
             raise WatcherPolicyError("unrecognized row")
         return parts[3]
 
-    def _key(self, oid):
-        return f"watch:{self.binding.controller}:{self.binding.aid}:{oid}".encode("ascii")
+    def _key(self, oid, prefix="watch"):
+        return f"{prefix}:{self.binding.controller}:{self.binding.aid}:{oid}".encode("ascii")
+
+    @staticmethod
+    def _decodeQuery(raw):
+        """A stored query floor {dt,said}; returns its dt in microseconds."""
+        doc = _strictJson(raw, RowMax)
+        _keys(doc, ("dt", "said"))
+        if type(doc["dt"]) is not str or not _Qb64.match(_str(doc["said"])) or _canonical(doc) != raw:
+            raise WatcherPolicyError("invalid query row")
+        try:
+            return _micros(doc["dt"])
+        except Exception:
+            raise WatcherPolicyError("invalid query row") from None
 
     @staticmethod
     def _decodeRow(raw):
@@ -737,9 +764,57 @@ class WatchService:
             raise WatcherPolicyError("watcher service faulted")
 
     def serviceReplies(self):
-        """Hook for the state reply plane. S/E has no pending replies."""
+        """One step of the state reply plane, called by ReplyDoer: drops
+        finished and expired replies, then signs at most one pending reply
+        whose subject is still current. Raises once faulted."""
         if self.fault is not None:
+            for pending in self.replies:
+                pending.fail()
+            self.replies = []
             raise WatcherPolicyError("watcher service faulted")
+        now = self.monotonic()
+        keep = []
+        for pending in self.replies:
+            if now > pending.deadline:
+                pending.fail()
+            if pending.state in ("waiting", "signed"):
+                keep.append(pending)
+        self.replies = keep
+        self.tickSigned = False
+        for pending in self.replies:
+            if pending.state == "waiting":
+                self._sign(pending)
+                break
+
+    def _current(self, pending):
+        """True while pending's subject is as when it was accepted: the same
+        accepted add, an unchanged binding and grant, no conflict and a fresh
+        observation of the same event."""
+        if self.fault is not None or self.monotonic() > pending.deadline:
+            return False
+        try:
+            self._authorize()
+        except (_Refusal, _Fault):
+            return False
+        oid = pending.oid
+        if self.active(oid) != pending.generation or self.evidence.conflict(oid) is not None:
+            return False
+        obs, was = self.evidence.observation(oid), pending.observation
+        return obs is not None and (obs.generation, obs.sn, obs.said) == (was.generation, was.sn, was.said)
+
+    def _sign(self, pending):
+        """Signs pending with W's key, at most once per reply step."""
+        if self.tickSigned:
+            return
+        if not self._current(pending):
+            pending.fail()
+            return
+        self.tickSigned = True
+        msg = bytes(self.hab.endorse(pending.serder, gvrsn=Version))
+        if len(msg) != pending.length:
+            pending.fail()
+            return
+        pending.sign(msg)
 
     # --- dispatch --------------------------------------------------------------------
 
@@ -792,8 +867,155 @@ class WatchService:
                      body=bytes(msgs))
 
     def _state(self, headers, body):
-        """State requests have no fresh observation before evidence acquisition."""
-        raise _Refusal(503)
+        """POST /: C's signed ksn query about an enrolled O. Answers 200 with
+        a deferred W-signed /ksn/W reply of W's accepted state of O."""
+        if type(body) not in (bytes, bytearray) or any(type(k) is not str for k, _ in headers):
+            raise _Refusal(400)
+        names = {k.lower() for k, _ in headers}
+        if "transfer-encoding" in names or names & set(_Credentials):
+            raise _Refusal(400)
+        ctype = self._one(headers, "content-type")
+        length = self._one(headers, "content-length")
+        dest = self._one(headers, "cesr-destination")
+        attachment = self._one(headers, "cesr-attachment")
+        if ctype.split(";")[0].strip().lower() != CesrType:
+            raise _Refusal(415)
+        if len(body) > self.BodyMax:
+            raise _Refusal(413)
+        if not _Length.match(length) or int(length) != len(body):
+            raise _Refusal(400)
+        if dest != self.binding.aid:
+            raise _Refusal(403)
+        try:
+            attachment = attachment.encode("ascii")
+        except UnicodeError:
+            raise _Refusal(400) from None
+        oid, us, serder = self._verifyQuery(bytes(body), attachment)
+        self._authorize()
+        generation = self.active(oid)
+        if generation is None:
+            raise _Refusal(403)
+        live = [p for p in self.replies if p.state in ("waiting", "signed")]
+        if len(live) >= self.RepliesMax or any(p.oid == oid for p in live):
+            raise _Refusal(429)
+        if us <= max(self.queries.get(oid, 0), self.watches[oid][2]):
+            raise _Refusal(409)
+        now = self._now()
+        if now < self.floor:
+            raise _Fault("clock rollback")
+        if abs(now - us) > self.Skew:
+            raise _Refusal(403)
+        self._commitQuery(oid, generation, us, serder, now)
+        if self.evidence.conflict(oid) is not None:
+            raise _Refusal(409)
+        obs = self.evidence.observation(oid)
+        kever = self.db.kevers.get(oid)
+        if (obs is None or kever is None or kever.sn != obs.sn or kever.serder.said != obs.said):
+            raise _Refusal(503)
+        rpy = eventing.reply(pre=self.binding.aid, route=f"/ksn/{self.binding.aid}",
+                             data=kever.state()._asdict(), stamp=_iso(max(now, us)),
+                             pvrsn=Version, kind=Kinds.json)
+        pending = _PendingReply(service=self, oid=oid, generation=generation, observation=obs,
+                                serder=rpy, length=self._replyLength(rpy),
+                                deadline=self.monotonic() + self.ReplyTime)
+        self.replies.append(pending)
+        return Reply(status=200, headers=(("Content-Type", CesrType),), body=b"",
+                     stream=pending, length=pending.length)
+
+    def _replyLength(self, serder):
+        """The exact length of serder once endorsed by W, without signing."""
+        verfer = self.hab.kever.verfers[0]
+        blank = Cigar(raw=bytes(64), code=MtrDex.Ed25519_Sig, verfer=verfer)
+        return len(eventing.messagize(serder, cigars=[blank], framed=False, nested=False,
+                                      gvrsn=Version, genusify=False))
+
+    def _verifyQuery(self, body, attachment):
+        """Verifies one complete ksn query, reconstructed as body plus
+        attachment: V2 JSON with the exact raw body, canonical strict
+        content, exactly one Cigar by C over the original raw, route ksn,
+        empty rr and q exactly {i:O,src:W} naming an enrolled subject.
+        Returns (oid, dt microseconds, serder)."""
+        frame = body + attachment
+        ims = bytearray(frame)
+        try:
+            dom = Parser(version=Version).parseOneBare(ims=ims, framed=True, processive=False)
+        except Exception:
+            raise _Refusal(400) from None
+        if dom is None or ims:
+            raise _Refusal(400)
+        serder = dom.serder
+        if (serder.ilk != "qry" or serder.kind != Kinds.json or serder.pvrsn.major != Version.major
+                or bytes(serder.raw) != body):
+            raise _Refusal(400)
+        try:
+            doc = _strictJson(serder.raw, self.BodyMax)
+        except WatcherPolicyError:
+            raise _Refusal(400) from None
+        if (tuple(doc) != _QryKeys or not _depth(doc, self.JsonDepth)
+                or json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != body):
+            raise _Refusal(400)
+        for name, val in vars(dom).items():
+            if isinstance(val, list) and val and name != "cigars":
+                raise _Refusal(400)
+        if len(dom.cigars) != 1:
+            raise _Refusal(400)
+        c = self.binding.controller
+        cigar = dom.cigars[0]
+        if doc["i"] != c or cigar.verfer is None or cigar.verfer.qb64 != c:
+            raise _Refusal(403)
+        if not cigar.verfer.verify(cigar.raw, serder.raw):
+            raise _Refusal(403)
+        if doc["r"] != "ksn":
+            raise _Refusal(403)
+        q = doc["q"]
+        if doc["rr"] != "" or not isinstance(q, dict) or tuple(q) != ("i", "src"):
+            raise _Refusal(400)
+        if any(type(v) is not str for v in q.values()):
+            raise _Refusal(400)
+        if q["src"] != self.binding.aid or self.binding.subject(q["i"]) is None:
+            raise _Refusal(403)
+        try:
+            us = _micros(doc["dt"]) if type(doc["dt"]) is str else None
+        except Exception:
+            us = None
+        if us is None:
+            raise _Refusal(400)
+        return q["i"], us, serder
+
+    def _commitQuery(self, oid, generation, us, serder, now):
+        """Rechecks the binding, the enabling add and the query floor, then
+        writes query:C:W:O and the clock floor in one Baser transaction."""
+        key = self._key(oid, "query")
+        value = _canonical(dict(dt=serder.ked["dt"], said=serder.said))
+        clock = _clockRaw(max(now, self.floor))
+        try:
+            with self.db.env.begin(write=True) as txn:
+                wdb, raw = self._bindingRaw(txn)
+                if raw != self.raw:
+                    raise _Fault("binding changed")
+                cur = txn.get(self._key(oid), db=wdb)
+                doc = None if cur is None else self._decodeRow(bytes(cur))
+                if doc is None or not doc["enabled"] or doc["said"] != generation:
+                    raise _Refusal(403)
+                old = txn.get(key, db=wdb)
+                old = None if old is None else bytes(old)
+                if old is not None and us <= self._decodeQuery(old):
+                    raise _Refusal(409)
+                delta = (len(key) + len(value) - (0 if old is None else len(key) + len(old))
+                         + len(clock) - len(_clockRaw(self.floor)))
+                count = self.count + (1 if old is None else 0)
+                if self.usage + delta > Quota - Reserve or count > MaxRows:
+                    raise _Refusal(507)
+                txn.put(key, value, db=wdb)
+                txn.put(ClockKey, clock, db=wdb)
+        except lmdb.MapFullError:
+            raise _Refusal(507) from None
+        except WatcherPolicyError:
+            raise _Fault("stored row invalid") from None
+        self.usage += delta
+        self.count = count
+        self.floor = max(now, self.floor)
+        self.queries[oid] = us
 
     # --- PUT / -----------------------------------------------------------------------
 
@@ -1066,8 +1288,58 @@ class WatchSink:
                 rep.content_type = value
             else:
                 rep.set_header(name, value)
-        if reply.status not in (204, 304):
+        if reply.stream is not None:
+            rep.content_length = reply.length
+            rep.stream = reply.stream
+        elif reply.status not in (204, 304):
             rep.data = bytes(reply.body)
+
+
+class _PendingReply:
+    """One accepted state request's deferred reply body: an iterable that
+    yields empty bytes until ReplyDoer signs it, then exactly its promised
+    length once, after a final currency recheck. On failure it overrides
+    the unsent 200 head with an empty 503 through the hio responder's
+    _status and _headers hooks."""
+
+    def __init__(self, *, service, oid, generation, observation, serder, length, deadline):
+        self.service = service
+        self.oid = oid
+        self.generation = generation
+        self.observation = observation
+        self.serder = serder
+        self.length = length
+        self.deadline = deadline
+        self.state = "waiting"          # waiting, signed, sent or failed
+        self.frame = None
+        self._status = None
+        self._headers = {}
+
+    def sign(self, frame):
+        if self.state == "waiting":
+            self.frame = frame
+            self.state = "signed"
+
+    def fail(self):
+        if self.state in ("waiting", "signed"):
+            self.frame = None
+            self.state = "failed"
+            self._status = "503 Service Unavailable"
+            self._headers = {"content-length": "0"}
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.state == "signed":
+            if not self.service._current(self):
+                self.fail()
+            else:
+                frame, self.frame, self.state = self.frame, None, "sent"
+                return frame
+        if self.state in ("sent", "failed"):
+            raise StopIteration
+        return b""
 
 
 def watchApp(service, errorHandler):

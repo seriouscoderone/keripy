@@ -205,6 +205,107 @@ class Adjudicator:
                         f"{len(watchers)} total) watchers that responded")
 
 
+    def adjudicateRound(self, *, watched, observations, toad=None):
+        """Adjudicates one current round of direct signed observations of
+        watched (P7-W1 Q). Additive: no log, cue, queue or automatic update,
+        and the legacy adjudicate is unchanged.
+
+        The selection is every watcher W of this controller C that C's own
+        evidence authorizes for watched now (keri.app.watchclient.authorized):
+        N = len(selection). Each observation is a result issued by
+        watchclient.requestState for (C, W, watched) under W's current
+        confirmed add, consumed here once. Its frame, when observed, is
+        verified again. A selected W without a usable frame counts as missing.
+
+        Parameters:
+            watched (str): qb64 AID of the watched identifier
+            observations (iterable): StateResults of this round, one per W at most
+            toad (int | None): native int threshold 1..N, default N
+
+        Returns:
+            dict: exactly {kind, responding, missing, states}: kind one of missing,
+            keyStateDuplicitous, insufficient, keyStateUpdate, keyStateLagging or
+            keyStateConsistent; responding and missing sorted tuples of W; states
+            the verified DiffStates sorted by W.
+
+        Raises:
+            ValueError: a duplicate, unselected, foreign, unissued or already
+            consumed observation, or an invalid toad"""
+        from . import watchclient
+
+        c, db = self.hab.pre, self.hby.db
+        selection = {}
+        try:
+            rows = watchclient.readClient(db)
+        except watchclient.WatcherClientError:
+            rows = {}
+        for (rc, w, o) in rows:
+            if rc == c and o == watched:
+                said = watchclient.authorized(db, c, w, o)
+                if said is not None:
+                    selection[w] = said
+        n = len(selection)
+        observations = list(observations)
+        seen = set()
+        for obs in observations:
+            w = getattr(obs, "watcher", None)
+            if (not isinstance(obs, watchclient.StateResult) or obs.controller != c or obs.watched != watched
+                    or w not in selection or obs.add_said != selection[w]):
+                raise ValueError("unselected or foreign observation")
+            if w in seen:
+                raise ValueError("duplicate observation source")
+            seen.add(w)
+        if n:
+            toad = n if toad is None else toad
+            if type(toad) is not int or not 1 <= toad <= n:
+                raise ValueError("toad must be a native int in 1..N")
+        for obs in observations:
+            if not watchclient.consume(obs):
+                raise ValueError("observation not issued for this round or already consumed")
+
+        reports = {}
+        for obs in observations:
+            if obs.status != "observed":
+                continue
+            verified = watchclient.verifyStateReply(obs.frame, watcher=obs.watcher, watched=watched)
+            if verified is not None:
+                reports[obs.watcher] = verified[1]
+        responding = tuple(sorted(reports))
+        missing = tuple(sorted(set(selection) - set(reports)))
+        kever = db.kevers.get(watched)
+        if kever is None or not n or not reports:
+            return dict(kind="missing", responding=responding, missing=missing, states=())
+
+        local = kever.state()
+        states = []
+        for w in responding:
+            ksr = reports[w]
+            diff = diffState(w, local, ksr)
+            if diff.state == States.behind and db.kels.getLast(keys=watched, on=diff.sn) != diff.dig:
+                diff = DiffState(diff.pre, w, States.duplicitous, diff.sn, diff.dig)
+            states.append(diff)
+        states = tuple(states)
+        digs = {}
+        for st in states:
+            digs.setdefault(st.sn, set()).add(st.dig)
+        if any(st.state == States.duplicitous for st in states) or any(len(d) > 1 for d in digs.values()):
+            kind = "keyStateDuplicitous"
+        elif len(states) < toad:
+            kind = "insufficient"
+        else:
+            ahead = [st for st in states if st.state == States.ahead]
+            if ahead:
+                agreed = {(st.sn, st.dig) for st in ahead}
+                kind = "keyStateUpdate" if len(agreed) == 1 and len(ahead) >= toad else "insufficient"
+            elif any(st.state == States.behind for st in states):
+                kind = "keyStateLagging"
+            elif len(states) == n and all(st.state == States.even for st in states):
+                kind = "keyStateConsistent"
+            else:
+                kind = "insufficient"
+        return dict(kind=kind, responding=responding, missing=missing, states=states)
+
+
 class AdjudicationDoer(doing.Doer):
     """ Doer class responsible for process adjudication requests in an Adjudicator's msgs """
 

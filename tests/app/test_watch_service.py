@@ -1007,10 +1007,10 @@ def test_e3_controller_oobi_serves_w_discovery_material_only(served):
     _is(served.get(f"/oobi/{w.W}/controller", query="x=1"), 400)
 
 
-def test_e3_state_requests_are_unavailable_before_observation(served):
+def test_e3_a_malformed_state_request_is_400(served):
     reply = served.svc.handle(method="POST", path="/", query="", headers=[("Content-Type", CESR),
                               ("Content-Length", "2"), ("CESR-DESTINATION", served.world.W)], body=b"{}")
-    _is(reply, 503)
+    _is(reply, 400)
 
 
 def test_e3_hooks_report_the_active_add_said(served):
