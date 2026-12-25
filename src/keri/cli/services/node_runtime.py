@@ -8,8 +8,9 @@ and "R9, clocks and wire").
 
 run_node validates its inputs without effects, then runs one private
 coordinator session (node_coordination.run_session): one node.lock, the
-role's ordered installation claims (five for a witness, four for a mailbox) and one generation from the starting record
-through drain. Under those locks it refuses a colliding ready destination
+role's ordered installation claims (five for a witness, four for a mailbox,
+three for a watcher) and one generation from the starting record through
+drain. Under those locks it refuses a colliding ready destination
 before any store opens, checks the readonly profile, reads the checked empty
 configuration once, checks the role's binding (W-97 P7-M1 S.3-4), closes every
 readonly probe, reopens the role's stores
@@ -50,7 +51,7 @@ from types import MappingProxyType
 
 from hio.base import doing
 
-from . import node_admission, node_control, node_coordination, node_mailbox, node_witness
+from . import node_admission, node_control, node_coordination, node_mailbox, node_watcher, node_witness
 from .types import Observation, ServiceFailure, ServiceOutcome
 
 TOCK = 0.03125                       # directing.py:620-625 cadence
@@ -58,9 +59,9 @@ _CHECK_EVERY = 1.0                   # seconds between namespace checkpoints whi
 _DIAGNOSTICS_KEPT = 64
 
 # Closed immutable registry: role token -> driver module. Nothing else is loaded.
-_DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox})
-# The result documents' schema version follows the admitted role (W-97 P7-M1 S.5).
-_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2"})
+_DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox, "watcher": node_watcher})
+# The result documents' schema version follows the admitted role (W-97 P7-M1 S.5, W-118 P7-W1 N.5).
+_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2", "watcher": "3"})
 # Role tokens a client might name that this command knows and does not run.
 _KNOWN_ROLES = frozenset({"witness", "watcher", "observer", "mailbox", "backer", "registrar",
                           "registry", "oobi", "query"})

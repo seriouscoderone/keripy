@@ -1818,7 +1818,7 @@ def test_run_session_takes_role_keyword_only_after_identity():
     assert params[-1].kind is inspect.Parameter.KEYWORD_ONLY and params[-1].default == "witness"
 
 
-@pytest.mark.parametrize("role", ["watcher", "Mailbox", "", None, 1, b"mailbox"])
+@pytest.mark.parametrize("role", ["observer", "Watcher", "Mailbox", "", None, 1, b"watcher"])
 def test_an_unknown_role_is_invalid_input_before_any_callback_or_io(box, role):
     called = []
     with spying() as events:
@@ -1893,3 +1893,66 @@ def test_m1_role_fits_refuses_only_a_named_role_the_address_cannot_serve():
     assert nc.role_fits(http, "witness") is True
     # not this check's business: other types are left to the session's own validation
     assert nc.role_fits("not an address", "mailbox") is True and nc.role_fits(tcp, 5) is True
+    assert nc.role_fits(tcp, "watcher") is False and nc.role_fits(http, "watcher") is True     # W-118 N.2
+
+
+# ---------------------------------------------------------------------------
+# W-118 (P7-W1 N.2-3): the watcher role plans, leases and probes exactly ks, db, cf
+# ---------------------------------------------------------------------------
+
+def test_a_watcher_with_tcp_is_invalid_input_before_any_callback_or_io(box):
+    called = []
+    with spying() as events:
+        outcome = nc.probe_existing(box.address(), authorized=True, budget=budget(),
+                                    select_root=lambda: called.append("root"),
+                                    preflight=lambda *a, **k: called.append("pre"), role="watcher")
+    assert failure(outcome) == ("invalid_input", "INVALID_ARGUMENT")
+    assert called == [] and events == []
+
+
+def test_a_watcher_probe_hands_the_three_kind_plan_and_leases_three_claims(box):
+    address = box.address(tcp_port=None)
+    held = []
+
+    def look(rec):
+        held.append(sorted(n for n in os.listdir(box.root) if n.endswith(".lock")))
+
+    rec = Rec({"open:cf": look})
+    with spying() as events:
+        outcome = nc.probe_existing(address, authorized=True, budget=budget(), select_root=lambda: box.root,
+                                    preflight=rec.preflight, role="watcher")
+    assert outcome.value == {"checked": True}
+    assert outside(events, box.base) == []
+    wplan = np_.plan(address, role="watcher")
+    assert rec.plan == wplan and rec.plan.role == "watcher" and rec.opens == ["ks", "db", "cf"]
+    assert sorted(c.kind for c in wplan.claims) == ["cf", "db", "ks"]
+    assert held == [sorted(c.identity + ".lock" for c in wplan.claims)]
+    for kind in ("reg", "mbx"):
+        other = next(c for c in np_.plan(address).claims if c.kind == kind)
+        assert not os.path.exists(os.path.join(box.root, other.identity + ".lock"))
+    assert_unwound(box, address)
+
+
+def test_a_watcher_session_runs_work_under_the_three_claims(box):
+    address = box.address(tcp_port=None)
+    seen = []
+
+    def work(session):
+        seen.append(sorted(n for n in os.listdir(box.root) if n.endswith(".lock")))
+        return {"worked": True}
+    rec = Rec()
+    outcome = nc.run_session(address, authorized=True, budget=budget(), select_root=lambda: box.root,
+                             preflight=rec.preflight, work=work, role="watcher")
+    assert outcome.value == {"worked": True} and rec.opens == ["ks", "db", "cf"]
+    assert seen == [sorted(c.identity + ".lock" for c in np_.plan(address, role="watcher").claims)]
+    assert_unwound(box, address)
+
+
+def test_a_mailbox_plan_forged_for_a_watcher_request_is_internal_before_preflight_and_lease(box, monkeypatch):
+    real = nc._plan
+    monkeypatch.setattr(nc, "_plan", lambda address, *, role: real(address, role="mailbox"))
+    rec = Rec()
+    outcome = nc.probe_existing(box.address(tcp_port=None), authorized=True, budget=budget(),
+                                select_root=lambda: box.root, preflight=rec.preflight, role="watcher")
+    assert failure(outcome) == ("internal", "INTERNAL_ERROR")
+    assert rec.calls == [] and not os.path.exists(box.root)

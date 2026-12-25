@@ -40,13 +40,15 @@ _LAYOUT = (
     ("reg", ("keri", "reg"), "alias", ""),
     ("mbx", ("keri", "mbx"), "alias", ""),
 )
-# Closed role table (W-97 P7-M1 S.1): role token -> the kinds it owns, in
-# target-table order. A mailbox owns no Reger and runs no TCP listener.
+# Closed role table (W-97 P7-M1 S.1, W-118 P7-W1 N.2): role token -> the kinds
+# it owns, in target-table order. A mailbox owns no Reger; a watcher owns only
+# its Keeper, Baser and Configer. Neither runs a TCP listener.
 _ROLE_KINDS = (
     ("witness", ("ks", "db", "cf", "reg", "mbx")),
     ("mailbox", ("ks", "db", "cf", "mbx")),
+    ("watcher", ("ks", "db", "cf")),
 )
-_NO_TCP_ROLES = frozenset({"mailbox"})
+_NO_TCP_ROLES = frozenset({"mailbox", "watcher"})
 _RUN_DIR = "run"
 _NODE_LOCK = "node.lock"
 
@@ -123,7 +125,8 @@ class NodeAddress:
 @dataclass(frozen=True, kw_only=True, slots=True, repr=False)
 class NodePlan:
     """Lexical plan for one validated address and role: the role's (kind,
-    path) targets in table order (five for witness, four for mailbox), R/run,
+    path) targets in table order (five for witness, four for mailbox, three
+    for watcher), R/run,
     the rank-zero R/run/node.lock string and one rank-one WRITE claim per
     target in ascending identity-byte order."""
     address: NodeAddress

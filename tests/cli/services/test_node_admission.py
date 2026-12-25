@@ -1239,7 +1239,7 @@ def _mailbox_forgeries(plan, witness):
         "mailbox-three-targets": _plan_with(plan, targets=tuple(t[:3]),
                                             claims=tuple(x for x in c if x.kind != "mbx")),
         "witness-with-four-targets": _plan_with(witness, targets=plan.targets, claims=plan.claims),
-        "unknown-role": _plan_with(plan, role="watcher"),
+        "unknown-role": _plan_with(plan, role="observer"),
         "witness-role-on-mailbox-plan": _plan_with(plan, role="witness"),
         "mailbox-role-with-tcp": _plan_with(plan, address=witness.address.__class__(
             head_dir=plan.address.head_dir, name="post", base="east", alias="box", http_port=5631, tcp_port=5632)),
@@ -1289,3 +1289,248 @@ def test_m1_the_continuous_steps_use_only_selected_stores(sandbox, monkeypatch):
                 for close in reversed(closers):
                     close()
     assert calls == [] and len(closers) == 4 + 3
+
+
+
+# ---------------------------------------------------------------- W-118 (P7-W1 N.2-3): the watcher's three stores
+
+W_KINDS = ("ks", "db", "cf")
+
+
+def build_watcher(sandbox, label="R", *, name="watch", base="east", alias="eye"):
+    """A watcher graph: ks, db and cf only. No reg or mbx directory exists."""
+    head = os.path.join(sandbox.root, label)
+    os.mkdir(head, 0o700)
+    os.mkdir(os.path.join(head, "run"), 0o700)
+    plan = make_plan(NodeAddress(head_dir=head, name=name, base=base, alias=alias, http_port=5631, tcp_port=None),
+                     role="watcher")
+    for kind in ("ks", "db"):
+        store = CLASSES[kind](name=name, base=base, headDirPath=head, temp=False, reopen=False)
+        store.reopen(exact="fresh")
+        assert store.close() is True
+    cf = dict(plan.targets)["cf"]
+    os.makedirs(os.path.dirname(cf), mode=0o700, exist_ok=True)
+    fd = os.open(cf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.write(fd, b"{}\n")
+    os.close(fd)
+    return plan
+
+
+def add_named(path, name, rows=()):
+    """Create the named database name (even empty) with rows, outside the code under test."""
+    env = lmdb.open(path, create=False, max_dbs=128)
+    db = env.open_db(name, create=True)
+    with env.begin(write=True) as txn:
+        for k, v in rows:
+            txn.put(k, v, db=db)
+    env.close()
+
+
+def no_store(mp, calls, *klases):
+    for klas in klases:
+        def raiser(*pa, _label=klas.__name__, **kwa):
+            calls.append(_label)
+            raise AssertionError(f"poisoned: {_label}")
+        mp.setattr(klas, "__init__", raiser)
+
+
+def test_n3_a_watcher_graph_is_admitted_over_its_three_targets_only(sandbox, monkeypatch):
+    plan = build_watcher(sandbox)
+    calls = []
+    monkeypatch.setattr(Reger, "__init__", lambda *pa, **kw: (calls.append("Reger"), 1 / 0))
+    monkeypatch.setattr(Mailboxer, "__init__", lambda *pa, **kw: (calls.append("Mailboxer"), 1 / 0))
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal is None and rec.error is None and rec.close_errors == [], (rec.refusal, rec.error)
+    assert rec.opened == list(W_KINDS) and len(rec.closers) == 3
+    assert rec.poisoned == [] and calls == [] and writes(rec.events) == [] and rec.after == rec.before
+    head = plan.address.head_dir
+    for kind in ("reg", "mbx", "acdc", "not"):
+        assert not any(n == head + "/keri/" + kind or n.startswith(head + "/keri/" + kind + "/")
+                       for n in touched(rec.events)), kind
+        assert not os.path.exists(os.path.join(head, "keri", kind))
+
+
+@pytest.mark.parametrize("kind", ["reg", "mbx"])
+def test_n3_an_unsafe_or_odd_reg_or_mbx_entry_is_never_examined_for_a_watcher(sandbox, monkeypatch, kind):
+    plan = build_watcher(sandbox)
+    head = plan.address.head_dir
+    os.mkdir(os.path.join(head, "keri", kind), 0o777)
+    os.chmod(os.path.join(head, "keri", kind), 0o777)              # would refuse if it were walked
+    os.symlink("/", os.path.join(head, "keri", kind, "east"))
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal is None and rec.error is None, (rec.refusal, rec.error)
+    assert rec.opened == list(W_KINDS)
+
+
+def test_n3_mailbox_and_witness_plans_of_a_watcher_root_still_need_their_stores(sandbox, monkeypatch):
+    plan = build_watcher(sandbox)
+    a = plan.address
+    for role in ("mailbox", "witness"):
+        other = make_plan(NodeAddress(head_dir=a.head_dir, name=a.name, base=a.base, alias=a.alias,
+                                      http_port=5631, tcp_port=None), role=role)
+        rec = admit(other, monkeypatch)
+        assert rec.refusal == MISSING and rec.opened == [] and rec.closers == [], role
+
+
+def test_n3_a_watcher_probe_failure_cleans_up_only_what_it_opened(sandbox, monkeypatch):
+    plan = build_watcher(sandbox)
+    set_version(target(plan, "db"), b"99.0.0")
+    rec = admit(plan, monkeypatch)
+    assert rec.refusal == STATE and rec.opened == ["ks"] and len(rec.closers) == 2    # db registered, refused
+    assert rec.close_errors == []
+
+
+def _watcher_forgeries(plan, witness, mailbox):
+    t, c = list(plan.targets), list(plan.claims)
+    return {
+        "watcher-with-five-targets": _plan_with(plan, targets=witness.targets, claims=witness.claims),
+        "watcher-with-mailbox-targets": _plan_with(plan, targets=mailbox.targets, claims=mailbox.claims),
+        "watcher-two-targets": _plan_with(plan, targets=tuple(t[:2]), claims=tuple(x for x in c if x.kind != "cf")),
+        "mailbox-with-three-targets": _plan_with(mailbox, targets=plan.targets, claims=plan.claims),
+        "witness-role-on-watcher-plan": _plan_with(plan, role="witness"),
+        "mailbox-role-on-watcher-plan": _plan_with(plan, role="mailbox"),
+        "watcher-role-with-tcp": _plan_with(plan, address=plan.address.__class__(
+            head_dir=plan.address.head_dir, name="watch", base="east", alias="eye", http_port=5631, tcp_port=5632)),
+        "watcher-claims-reordered": _plan_with(plan, claims=tuple(reversed(c))),
+    }
+
+
+@pytest.mark.parametrize("case", ["watcher-with-five-targets", "watcher-with-mailbox-targets", "watcher-two-targets",
+                                  "mailbox-with-three-targets", "witness-role-on-watcher-plan",
+                                  "mailbox-role-on-watcher-plan", "watcher-role-with-tcp",
+                                  "watcher-claims-reordered"])
+def test_n3_forged_watcher_plans_fail_before_any_io(sandbox, case):
+    plan = build_watcher(sandbox)
+    a = plan.address
+    witness, mailbox = (make_plan(NodeAddress(head_dir=a.head_dir, name="watch", base="east", alias="eye",
+                                              http_port=5631, tcp_port=None), role=r) for r in ("witness", "mailbox"))
+    forged = _watcher_forgeries(plan, witness, mailbox)[case]
+    called = []
+    with spying() as events:
+        with pytest.raises((ValueError, TypeError)) as info:
+            na.preflight(forged, register=called.append, refuse=lambda *a, **k: called.append(a))
+    assert events == [] and called == []
+    assert plan.address.head_dir not in str(info.value)
+
+
+def _continuous(plan, monkeypatch, *, kinds, steps):
+    """Admit every kind of plan, then run steps(insp) under the locks; closers in reverse."""
+    closers = []
+
+    def refuse(kind, code, *, cleanup_failed=False):
+        raise Stop(kind, code, cleanup_failed)
+
+    with hold(plan):
+        insp = na.preflight(plan, register=closers.append, refuse=refuse)
+        try:
+            for kind in kinds:
+                insp.recheck()
+                insp.open_one(kind)
+            return steps(insp)
+        finally:
+            for close in reversed(closers):
+                close()
+
+
+def test_n3_the_continuous_steps_use_only_the_watcher_stores(sandbox, monkeypatch):
+    plan = build_watcher(sandbox)
+    calls = []
+
+    def steps(insp):
+        insp.config_view()
+        insp.close_probes()
+        stores = insp.open_writable()
+        assert set(stores) == {"ks", "db"}
+        assert all(stores[k].readonly is False and stores[k].opened for k in stores)
+        insp.recheck()
+
+    with monkeypatch.context() as mp:
+        no_store(mp, calls, Reger, Mailboxer)
+        _continuous(plan, monkeypatch, kinds=W_KINDS, steps=steps)
+    assert calls == []
+
+
+def _binding_refused(plan, monkeypatch, role, kinds, aid="BAID"):
+    """check_binding(role) under both locks with every store readonly: the
+    Stop it raises (or None), the audit events, and whether any writable
+    store was opened."""
+    seen = {}
+
+    def steps(insp):
+        with spying() as events:
+            try:
+                insp.check_binding(role, aid)
+            except Stop as stop:
+                seen["stop"] = stop.args
+        seen["events"] = list(events)
+        seen["writable"] = insp._writable
+
+    _continuous(plan, monkeypatch, kinds=kinds, steps=steps)
+    return seen.get("stop"), seen["events"], seen["writable"]
+
+
+@pytest.mark.parametrize("rows", [(), ((b"binding", b"not json"),)], ids=["empty", "corrupt"])
+def test_n3_a_witness_store_carrying_any_w1_reservation_is_refused_readonly(sandbox, monkeypatch, rows):
+    plan = build(sandbox)
+    stop, events, writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop is None and writable is False                            # control: no reservation passes
+    add_named(target(plan, "db"), b"w1.", rows)
+    stop, events, writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop == STATE and writable is False and writes(events) == []
+
+
+def test_n3_a_mailbox_store_carrying_a_w1_reservation_is_refused_readonly(sandbox, monkeypatch):
+    plan = build_mailbox(sandbox)
+    add_named(target(plan, "db"), b"w1.")
+    stop, events, writable = _binding_refused(plan, monkeypatch, "mailbox", MBX_KINDS)
+    assert stop == STATE and writable is False and writes(events) == []
+
+
+@pytest.mark.parametrize("case", ["no-w1", "empty-w1", "w1-and-m1policy"])
+def test_n3_a_watcher_store_without_an_intact_sole_w1_reservation_is_refused_readonly(sandbox, monkeypatch, case):
+    plan = build_watcher(sandbox)
+    if case != "no-w1":
+        add_named(target(plan, "db"), b"w1.")
+    if case == "w1-and-m1policy":
+        add_named(target(plan, "db"), b"m1policy.")
+    calls = []
+    with monkeypatch.context() as mp:
+        no_store(mp, calls, Reger, Mailboxer)
+        stop, events, writable = _binding_refused(plan, monkeypatch, "watcher", W_KINDS)
+    assert stop == STATE and writable is False and writes(events) == [] and calls == []
+    head = plan.address.head_dir
+    assert not any(n.startswith(head + "/keri/mbx") or n.startswith(head + "/keri/reg") for n in touched(events))
+
+
+def test_n4_only_the_watcher_view_carries_the_admitted_configuration_path(sandbox, monkeypatch):
+    """W-118 N.4: the watcher library compares hby.cf.path with the binding's
+    own CF file, so the watcher's snapshot view carries exactly the admitted
+    CF target; it is still the same empty, read-once snapshot contract, and
+    the witness and mailbox views stay path-less."""
+    plan = build_watcher(sandbox)
+
+    def steps(insp):
+        view = insp.config_view()
+        assert isinstance(view, na._ConfigView)
+        assert view.path == target(plan, "cf")
+        assert view.opened is True and view.temp is False and view.get() == {}
+        with pytest.raises(AttributeError):
+            view.path = "/elsewhere"
+        insp.close_probes()
+        return view
+    view = _continuous(plan, monkeypatch, kinds=W_KINDS, steps=steps)
+    assert view.close() is True and view.opened is False
+    with pytest.raises(RuntimeError):
+        view.get()
+    with pytest.raises(ValueError):
+        view.close(clear=True)
+
+    mplan = build_mailbox(sandbox, label="M")
+
+    def plain(insp):
+        view = insp.config_view()
+        insp.close_probes()
+        return view
+    view = _continuous(mplan, monkeypatch, kinds=MBX_KINDS, steps=plain)
+    with pytest.raises(AttributeError):
+        view.path

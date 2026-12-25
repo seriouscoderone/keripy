@@ -39,7 +39,7 @@ import stat
 import lmdb
 
 from ... import kering
-from ...app import mailboxing
+from ...app import mailboxing, watchserving
 from ...app.configing import Configer
 from ...app.keeping import Keeper
 from ...app.storing import Mailboxer
@@ -360,6 +360,23 @@ class _ConfigView:
         return True
 
 
+class _PlacedConfigView(_ConfigView):
+    """The watcher's snapshot view (W-118 P7-W1 N.4): the same empty,
+    read-once contract, plus the read-only path of the admitted CF target,
+    which the watcher library compares with its binding's own CF file. It
+    still holds no descriptor and reads nothing."""
+
+    __slots__ = ("_path",)
+
+    def __init__(self, path):
+        super().__init__()
+        self._path = path
+
+    @property
+    def path(self):
+        return self._path
+
+
 def _distinct(snap):
     """Every distinct path in the walk is a distinct physical object."""
     seen = {}
@@ -401,7 +418,7 @@ class _Inspection:
     """Per-invocation inspection. Owns no cleanup stack and cannot be reused:
     each kind opens once, in plan order, and the first refusal ends it."""
 
-    __slots__ = ("_head", "_base", "_leaves", "_targets", "_kinds", "_survey", "_snap",
+    __slots__ = ("_head", "_base", "_leaves", "_port", "_role", "_targets", "_kinds", "_survey", "_snap",
                  "_register", "_refuse", "_next", "_baser", "_finished",
                  "_admitted", "_probes", "_cf", "_cf_read", "_closed", "_writable", "_stores")
 
@@ -409,8 +426,11 @@ class _Inspection:
     _GLOBALS = ("aeid", "pidx", "algo", "salt", "tier")  # Manager globals that must already be stored
     _SIGNER = "__signatory__"                            # the hidden Signator's key in db.hbys
 
-    def __init__(self, head, base, leaves, targets, kinds, survey, snap, register, refuse):
+    def __init__(self, head, base, leaves, targets, kinds, survey, snap, register, refuse, port=None,
+                 role=None):
         self._head, self._base, self._leaves, self._targets = head, base, leaves, targets
+        self._port = port            # the address's HTTP port, compared with a watcher binding
+        self._role = role            # the plan's role: a watcher's view carries its CF target
         self._kinds = kinds          # the plan role's kinds, in target order
         self._survey, self._snap = survey, snap
         self._register, self._refuse = register, refuse
@@ -491,19 +511,31 @@ class _Inspection:
 
     def check_binding(self, role, expected_aid):
         """While every store is still readonly and under both locks (W-97
-        P7-M1 S.3-4): a witness store must carry no m1policy. reservation; a
-        mailbox root must be completely provisioned (checkMailboxProvisioned,
-        which also reads the deny control for the binding) for exactly this
-        head, name, base, alias and expected AID, and every grant must verify
-        against accepted evidence. Refuses invalid_state otherwise. Returns
-        None."""
+        P7-M1 S.3-4, W-118 P7-W1 N.3): a witness or mailbox Baser must carry
+        no w1. reservation, even an empty or corrupt one; a witness store must
+        carry no m1policy. reservation; a mailbox root must be completely
+        provisioned (checkMailboxProvisioned, which also reads the deny
+        control for the binding) for exactly this head, name, base, alias and
+        expected AID, and every grant must verify against accepted evidence; a
+        watcher Baser must carry an intact w1. reservation and no m1policy.
+        (checkWatcherProvisioned, which reads only the Baser and the root's
+        own metadata, never a Mailboxer or Reger) whose every binding
+        evidence verifies, for exactly this head, name, base, alias, HTTP port
+        and expected AID. Refuses invalid_state otherwise. Returns None."""
         self._continuous()
         db = self._probes["db"][0]
         ok = False
         try:
+            if role in ("witness", "mailbox"):
+                watchserving.assertNotWatcher(db)
             if role == "witness":
                 mailboxing.assertWitnessEligible(db)
                 ok = True
+            elif role == "watcher":
+                b = watchserving.checkWatcherProvisioned(db=db)
+                ok = (b.role == "watcher" and b.aid == expected_aid and b.root == self._head
+                      and b.name == self._leaves["name"] and b.base == self._base
+                      and b.alias == self._leaves["alias"] and b.http_port == self._port)
             elif role == "mailbox" and "mbx" in self._probes:
                 b = mailboxing.checkMailboxProvisioned(db=db, mbx=self._probes["mbx"][0])
                 if (b.aid == expected_aid and b.root == self._head and b.name == self._leaves["name"]
@@ -511,7 +543,7 @@ class _Inspection:
                     for grant in b.grants:
                         mailboxing.checkGrant(db, b.aid, grant)
                     ok = True
-        except mailboxing.MailboxPolicyError:
+        except (mailboxing.MailboxPolicyError, watchserving.WatcherPolicyError):
             ok = False
         if not ok:
             self._stop(_STATE)
@@ -553,7 +585,8 @@ class _Inspection:
     def config_view(self):
         """Read the held CF descriptor once (65536 bytes and one more), recheck
         its identity, size and mtime, and require an empty JSON object.
-        Returns the snapshot view; refuses invalid_state otherwise."""
+        Returns the snapshot view (for a watcher plan, one that also carries
+        the admitted CF target's path); refuses invalid_state otherwise."""
         self._continuous()
         if self._cf_read or self._cf is None:
             raise _CallbackContract("configuration already read")
@@ -574,6 +607,8 @@ class _Inspection:
             self._stop(_STATE)
         if not _empty_object(raw):
             self._stop(_STATE)
+        if self._role == "watcher":
+            return _PlacedConfigView(dict(self._targets)["cf"])
         return _ConfigView()
 
     def close_probes(self):
@@ -742,4 +777,5 @@ def preflight(plan, *, register, refuse):
     if refusal is not None:
         refuse(*refusal)
         raise _CallbackContract("refuse returned")
-    return _Inspection(head, base, leaves, targets, kinds, survey, snap, register, refuse)
+    return _Inspection(head, base, leaves, targets, kinds, survey, snap, register, refuse,
+                       port=plan.address.http_port, role=plan.role)

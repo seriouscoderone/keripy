@@ -40,6 +40,7 @@ from keri.cli.common.runtime import installation_lock_root
 from keri.cli.services import node_coordination as nc
 from keri.cli.services import node_mailbox as nm
 from keri.cli.services import node_runtime as nr
+from keri.cli.services import node_watcher as nwa
 from keri.cli.services import node_witness as nw
 from keri.cli.services.types import Cancellation, ExecutionBudget
 from tests.cli.services.test_node_admission import sandbox  # noqa: F401
@@ -80,11 +81,17 @@ def test_the_run_node_signature_is_frozen():
                for p in params[1:])
 
 
-def test_the_registry_is_closed_immutable_and_maps_witness_and_mailbox():
-    assert isinstance(nr._DRIVERS, MappingProxyType) and dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm}
-    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2"}
+def test_the_registry_is_closed_immutable_and_maps_witness_mailbox_and_watcher():
+    assert isinstance(nr._DRIVERS, MappingProxyType)
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa}
+    assert isinstance(nr._RESULT_VERSION, MappingProxyType)
+    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3"}
+    with pytest.raises(TypeError):
+        nr._DRIVERS["observer"] = nw
     with pytest.raises(TypeError):
         nr._DRIVERS["watcher"] = nw
+    with pytest.raises(TypeError):
+        nr._RESULT_VERSION["watcher"] = "1"
 
 
 def test_no_dynamic_import_by_role_token():
@@ -95,7 +102,7 @@ def test_no_dynamic_import_by_role_token():
 
 
 @pytest.mark.parametrize("role, expected", [
-    ("watcher", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("observer", ("invalid_input", "UNSUPPORTED_CAPABILITY")),
+    ("observer", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("Watcher", ("invalid_input", "INVALID_ARGUMENT")),
     ("registrar", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("backer", ("invalid_input", "UNSUPPORTED_CAPABILITY")),
     ("Witness", ("invalid_input", "INVALID_ARGUMENT")), ("Mailbox", ("invalid_input", "INVALID_ARGUMENT")),
     ("nope", ("invalid_input", "INVALID_ARGUMENT")),
@@ -837,8 +844,8 @@ def test_t7_diagnostics_stay_inside_the_service(sandbox, templates, monkeypatch)
     assert "witness." not in repr(res.outcome)
 
 
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
-def test_both_registered_roles_pass_the_request_screen(role):
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
+def test_every_registered_role_passes_the_request_screen(role):
     assert nr.screen(role, "BAAA", None, None) is None
 
 
@@ -849,3 +856,14 @@ def test_a_mailbox_address_with_tcp_is_invalid_before_any_effect():
     assert pair(out) == ("invalid_input", "INVALID_ARGUMENT")
     assert out.observation.local == "unchanged" and out.observation.network == "not-started"
     assert nr.compatible(tcp, "witness") is True and nr.compatible(tcp, "mailbox") is False
+
+
+def test_a_watcher_address_with_tcp_is_invalid_before_any_effect():
+    from keri.cli.services.node_planning import NodeAddress
+    tcp = NodeAddress(head_dir="/virtual/w118", name="watch", base="", alias="eye", http_port=5631, tcp_port=5632)
+    http = NodeAddress(head_dir="/virtual/w118", name="watch", base="", alias="eye", http_port=5631, tcp_port=None)
+    out = call(tcp, role="watcher")
+    assert pair(out) == ("invalid_input", "INVALID_ARGUMENT")
+    assert out.observation.local == "unchanged" and out.observation.network == "not-started"
+    assert nr.compatible(tcp, "watcher") is False and nr.compatible(http, "watcher") is True
+

@@ -848,9 +848,9 @@ class _Run:
 
 def role_fits(address, role):
     """False only when a NodeAddress cannot serve a role it names (a mailbox
-    with TCP, W-97 P7-M1 S.1): the caller refuses invalid_input before any
-    consent, secret or I/O. Anything else is left to the session's own
-    validation. Pure: no I/O."""
+    or a watcher with TCP, W-97 P7-M1 S.1, W-118 P7-W1 N.2): the caller
+    refuses invalid_input before any consent, secret or I/O. Anything else is
+    left to the session's own validation. Pure: no I/O."""
     if type(address) is not NodeAddress or type(role) is not str:
         return True
     try:

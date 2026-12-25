@@ -241,8 +241,9 @@ class _Start:
 
     def shape(self, ready):
         """The closed ready shape for the requested role, independent of any
-        renderer validation (W-97 P7-M1 S.6): exact keys, native types,
-        schema version, kind, PID, role, AID, ports and the one controller URL."""
+        renderer validation (W-97 P7-M1 S.6, W-118 P7-W1 N.5): exact keys,
+        native types, the role's own schema version (witness 1, mailbox 2,
+        watcher 3), kind, PID, role, AID, ports and the one controller URL."""
         from .node_runtime import _RESULT_VERSION   # the request's role was screened before launch
         addr, aid = self.address, self.expected_aid
         ports = ready.get("ports")

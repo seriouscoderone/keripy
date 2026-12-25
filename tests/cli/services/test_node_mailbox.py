@@ -36,6 +36,7 @@ from keri.app.storing import Mailboxer
 from keri.cli.common.runtime import installation_lock_root
 from keri.cli.services import node_mailbox as nm
 from keri.cli.services import node_runtime as nr
+from keri.cli.services import node_watcher
 from keri.cli.services import node_witness as nw
 from keri.cli.services.node_planning import NodeAddress, plan as make_plan
 from keri.cli.services.types import Cancellation, ExecutionBudget
@@ -244,8 +245,8 @@ def test_the_driver_surface_matches_the_witness_driver():
     assert issubclass(nm.Refusal, Exception) and nm.HOST == "127.0.0.1"
 
 
-def test_the_registry_maps_exactly_witness_and_mailbox():
-    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm}
+def test_the_registry_maps_exactly_witness_mailbox_and_watcher():
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": node_watcher}
 
 
 def test_the_driver_builds_no_witness_tel_tcp_or_postman_component():

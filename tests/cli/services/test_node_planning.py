@@ -512,9 +512,9 @@ def test_m1_a_mailbox_plan_requires_tcp_disabled():
     assert SENTINEL not in str(ex.value)
 
 
-@pytest.mark.parametrize("role, exc", [("watcher", ValueError), ("Mailbox", ValueError), ("", ValueError),
-                                       (None, TypeError), (b"mailbox", TypeError), (1, TypeError)])
-def test_m1_only_the_two_table_roles_plan(role, exc):
+@pytest.mark.parametrize("role, exc", [("observer", ValueError), ("Mailbox", ValueError), ("Watcher", ValueError),
+                                       ("", ValueError), (None, TypeError), (b"watcher", TypeError), (1, TypeError)])
+def test_m1_only_the_table_roles_plan(role, exc):
     with pytest.raises(exc):
         np_.plan(addr(tcp_port=None), role=role)
 
@@ -540,7 +540,8 @@ def test_m1_role_is_keyword_only_and_the_role_table_is_closed():
     with pytest.raises(TypeError):
         np_.plan(addr(), "witness")
     assert dict(np_._ROLE_KINDS) == {"witness": ("ks", "db", "cf", "reg", "mbx"),
-                                     "mailbox": ("ks", "db", "cf", "mbx")}
+                                     "mailbox": ("ks", "db", "cf", "mbx"),
+                                     "watcher": ("ks", "db", "cf")}
     with pytest.raises(TypeError):
         np_._ROLE_KINDS["observer"] = ("ks",)
 
@@ -549,3 +550,49 @@ def test_m1_the_plan_role_is_immutable():
     p = np_.plan(addr(tcp_port=None), role="mailbox")
     with pytest.raises(dataclasses.FrozenInstanceError):
         p.role = "witness"
+
+
+# ---------------------------------------------------------------------------
+# W-118 (P7-W1 N.2): the watcher owns exactly ks, db and cf, with TCP disabled
+# ---------------------------------------------------------------------------
+
+def test_n2_a_watcher_plan_is_exactly_ks_db_cf_with_three_claims():
+    a = addr(head_dir="/srv/w", name="watch", base="east", alias="eye", tcp_port=None)
+    p = np_.plan(a, role="watcher")
+    assert p.role == "watcher" and np_.role_kinds("watcher") == ("ks", "db", "cf")
+    assert p.targets == (
+        ("ks", "/srv/w/keri/ks/east/watch"),
+        ("db", "/srv/w/keri/db/east/watch"),
+        ("cf", "/srv/w/keri/cf/east/watch.json"),
+    )
+    targets = dict(p.targets)
+    assert len(p.claims) == 3 and {c.kind for c in p.claims} == {"ks", "db", "cf"}
+    assert all(c.mode is AccessMode.WRITE and c.path == targets[c.kind] and c.identity == lock_identity(path=c.path)
+               for c in p.claims)
+    keys = [c.identity.encode("ascii") for c in p.claims]
+    assert keys == sorted(keys)
+    # the witness plan's own claims and order, minus reg and mbx; the same run directory and node lock
+    w = np_.plan(addr(head_dir="/srv/w", name="watch", base="east", alias="eye", tcp_port=None))
+    assert tuple(c for c in w.claims if c.kind not in ("reg", "mbx")) == p.claims
+    assert run_and_lock(p) == run_and_lock(w) == ("/srv/w/run", "/srv/w/run/node.lock")
+    assert not any(part in path for _, path in p.targets for part in ("/keri/reg/", "/keri/mbx/", "/acdc", "/not/"))
+
+
+def test_n2_a_watcher_plan_requires_tcp_disabled():
+    with pytest.raises(ValueError) as ex:
+        np_.plan(addr(tcp_port=5632), role="watcher")
+    assert str(ex.value) == "this role runs without TCP"            # a known role, refused for its TCP
+
+
+def test_n2_the_watcher_role_and_its_tcp_are_checked_before_any_target_is_built(monkeypatch):
+    calls = []
+    monkeypatch.setattr(np_, "_targets", lambda *pa: calls.append(1))
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=5632), role="watcher")
+    assert calls == []
+
+
+def test_n2_the_witness_and_mailbox_plans_are_unchanged():
+    a = addr(head_dir="/srv/w", name="watch", base="east", alias="eye", tcp_port=None)
+    assert [k for k, _ in np_.plan(a).targets] == ["ks", "db", "cf", "reg", "mbx"]
+    assert [k for k, _ in np_.plan(a, role="mailbox").targets] == ["ks", "db", "cf", "mbx"]
