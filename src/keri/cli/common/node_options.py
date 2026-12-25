@@ -56,6 +56,15 @@ their required, distinct ``schema_version`` and ``role`` consts); the
 adapters verify both and check
 every result against the one that matches the admitted role. Status and
 stop stay role-free.
+
+W1 section N (P7-W1-watcher.md at keripy-wt-arch 18328b19) admits a third
+role, ``watcher``, on the same terms as a mailbox: asked for only with
+``--role watcher``, never ``--tcp``, and ``--expected-aid``, ``--yes`` and
+one explicit passcode file or descriptor. Each operation-data schema gains
+its frozen v3 alternative, embedded as the ordered ``{"anyOf": [v1, v2,
+v3]}`` (board #4928 extends the #4841 erratum: the branches stay exclusive
+through their required, distinct ``schema_version`` and ``role`` consts).
+Witness v1, mailbox v2, status and stop are unchanged.
 """
 import contextvars
 import hashlib
@@ -82,12 +91,14 @@ STOP_PATH = ("node", "stop")
 SERVICE_PATHS = (RUN_PATH, START_PATH)            # the run inputs: address, role, AID, consent, timings
 CONTROL_PATHS = (STATUS_PATH, STOP_PATH)          # an explicit --head-dir only
 DEFAULT_ROLE = "witness"
-# M1 N: the two admitted roles, in the order of the packaged alternatives.
-BRANCH_ROLES = ("witness", "mailbox")
+# M1 N and W1 N: the admitted roles, in the order of the packaged alternatives.
+BRANCH_ROLES = ("witness", "mailbox", "watcher")
 ROLES = frozenset(BRANCH_ROLES)
-# W-80 C: standalone requests the packet refuses (watching.py and Registrar
-# and Credentialer are client or library operations). M1 removed mailbox.
-UNSUPPORTED_ROLES = frozenset({"watcher", "observer", "backer", "registrar", "registry", "oobi", "query"})
+# Roles with no TCP listener that need one explicit passcode source.
+EXPLICIT_ROLES = frozenset({"mailbox", "watcher"})
+# W-80 C: standalone requests the packet refuses (Registrar and Credentialer
+# are client or library operations). M1 removed mailbox, W1 removed watcher.
+UNSUPPORTED_ROLES = frozenset({"observer", "backer", "registrar", "registry", "oobi", "query"})
 DEFAULT_STARTUP_TIMEOUT = 30.0
 
 # Runtime controls the entrypoint strips (common/runtime.py) that each node leaf accepts.
@@ -107,20 +118,25 @@ _SECONDS = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _BASENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 SCHEMA_PACKAGE = __package__ + ".schemas"
-# Each kind is a pair of alternatives in BRANCH_ROLES order: the v1 witness
-# copy of keripy-wt-arch 22ba121a docs/decisions/contracts/ and the v2
+# Each kind is a triple of alternatives in BRANCH_ROLES order: the v1
+# witness copy of keripy-wt-arch 22ba121a docs/decisions/contracts/, the v2
 # mailbox document frozen by P7-M1-mailbox.md "Three versioned resources"
-# (dda20f22). They are operation data for these leaves only, never public
-# catalog URNs.
+# (dda20f22) and the v3 watcher document frozen by P7-W1-watcher.md "Frozen
+# schemas and examples" (18328b19). They are operation data for these
+# leaves only, never public catalog URNs.
 SCHEMAS = MappingProxyType({
     "ready": (("node-ready-v1.schema.json", "urn:keri:kli:node-ready:1",
                "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267"),
               ("node-ready-v2.schema.json", "urn:keri:kli:node-ready:2",
-               "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032")),
+               "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032"),
+              ("node-ready-v3.schema.json", "urn:keri:kli:node-ready:3",
+               "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08")),
     "stopped": (("node-run-result-v1.schema.json", "urn:keri:kli:node-run-result:1",
                  "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
                 ("node-run-result-v2.schema.json", "urn:keri:kli:node-run-result:2",
-                 "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b")),
+                 "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b"),
+                ("node-run-result-v3.schema.json", "urn:keri:kli:node-run-result:3",
+                 "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651")),
 })
 
 _REFUSED_TEXT = MappingProxyType({path: f"this control is not accepted by kli node {path[1]}"
@@ -163,10 +179,10 @@ def _internal():
     return errors.internal_error()
 
 
-def passcode_required(path=RUN_PATH):
-    """A mailbox run or start named no explicit passcode source."""
+def passcode_required(path=RUN_PATH, role="mailbox"):
+    """A mailbox or watcher run or start named no explicit passcode source."""
     return KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
-                    f"kli node {path[1]} --role mailbox needs the keystore passcode from one explicit source",
+                    f"kli node {path[1]} --role {role} needs the keystore passcode from one explicit source",
                     argument="--passcode-file",
                     suggested_action="re-run with --passcode-file PATH or --passcode-fd N")
 
@@ -363,8 +379,8 @@ def admit(prepared, flags, environ):
     # syntax of every option, and the published requirement (--expected-aid),
     # as INVALID_ARGUMENT/2 naming the canonical flag (the W-67 intake rule)
     catalog.validate_input(spec, parsed)
-    if role == "mailbox" and "tcp" in parsed:
-        raise _invalid("--tcp")                              # a mailbox never listens on TCP
+    if role in EXPLICIT_ROLES and "tcp" in parsed:
+        raise _invalid("--tcp")                              # a mailbox or watcher never listens on TCP
 
     startup = DEFAULT_STARTUP_TIMEOUT
     if "startup_timeout" in parsed:
@@ -380,8 +396,8 @@ def admit(prepared, flags, environ):
         raise _invalid("--lock-timeout")
     if parsed.get("yes") is not True:
         raise confirmation_required(path)
-    if role == "mailbox" and not any(flag in flags.secret_flags for flag in ("passcode-file", "passcode-fd")):
-        raise passcode_required(path)
+    if role in EXPLICIT_ROLES and not any(flag in flags.secret_flags for flag in ("passcode-file", "passcode-fd")):
+        raise passcode_required(path, role)
 
     params = _parameters(spec)
     address = []
@@ -662,22 +678,23 @@ def _schema_document(name, urn, digest):
 
 
 def _alternatives(kind):
-    """Both packaged documents of one kind, each verified by digest and $id,
+    """Every packaged document of one kind, each verified by digest and $id,
     in BRANCH_ROLES order."""
     return tuple(_schema_document(*entry) for entry in SCHEMAS[kind])
 
 
 def embedded(kind):
-    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2]}``."""
+    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2, v3]}``."""
     return {"anyOf": list(_alternatives(kind))}
 
 
 def _branch(kind, embedded_schema, role):
-    """Require a descriptor's embedded schema to be exactly the two packaged
-    alternatives (no duplicate, swapped, extra or substituted branch) and
-    return a validator for the branch of the admitted role. Each branch
-    resolves its own $defs under its own $id in an offline registry holding
-    only these two documents; nothing is retrieved or registered globally."""
+    """Require a descriptor's embedded schema to be exactly the ordered
+    packaged alternatives (no duplicate, swapped, missing, extra or
+    substituted branch) and return a validator for the branch of the
+    admitted role. Each branch resolves its own $defs under its own $id in an
+    offline registry holding only these documents; nothing is retrieved or
+    registered globally."""
     from jsonschema import Draft202012Validator
     from jsonschema.exceptions import SchemaError
     from referencing import Registry
@@ -700,9 +717,9 @@ def _branch(kind, embedded_schema, role):
 
 
 def packaged_schemas(spec, role=DEFAULT_ROLE):
-    """Verify all four packaged resources by digest, require the
+    """Verify all six packaged resources by digest, require the
     descriptor's embedded item and result schemas to be exactly their
-    ``anyOf`` pairs, and return the validators of the admitted role's
+    ordered ``anyOf`` alternatives, and return the validators of the admitted role's
     branches."""
     return Schemas(ready=_branch("ready", spec.get("item_schema"), role),
                    stopped=_branch("stopped", spec.get("result_schema"), role))
@@ -736,7 +753,7 @@ CONTROL_RESULTS = MappingProxyType({
 
 def result_validator(spec, role=None):
     """The validator for a D leaf's success data, failing closed before any
-    input or effect: start's result is the ``anyOf`` pair of packaged ready
+    input or effect: start's result is the ``anyOf`` of packaged ready
     documents (verified by digest), checked against the admitted role's
     branch; status and stop carry their closed inline shapes and no role."""
     from jsonschema import Draft202012Validator

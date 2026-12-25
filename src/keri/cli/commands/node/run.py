@@ -4,14 +4,15 @@ keri.cli.commands.node.run module
 
 ``kli node run``: the foreground node adapter (ADR-011 C; W-80 packet at
 keripy-wt-arch 22ba121a), for a witness or, since M1 section N
-(P7-M1-mailbox.md at keripy-wt-arch dda20f22), a mailbox. It is reached
+(P7-M1-mailbox.md at keripy-wt-arch dda20f22), a mailbox, or, since W1
+section N (P7-W1-watcher.md at 18328b19), a watcher. It is reached
 only through the entrypoint's node branch, which has already admitted every
 option, refused the controls the leaf does not take, required consent, made
 the startup budget from the original start and installed the flag-only
 SIGINT/SIGTERM observers.
 
-The adapter verifies the packaged ready and stopped schemas (both
-alternatives of each, checking results against the admitted role's
+The adapter verifies the packaged ready and stopped schemas (every
+alternative of each, checking results against the admitted role's
 branch), resolves the address once for that role, reads the passcode
 once, then imports the service and calls the frozen ``run_node`` seam with
 its exact keywords. It renders the

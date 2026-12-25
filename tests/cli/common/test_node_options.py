@@ -45,6 +45,13 @@ BASE_ARGS = ("--head-dir", "/srv/nodes/east", "--alias", "east", "--expected-aid
 MBX_ADDRESS = ("--head-dir", "/srv/nodes/post", "--name", "post", "--base", "east", "--alias", "box",
                "--http", "5641", "--no-tcp")
 MBX_ARGS = ("--role", "mailbox", *MBX_ADDRESS, "--expected-aid", AID, "--yes", "--passcode-fd", "9")
+# W1 N: a watcher is admitted on exactly the mailbox terms (no TCP, no
+# defaults, one explicit passcode source), so the same request serves both.
+EXPLICIT = ("mailbox", "watcher")
+
+
+def explicit_args(role):
+    return ("--role", role, *MBX_ARGS[2:])
 
 
 def prepared(*args, env=None, leaf="run"):
@@ -153,7 +160,7 @@ def test_unknown_or_malformed_roles_are_invalid_argument(role):
 
 
 def test_unsupported_role_is_refused_before_consent_and_expected_aid():
-    expect(refusal(admit, "--role", "watcher"), "UNSUPPORTED_CAPABILITY", Category.USAGE, "--role")
+    expect(refusal(admit, "--role", "backer"), "UNSUPPORTED_CAPABILITY", Category.USAGE, "--role")
 
 
 def test_missing_expected_aid_is_invalid_argument_naming_the_flag():
@@ -180,7 +187,7 @@ def test_syntax_is_checked_before_consent():
 
 
 def test_controls_are_refused_before_role_syntax_and_consent():
-    expect(refusal(admit, "--role", "watcher", "--http", "x", "--once"), "UNSUPPORTED_CAPABILITY", Category.USAGE,
+    expect(refusal(admit, "--role", "backer", "--http", "x", "--once"), "UNSUPPORTED_CAPABILITY", Category.USAGE,
            "--once")
 
 
@@ -205,70 +212,80 @@ def test_defaults_are_the_descriptor_documented_values():
     props = catalog.describe(no.RUN_PATH)["input_schema"]["properties"]
     assert float(props["startup_timeout"]["default"]) == no.DEFAULT_STARTUP_TIMEOUT
     assert props["role"]["default"] == no.DEFAULT_ROLE == "witness"
-    assert props["role"]["enum"] == list(no.BRANCH_ROLES) == ["witness", "mailbox"]
+    assert props["role"]["enum"] == list(no.BRANCH_ROLES) == ["witness", "mailbox", "watcher"]
 
 
 # ---------------------------------------------------------------------------
-# M1 N: mailbox admission
+# M1 N and W1 N: mailbox and watcher admission
 # ---------------------------------------------------------------------------
 
-def test_the_two_roles_and_a_still_gated_negative_role():
-    assert no.ROLES == {"witness", "mailbox"} and no.DEFAULT_ROLE == "witness"
-    assert "mailbox" not in no.UNSUPPORTED_ROLES and {"watcher", "backer", "registrar"} <= no.UNSUPPORTED_ROLES
+def test_the_three_roles_and_a_still_gated_negative_role():
+    assert no.ROLES == {"witness", "mailbox", "watcher"} and no.DEFAULT_ROLE == "witness"
+    assert no.EXPLICIT_ROLES == set(EXPLICIT)
+    assert not {"mailbox", "watcher"} & no.UNSUPPORTED_ROLES
+    assert {"observer", "backer", "registrar"} <= no.UNSUPPORTED_ROLES
     for leaf in ("run", "start"):
-        expect(refusal(admit, *MBX_ARGS[2:], "--role", "watcher", leaf=leaf), "UNSUPPORTED_CAPABILITY",
+        expect(refusal(admit, *MBX_ARGS[2:], "--role", "backer", leaf=leaf), "UNSUPPORTED_CAPABILITY",
                Category.USAGE, "--role")
 
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("leaf", ["run", "start"])
-def test_mailbox_must_be_asked_for_and_is_admitted_with_every_requirement(leaf):
-    req = admit(*MBX_ARGS, leaf=leaf)
-    assert req.role == "mailbox" and req.expected_aid == AID and req.path == ("node", leaf)
+def test_an_explicit_role_must_be_asked_for_and_is_admitted_with_every_requirement(leaf, role):
+    req = admit(*explicit_args(role), leaf=leaf)
+    assert req.role == role and req.expected_aid == AID and req.path == ("node", leaf)
     assert req.address_tokens == MBX_ADDRESS
     assert admit(*BASE_ARGS, leaf=leaf).role == "witness"          # never by default, never from the address
-    req = admit(*MBX_ARGS[:-2], "--passcode-file", "/srv/secret/passcode", leaf=leaf)
-    assert req.role == "mailbox"
+    req = admit(*explicit_args(role)[:-2], "--passcode-file", "/srv/secret/passcode", leaf=leaf)
+    assert req.role == role
 
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("leaf", ["run", "start"])
 @pytest.mark.parametrize("tcp", [("--tcp", "5642"), ("--tcp=5642",)])
-def test_explicit_mailbox_tcp_is_invalid_argument_before_consent_and_secret(leaf, tcp):
-    args = ("--role", "mailbox", "--head-dir", "/srv/nodes/post", "--alias", "box", "--expected-aid", AID, *tcp)
+def test_explicit_role_tcp_is_invalid_argument_before_consent_and_secret(leaf, tcp, role):
+    args = ("--role", role, "--head-dir", "/srv/nodes/post", "--alias", "box", "--expected-aid", AID, *tcp)
     expect(refusal(admit, *args, leaf=leaf), "INVALID_ARGUMENT", Category.USAGE, "--tcp")
     expect(refusal(admit, *args, "--yes", "--passcode-fd", "9", leaf=leaf), "INVALID_ARGUMENT", Category.USAGE,
            "--tcp")
 
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("leaf", ["run", "start"])
-def test_mailbox_without_an_explicit_passcode_source_needs_input_after_consent(leaf):
-    args = MBX_ARGS[:-2]
-    expect(refusal(admit, *args, leaf=leaf), "INPUT_REQUIRED", Category.INPUT_REQUIRED, "--passcode-file")
+def test_explicit_role_without_an_explicit_passcode_source_needs_input_after_consent(leaf, role):
+    args = explicit_args(role)[:-2]
+    error = refusal(admit, *args, leaf=leaf)
+    expect(error, "INPUT_REQUIRED", Category.INPUT_REQUIRED, "--passcode-file")
+    assert error.message == f"kli node {leaf} --role {role} needs the keystore passcode from one explicit source"
     without_consent = tuple(a for a in args if a != "--yes")
     expect(refusal(admit, *without_consent, leaf=leaf), "CONFIRMATION_REQUIRED", Category.INPUT_REQUIRED, "--yes")
     # the witness keeps its optional source (unchanged precedence and behaviour)
     assert admit(*BASE_ARGS, leaf=leaf).role == "witness"
 
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("leaf", ["run", "start"])
-def test_mailbox_takes_no_ambient_secret_generic_timeout_or_preview(leaf):
-    expect(refusal(admit, *MBX_ARGS, env={"KLI_KEYSTORE_PASSCODE": SECRET}, leaf=leaf), "UNSUPPORTED_CAPABILITY",
+def test_explicit_role_takes_no_ambient_secret_generic_timeout_or_preview(leaf, role):
+    args = explicit_args(role)
+    expect(refusal(admit, *args, env={"KLI_KEYSTORE_PASSCODE": SECRET}, leaf=leaf), "UNSUPPORTED_CAPABILITY",
            Category.USAGE, "KLI_KEYSTORE_PASSCODE")
-    expect(refusal(admit, *MBX_ARGS, env={"KLI_TIMEOUT": "5"}, leaf=leaf), "UNSUPPORTED_CAPABILITY",
+    expect(refusal(admit, *args, env={"KLI_TIMEOUT": "5"}, leaf=leaf), "UNSUPPORTED_CAPABILITY",
            Category.USAGE, "KLI_TIMEOUT")
-    expect(refusal(admit, *MBX_ARGS, "--timeout", "5", leaf=leaf), "UNSUPPORTED_CAPABILITY", Category.USAGE,
+    expect(refusal(admit, *args, "--timeout", "5", leaf=leaf), "UNSUPPORTED_CAPABILITY", Category.USAGE,
            "--timeout")
     for extra in (("--dry-run",), ("--confirm-token", "x")):
-        assert refusal(admit, *MBX_ARGS, *extra, leaf=leaf).exit_code == 2
+        assert refusal(admit, *args, *extra, leaf=leaf).exit_code == 2
 
 
-def test_mailbox_admission_keeps_the_existing_precedence():
+@pytest.mark.parametrize("role", EXPLICIT)
+def test_explicit_role_admission_keeps_the_existing_precedence(role):
     # controls, then role, then syntax, then consent, then the secret requirement
-    expect(refusal(admit, "--role", "mailbox", "--http", "x", "--once"), "UNSUPPORTED_CAPABILITY", Category.USAGE,
+    expect(refusal(admit, "--role", role, "--http", "x", "--once"), "UNSUPPORTED_CAPABILITY", Category.USAGE,
            "--once")
-    expect(refusal(admit, "--role", "mailbox", "--http", "x"), "INVALID_ARGUMENT", Category.USAGE)
-    expect(refusal(admit, "--role", "mailbox", "--head-dir", "/srv/n"), "INVALID_ARGUMENT", Category.USAGE,
+    expect(refusal(admit, "--role", role, "--http", "x"), "INVALID_ARGUMENT", Category.USAGE)
+    expect(refusal(admit, "--role", role, "--head-dir", "/srv/n"), "INVALID_ARGUMENT", Category.USAGE,
            "--expected-aid")
-    expect(refusal(admit, "--role", "mailbox", "--expected-aid", AID), "CONFIRMATION_REQUIRED",
+    expect(refusal(admit, "--role", role, "--expected-aid", AID), "CONFIRMATION_REQUIRED",
            Category.INPUT_REQUIRED, "--yes")
 
 
@@ -278,6 +295,7 @@ def test_status_and_stop_stay_role_free(leaf, args):
     req = admit(*args, leaf=leaf)
     assert type(req) is no.NodeControlRequest and not hasattr(req, "role")
     assert refusal(admit, *args, "--role", "mailbox", leaf=leaf).exit_code == 2
+    assert refusal(admit, *args, "--role", "watcher", leaf=leaf).exit_code == 2
     assert "role" not in {p["name"] for p in catalog.describe(("node", leaf))["parameters"]}
 
 
@@ -469,10 +487,17 @@ def test_bound_requires_the_exact_binding_for_this_leaf_and_parse():
 # Packaged schemas: byte-identical, embedded equal, offline, fail closed
 # ---------------------------------------------------------------------------
 
-# The frozen v2 transform (P7-M1-mailbox.md "Three versioned resources").
+# The frozen v2 transform (P7-M1-mailbox.md "Three versioned resources") and
+# the frozen v3 transform (P7-W1-watcher.md "Frozen schemas and examples").
 FROZEN_V2 = {"node-ready-v2.schema.json": (1564, "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032"),
              "node-run-result-v2.schema.json":
                  (785, "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b")}
+FROZEN_V3 = {"node-profile-v3.schema.json":
+                 (1322, "744b979c2a9548cf634c4ec148e169659bea3bfa407fc2297ad545fff64c484a"),
+             "node-ready-v3.schema.json": (1564, "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08"),
+             "node-run-result-v3.schema.json":
+                 (785, "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651")}
+FROZEN = {**FROZEN_V2, **FROZEN_V3}
 
 
 def _packaged(name):
@@ -483,20 +508,20 @@ def test_packaged_schemas_match_their_digests_and_the_embedded_descriptor_schema
     spec = catalog.describe(no.RUN_PATH)
     start = catalog.describe(no.START_PATH)
     for kind, alternatives in no.SCHEMAS.items():
-        assert [urn for _, urn, _ in alternatives] == [f"urn:keri:kli:{alternatives[0][0][:-15]}:1",
-                                                       f"urn:keri:kli:{alternatives[0][0][:-15]}:2"]
+        assert [urn for _, urn, _ in alternatives] == [f"urn:keri:kli:{alternatives[0][0][:-15]}:{v}"
+                                                       for v in (1, 2, 3)]
         docs = []
         for name, urn, digest in alternatives:
             data = _packaged(name)
             assert hashlib.sha256(data).hexdigest() == digest
-            if name in FROZEN_V2:
-                assert (len(data), digest) == FROZEN_V2[name]
+            if name in FROZEN:
+                assert (len(data), digest) == FROZEN[name]
             docs.append(json.loads(data))
             assert docs[-1]["$id"] == urn and urn not in catalog.SCHEMA_URNS
         assert no.embedded(kind) == {"anyOf": docs}
     assert spec["item_schema"] == no.embedded("ready") == start["result_schema"]
     assert spec["result_schema"] == no.embedded("stopped") and start["item_schema"] is None
-    for role, index in (("witness", 0), ("mailbox", 1)):
+    for role, index in (("witness", 0), ("mailbox", 1), ("watcher", 2)):
         schemas = no.packaged_schemas(spec, role)
         assert schemas.ready.schema == spec["item_schema"]["anyOf"][index]
         assert schemas.stopped.schema == spec["result_schema"]["anyOf"][index]
@@ -516,15 +541,29 @@ def test_the_v2_documents_are_the_frozen_transform_of_v1():
         assert v2 == (json.dumps(v1, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def test_the_v3_documents_are_the_frozen_transform_of_v1_at_the_frozen_bytes_and_digests():
+    for stem in ("node-profile", "node-ready", "node-run-result"):
+        v1 = json.loads(_packaged(f"{stem}-v1.schema.json"))
+        v3 = _packaged(f"{stem}-v3.schema.json")
+        v1["$id"], v1["title"] = f"urn:keri:kli:{stem}:3", f"Standalone watcher {stem} v3"
+        v1["properties"]["schema_version"], v1["properties"]["role"] = {"const": "3"}, {"const": "watcher"}
+        if stem == "node-profile":
+            v1["properties"]["tcp_port"] = {"type": "null"}
+        if stem == "node-ready":
+            v1["properties"]["ports"]["properties"]["tcp"] = {"type": "null"}
+        assert v3 == (json.dumps(v1, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        assert (len(v3), hashlib.sha256(v3).hexdigest()) == FROZEN_V3[f"{stem}-v3.schema.json"]
+
+
 ALL_NAMES = [name for alternatives in no.SCHEMAS.values() for name, _, _ in alternatives]
 
 
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
 @pytest.mark.parametrize("target", ALL_NAMES)
 @pytest.mark.parametrize("damage", ["missing", "altered", "not-json", "wrong-id"])
 def test_a_missing_or_corrupt_packaged_schema_fails_closed_as_internal(monkeypatch, damage, target, role):
-    """Either alternative of either kind fails the leaf closed, whichever
-    role was admitted: both are verified before any result is checked."""
+    """Any alternative of either kind fails the leaf closed, whichever
+    role was admitted: all are verified before any result is checked."""
     spec = catalog.describe(no.RUN_PATH)
     good = _packaged(target)
     version = target[-13]
@@ -556,23 +595,30 @@ def _v(kind, index):
 
 
 @pytest.mark.parametrize("shape", [
-    "drift-v1", "drift-v2", "duplicate-v1", "duplicate-v2", "swapped", "extra", "v1-only", "v2-only",
-    "bare-v1", "bare-v2", "substituted", "wrapper-key", "oneOf", "allOf", "tuple"])
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
-def test_a_descriptor_whose_embedded_pair_drifted_fails_closed(shape, role):
-    """Exactly {"anyOf": [v1, v2]}: no duplicate, swapped, extra, missing or
-    substituted branch, no other combinator, no extra wrapper key."""
-    v1, v2 = _v("ready", 0), _v("ready", 1)
-    drift1, drift2 = _v("ready", 0), _v("ready", 1)
+    "drift-v1", "drift-v2", "drift-v3", "duplicate-v1", "duplicate-v3", "swapped-12", "swapped-23", "swapped-13",
+    "extra", "v1-only", "v3-only", "m1-pair", "missing-v2", "bare-v1", "bare-v3", "substituted", "wrapper-key",
+    "oneOf", "allOf", "tuple"])
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
+def test_a_descriptor_whose_embedded_alternatives_drifted_fails_closed(shape, role):
+    """Exactly the ordered {"anyOf": [v1, v2, v3]}: no duplicate, swapped,
+    extra, missing or substituted branch (the M1 pair included), no other
+    combinator, no extra wrapper key."""
+    v1, v2, v3 = _v("ready", 0), _v("ready", 1), _v("ready", 2)
+    drift1, drift2, drift3 = _v("ready", 0), _v("ready", 1), _v("ready", 2)
     drift1["properties"]["pid"]["minimum"] = 0
     drift2["properties"]["ports"]["properties"]["tcp"] = {"type": ["null", "integer"]}
-    other = _v("stopped", 1)
-    bad = {"drift-v1": {"anyOf": [drift1, v2]}, "drift-v2": {"anyOf": [v1, drift2]},
-           "duplicate-v1": {"anyOf": [v1, v1]}, "duplicate-v2": {"anyOf": [v2, v2]},
-           "swapped": {"anyOf": [v2, v1]}, "extra": {"anyOf": [v1, v2, v2]}, "v1-only": {"anyOf": [v1]},
-           "v2-only": {"anyOf": [v2]}, "bare-v1": v1, "bare-v2": v2, "substituted": {"anyOf": [v1, other]},
-           "wrapper-key": {"anyOf": [v1, v2], "$id": "urn:keri:kli:node-ready:any"},
-           "oneOf": {"oneOf": [v1, v2]}, "allOf": {"allOf": [v1, v2]}, "tuple": {"anyOf": (v1, v2)}}[shape]
+    drift3["properties"]["role"] = {"const": "mailbox"}
+    other = _v("stopped", 2)
+    bad = {"drift-v1": {"anyOf": [drift1, v2, v3]}, "drift-v2": {"anyOf": [v1, drift2, v3]},
+           "drift-v3": {"anyOf": [v1, v2, drift3]}, "duplicate-v1": {"anyOf": [v1, v1, v3]},
+           "duplicate-v3": {"anyOf": [v1, v3, v3]}, "swapped-12": {"anyOf": [v2, v1, v3]},
+           "swapped-23": {"anyOf": [v1, v3, v2]}, "swapped-13": {"anyOf": [v3, v2, v1]},
+           "extra": {"anyOf": [v1, v2, v3, v3]}, "v1-only": {"anyOf": [v1]}, "v3-only": {"anyOf": [v3]},
+           "m1-pair": {"anyOf": [v1, v2]}, "missing-v2": {"anyOf": [v1, v3]}, "bare-v1": v1, "bare-v3": v3,
+           "substituted": {"anyOf": [v1, v2, other]},
+           "wrapper-key": {"anyOf": [v1, v2, v3], "$id": "urn:keri:kli:node-ready:any"},
+           "oneOf": {"oneOf": [v1, v2, v3]}, "allOf": {"allOf": [v1, v2, v3]},
+           "tuple": {"anyOf": (v1, v2, v3)}}[shape]
     spec = catalog.describe(no.RUN_PATH)
     spec["item_schema"] = bad
     expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
@@ -580,11 +626,11 @@ def test_a_descriptor_whose_embedded_pair_drifted_fails_closed(shape, role):
     start["result_schema"] = bad
     expect(refusal(no.result_validator, start, role), "INTERNAL_ERROR", Category.INTERNAL)
     spec = catalog.describe(no.RUN_PATH)
-    spec["result_schema"] = {"anyOf": [_v("stopped", 1), _v("stopped", 0)]}
+    spec["result_schema"] = {"anyOf": [_v("stopped", 0), _v("stopped", 2), _v("stopped", 1)]}
     expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
 
 
-@pytest.mark.parametrize("role", [None, "", "Mailbox", "watcher", "nosuch"])
+@pytest.mark.parametrize("role", [None, "", "Mailbox", "Watcher", "backer", "nosuch"])
 def test_an_unadmitted_role_selects_no_branch(role):
     if role is None:
         expect(refusal(no.packaged_schemas, catalog.describe(no.RUN_PATH), role), "INTERNAL_ERROR",
@@ -597,19 +643,22 @@ def test_an_unadmitted_role_selects_no_branch(role):
 def test_status_and_stop_result_validators_take_no_role():
     for path in no.CONTROL_PATHS:
         assert no.result_validator(catalog.describe(path)).schema == no.CONTROL_RESULTS[path]
-        expect(refusal(no.result_validator, catalog.describe(path), "mailbox"), "INTERNAL_ERROR", Category.INTERNAL)
+        for role in ("mailbox", "watcher"):
+            expect(refusal(no.result_validator, catalog.describe(path), role), "INTERNAL_ERROR", Category.INTERNAL)
 
 
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
 def test_validators_resolve_only_their_own_defs(role):
     schemas = no.packaged_schemas(catalog.describe(no.RUN_PATH), role)
-    good, other = (ready(), ready2()) if role == "witness" else (ready2(), ready())
-    assert schemas.ready.is_valid(good) and not schemas.ready.is_valid(other)
+    good = READY[role]()
+    assert schemas.ready.is_valid(good)
+    assert not any(schemas.ready.is_valid(READY[other]()) for other in READY if other != role)
     assert not schemas.ready.is_valid({**good, "ports": {**good["ports"], "http": 0}})
     assert schemas.ready.is_valid({**good, "ports": {**good["ports"], "http": 65535}})
-    # each branch resolves "#/$defs/port" under its own $id, offline, and only those two documents exist
+    # each branch resolves "#/$defs/port" under its own $id, offline, and only those three documents exist
     registry = schemas.ready._registry
-    assert sorted(registry) == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2"]
+    assert sorted(registry) == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
+                                "urn:keri:kli:node-ready:3"]
     with pytest.raises(Exception):
         type(schemas.ready)({"$ref": "https://example.invalid/x"}, registry=registry).is_valid({})
     with pytest.raises(Exception):
@@ -735,12 +784,13 @@ def test_address_resolves_once_into_one_node_address(monkeypatch):
     assert calls == [(MBX_ADDRESS, {"KLI_HEAD_DIR": "/srv/other"}, "mailbox")]
 
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
-def test_a_mailbox_address_without_a_profile_needs_every_field_explicitly(missing):
+def test_an_explicit_role_address_without_a_profile_needs_every_field_explicitly(missing, role):
     address = list(MBX_ADDRESS)
     i = address.index(missing)
     del address[i:i + (1 if missing == "--no-tcp" else 2)]
-    args = ("--role", "mailbox", *address, "--expected-aid", AID, "--yes", "--passcode-fd", "9")
+    args = ("--role", role, *address, "--expected-aid", AID, "--yes", "--passcode-fd", "9")
     env = {"KLI_HEAD_DIR": "/srv/nodes/post"}                 # the environment head does not stand in
     error = refusal(no.resolve_address, admit(*args, env=env))
     assert (error.code, error.exit_code) == ("INVALID_ARGUMENT", 2)
@@ -804,9 +854,25 @@ def stopped2(aid=AID, gen=GEN):
             "reason": "duration-expired"}
 
 
+def ready3(aid=AID, http=5641, pid=None, gen=GEN):
+    """The W1 N frozen v3 ready example with this test's values."""
+    return {"schema_version": "3", "kind": "keri.node.ready", "role": "watcher",
+            "pid": os.getpid() if pid is None else pid, "generation": gen, "aid": aid,
+            "ports": {"http": http, "tcp": None}, "oobis": [f"http://127.0.0.1:{http}/oobi/{aid}/controller"]}
+
+
+def stopped3(aid=AID, gen=GEN):
+    return {"schema_version": "3", "kind": "keri.node.stopped", "role": "watcher", "generation": gen, "aid": aid,
+            "reason": "duration-expired"}
+
+
+READY = {"witness": ready, "mailbox": ready2, "watcher": ready3}
+STOPPED = {"witness": stopped, "mailbox": stopped2, "watcher": stopped3}
+
+
 def sink_for(mode, stdout=None, *args, role="witness"):
-    if role == "mailbox":
-        req = admit(*MBX_ARGS, *args)
+    if role in EXPLICIT:
+        req = admit(*explicit_args(role), *args)
         address = SimpleNamespace(http_port=5641, tcp_port=None)
     else:
         req = admit(*BASE_ARGS, *args)
@@ -945,28 +1011,30 @@ def test_a_non_outcome_return_is_internal():
 
 
 # ---------------------------------------------------------------------------
-# M1 N: mailbox results, exact native types, the admitted branch only
+# M1 N and W1 N: mailbox and watcher results, exact native types, the
+# admitted branch only
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("role", EXPLICIT)
 @pytest.mark.parametrize("mode", [OutputMode.NDJSON, OutputMode.JSON, OutputMode.HUMAN])
-def test_a_mailbox_run_publishes_the_v2_ready_item_then_the_v2_stopped_result(monkeypatch, mode):
+def test_an_explicit_role_run_publishes_its_ready_item_then_its_stopped_result(monkeypatch, mode, role):
     monkeypatch.setattr("keri.cli.common.outputting._silence_stdout_fd", lambda: None)
-    sink, renderer, out, err, req, schemas = sink_for(mode, role="mailbox")
-    sink(ready2())
-    assert dict(sink.published) == ready2()
-    code = _render(sink, renderer, req, schemas, ServiceOutcome(value=MappingProxyType(stopped2()), failure=None,
-                                                                observation=_obs()))
+    sink, renderer, out, err, req, schemas = sink_for(mode, role=role)
+    sink(READY[role]())
+    assert dict(sink.published) == READY[role]()
+    code = _render(sink, renderer, req, schemas, ServiceOutcome(value=MappingProxyType(STOPPED[role]()),
+                                                                failure=None, observation=_obs()))
     assert code == 0 and err.text() == ""
     if mode == OutputMode.HUMAN:
         first, last = out.text().splitlines()
-        assert first.startswith("mailbox ready: aid " + AID + " http 5641 tcp disabled oobi ")
-        assert last == "mailbox stopped: duration expired, generation " + GEN
+        assert first.startswith(f"{role} ready: aid " + AID + " http 5641 tcp disabled oobi ")
+        assert last == f"{role} stopped: duration expired, generation " + GEN
     else:
         records = [json.loads(line) for line in out.text().splitlines()]
         if mode == OutputMode.NDJSON:
             assert [r["meta"]["record_type"] for r in records] == ["item", "result"]
-            assert records[0]["data"] == ready2()
-        assert records[-1]["data"] == stopped2() and records[-1]["meta"]["exit_code"] == 0
+            assert records[0]["data"] == READY[role]()
+        assert records[-1]["data"] == STOPPED[role]() and records[-1]["meta"]["exit_code"] == 0
 
 
 def _exact_type_variants(good):
@@ -977,9 +1045,9 @@ def _exact_type_variants(good):
             {**good, "ports": {**good["ports"], "tcp": False}}, {**good, "ports": {**good["ports"], "tcp": 0.0}}]
 
 
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
 def test_ready_values_must_have_exact_native_json_types(role):
-    good = ready() if role == "witness" else ready2()
+    good = READY[role]()
     sink, *_ = sink_for(OutputMode.JSON, role=role)
     variants = _exact_type_variants(good)
     assert sink._validator.is_valid(variants[0]) and variants[0] == good    # schema and == alone would pass it
@@ -990,24 +1058,37 @@ def test_ready_values_must_have_exact_native_json_types(role):
         assert info.value.exit_code == 1 and out.text() == "" and sink.published is None
 
 
-@pytest.mark.parametrize("bad", [ready(http=5641, tcp=None), {**ready2(), "role": "witness"},
-                                 {**ready2(), "schema_version": "1"},
-                                 {**ready2(), "ports": {"http": 5641, "tcp": 5642}},
-                                 {**ready2(), "ports": {"http": 5641}}, ready2(aid="Bother"), ready2(http=5640),
-                                 ready2(pid=1), {**ready2(), "oobis": []},
-                                 {**ready2(), "oobis": ready2()["oobis"] * 2},
-                                 {**ready2(), "oobis": ["http://127.0.0.1:5641/oobi/Bother/controller"]},
-                                 {**ready2(), "oobis": ["http://localhost:5641/oobi/" + AID + "/controller"]},
-                                 {**ready2(), "generation": GEN.upper()}, {**ready2(), "extra": 1}])
-def test_a_mailbox_sink_refuses_v1_shapes_tcp_and_anything_else_inconsistent(bad):
-    sink, renderer, out, err, _, _ = sink_for(OutputMode.NDJSON, role="mailbox")
+def _explicit_bad(role):
+    good = READY[role]
+    other = {"mailbox": ready3, "watcher": ready2}[role]
+    version = good()["schema_version"]
+    return [ready(http=5641, tcp=None), other(), {**good(), "role": "witness"},
+            {**good(), "role": {"mailbox": "watcher", "watcher": "mailbox"}[role]},
+            {**good(), "schema_version": "1"}, {**other(), "role": role},
+            {**good(), "schema_version": {"2": "3", "3": "2"}[version]},
+            {**good(), "ports": {"http": 5641, "tcp": 5642}},
+            {**good(), "ports": {"http": 5641}}, good(aid="Bother"), good(http=5640),
+            good(pid=1), {**good(), "oobis": []},
+            {**good(), "oobis": good()["oobis"] * 2},
+            {**good(), "oobis": ["http://127.0.0.1:5641/oobi/Bother/controller"]},
+            {**good(), "oobis": ["http://localhost:5641/oobi/" + AID + "/controller"]},
+            {**good(), "generation": GEN.upper()}, {**good(), "extra": 1}]
+
+
+@pytest.mark.parametrize("role", EXPLICIT)
+@pytest.mark.parametrize("index", range(18))
+def test_an_explicit_role_sink_refuses_other_branches_tcp_and_anything_else_inconsistent(role, index):
+    bad = _explicit_bad(role)
+    assert len(bad) == 18
+    sink, renderer, out, err, _, _ = sink_for(OutputMode.NDJSON, role=role)
     with pytest.raises(KliError) as info:
-        sink(bad)
+        sink(bad[index])
     assert info.value.exit_code == 1 and out.text() == "" and sink.published is None
 
 
-def test_a_witness_sink_refuses_the_v2_mailbox_shape():
-    for bad in (ready2(http=5631), {**ready2(http=5631), "ports": {"http": 5631, "tcp": 5632}}):
+def test_a_witness_sink_refuses_the_v2_mailbox_and_v3_watcher_shapes():
+    for bad in (ready2(http=5631), {**ready2(http=5631), "ports": {"http": 5631, "tcp": 5632}},
+                ready3(http=5631), {**ready3(http=5631), "ports": {"http": 5631, "tcp": 5632}}):
         sink, renderer, out, *_ = sink_for(OutputMode.NDJSON)
         with pytest.raises(KliError):
             sink(bad)
@@ -1018,21 +1099,26 @@ def test_a_witness_sink_refuses_the_v2_mailbox_shape():
     ("mailbox", stopped()), ("mailbox", {**stopped2(), "role": "witness"}), ("mailbox", stopped2(gen="f" * 32)),
     ("mailbox", stopped2(aid="Bother")), ("mailbox", {**stopped2(), "schema_version": "1"}),
     ("mailbox", {**stopped2(), "reason": "signal"}), ("witness", stopped2()),
-    ("witness", {**stopped(), "role": "mailbox"})])
+    ("witness", {**stopped(), "role": "mailbox"}), ("mailbox", stopped3()), ("watcher", stopped2()),
+    ("watcher", stopped()), ("witness", stopped3()), ("watcher", {**stopped3(), "role": "mailbox"}),
+    ("watcher", {**stopped3(), "schema_version": "2"}), ("watcher", stopped3(gen="f" * 32)),
+    ("watcher", stopped3(aid="Bother")), ("watcher", {**stopped3(), "reason": "signal"}),
+    ("watcher", {**stopped2(), "role": "watcher"})])
 def test_a_stopped_result_of_the_other_branch_or_inconsistent_is_internal(role, value):
     sink, renderer, out, err, req, schemas = sink_for(OutputMode.JSON, role=role)
-    sink(ready() if role == "witness" else ready2())
+    sink(READY[role]())
     code = _render(sink, renderer, req, schemas, ServiceOutcome(value=value, failure=None, observation=_obs()))
     rec = json.loads(out.text())
     assert code == 1 and rec["data"] is None and rec["error"]["code"] == "INTERNAL_ERROR"
 
 
 def test_stopped_values_must_have_exact_native_json_types():
-    for role, good in (("witness", stopped()), ("mailbox", stopped2())):
+    for role, make in STOPPED.items():
+        good = make()
         for bad in ({**good, "generation": list(GEN)}, {**good, "aid": [AID]},
                     {**good, "reason": ["duration-expired"]}):
             sink, renderer, out, err, req, schemas = sink_for(OutputMode.JSON, role=role)
-            sink(ready() if role == "witness" else ready2())
+            sink(READY[role]())
             code = _render(sink, renderer, req, schemas, ServiceOutcome(value=bad, failure=None,
                                                                         observation=_obs()))
             assert code == 1 and json.loads(out.text())["error"]["code"] == "INTERNAL_ERROR"
@@ -1046,8 +1132,8 @@ def test_same_compares_exact_native_types_at_every_level():
 
 
 def _started(role, data, *, pid=None):
-    req = admit(*(MBX_ARGS if role == "mailbox" else BASE_ARGS), leaf="start")
-    address = SimpleNamespace(http_port=5641, tcp_port=None) if role == "mailbox" else \
+    req = admit(*(explicit_args(role) if role in EXPLICIT else BASE_ARGS), leaf="start")
+    address = SimpleNamespace(http_port=5641, tcp_port=None) if role in EXPLICIT else \
         SimpleNamespace(http_port=5631, tcp_port=5632)
     out, err = Stream(), Stream()
     renderer = Renderer(OutputMode.JSON, "kli node start", stdout=out, stderr=err)
@@ -1064,26 +1150,33 @@ def test_start_success_is_the_committed_ready_report_of_the_admitted_branch():
     assert code == 0 and rec["data"] == ready2(pid=child)
     code, rec = _started("witness", ready(pid=child))
     assert code == 0 and rec["data"] == ready(pid=child)
+    code, rec = _started("watcher", ready3(pid=child))
+    assert code == 0 and rec["data"] == ready3(pid=child)
 
 
 @pytest.mark.parametrize("role,bad", [
     ("mailbox", "own-pid"), ("mailbox", "v1"), ("mailbox", "tcp"), ("mailbox", "float-pid"), ("mailbox", "aid"),
-    ("mailbox", "http"), ("mailbox", "oobi"), ("witness", "v2"), ("witness", "float-pid"), ("witness", "own-pid")])
+    ("mailbox", "http"), ("mailbox", "oobi"), ("witness", "v2"), ("witness", "float-pid"), ("witness", "own-pid"),
+    ("mailbox", "v3"), ("witness", "v3"), ("watcher", "v2"), ("watcher", "v1"), ("watcher", "own-pid"),
+    ("watcher", "tcp"), ("watcher", "float-pid"), ("watcher", "aid"), ("watcher", "http"), ("watcher", "oobi")])
 def test_start_success_of_the_wrong_branch_or_identity_is_internal(role, bad):
     child = os.getpid() + 1
-    good = ready2(pid=child) if role == "mailbox" else ready(pid=child)
+    make = READY[role]
+    good = make(pid=child)
+    http = 5641 if role in EXPLICIT else 5631
     data = {"own-pid": {**good, "pid": os.getpid()}, "v1": ready(http=5641, tcp=None, pid=child),
             "tcp": {**good, "ports": {"http": 5641, "tcp": 5642}}, "float-pid": {**good, "pid": float(child)},
-            "aid": ready2(aid="Bother", pid=child), "http": ready2(http=5640, pid=child),
+            "aid": make(aid="Bother", pid=child), "http": make(http=5640, pid=child),
             "oobi": {**good, "oobis": ["http://127.0.0.1:5641/oobi/Bother/controller"]},
-            "v2": ready2(http=5631, pid=child)}[bad]
+            "v2": ready2(http=http, pid=child), "v3": ready3(http=http, pid=child)}[bad]
     code, rec = _started(role, data)
     assert code == 1 and rec["data"] is None and rec["error"]["code"] == "INTERNAL_ERROR"
 
 
-# W-104/Q1 erratum (board #4841): the three embeddings are {"anyOf": [v1, v2]}.
-# The whole embedded schema, not only the admitted branch, must validate both
-# kinds offline without a referencing error, and the required, distinct
+# W-104/Q1 erratum (board #4841), extended for W1 N by board #4928: the three
+# embeddings are the ordered {"anyOf": [v1, v2, v3]}. The whole embedded
+# schema, not only the admitted branch, must validate every role's instances
+# offline without a referencing error, and the required, distinct
 # schema_version and role consts must keep the branches exclusive.
 _WHOLE = [("run-item", no.RUN_PATH, "item_schema", "ready"), ("run-result", no.RUN_PATH, "result_schema", "stopped"),
           ("start-result", no.START_PATH, "result_schema", "ready")]
@@ -1094,7 +1187,7 @@ def _whole_validators(path, key):
     from referencing import Registry
     from referencing.jsonschema import DRAFT202012
     whole = catalog.describe(path)[key]
-    assert list(whole) == ["anyOf"] and len(whole["anyOf"]) == 2
+    assert list(whole) == ["anyOf"] and len(whole["anyOf"]) == 3
     Draft202012Validator.check_schema(whole)
     explicit = Registry().with_resources([(d["$id"], DRAFT202012.create_resource(d)) for d in whole["anyOf"]])
     return whole, [Draft202012Validator(whole, registry=Registry()), Draft202012Validator(whole, registry=explicit)]
@@ -1103,7 +1196,7 @@ def _whole_validators(path, key):
 def _instances(kind):
     if kind == "ready":
         good = {"v1": ready(), "v1-witness-without-tcp": {**ready(), "ports": {"http": 5631, "tcp": None}},
-                "v2": ready2()}
+                "v2": ready2(), "v3": ready3()}
         bad = {"v1-as-mailbox": {**ready(), "role": "mailbox"}, "v2-as-witness": {**ready2(), "role": "witness"},
                "v2-with-version-1": {**ready2(), "schema_version": "1"},
                "v1-with-version-2": {**ready(), "schema_version": "2"},
@@ -1111,19 +1204,29 @@ def _instances(kind):
                "v1-port-out-of-range": {**ready(), "ports": {"http": 70000, "tcp": 5632}},
                "v2-port-out-of-range": {**ready2(), "ports": {"http": 0, "tcp": None}},
                "v2-extra-key": {**ready2(), "extra": 1}, "v1-extra-key": {**ready(), "extra": 1},
-               "other-kind": stopped2()}
+               "other-kind": stopped2(), "v3-as-mailbox": {**ready3(), "role": "mailbox"},
+               "v3-as-witness": {**ready3(), "role": "witness"}, "v2-as-watcher": {**ready2(), "role": "watcher"},
+               "v1-as-watcher": {**ready(), "role": "watcher"}, "v3-with-version-2": {**ready3(), "schema_version": "2"},
+               "v2-with-version-3": {**ready2(), "schema_version": "3"},
+               "v3-with-tcp": {**ready3(), "ports": {"http": 5641, "tcp": 5642}},
+               "v3-port-out-of-range": {**ready3(), "ports": {"http": 65536, "tcp": None}},
+               "v3-extra-key": {**ready3(), "extra": 1}, "v3-other-kind": stopped3()}
     else:
-        good = {"v1": stopped(), "v2": stopped2()}
+        good = {"v1": stopped(), "v2": stopped2(), "v3": stopped3()}
         bad = {"v1-as-mailbox": {**stopped(), "role": "mailbox"}, "v2-as-witness": {**stopped2(), "role": "witness"},
                "v2-with-version-1": {**stopped2(), "schema_version": "1"},
                "v1-with-version-2": {**stopped(), "schema_version": "2"},
                "v2-unknown-reason": {**stopped2(), "reason": "bogus"}, "v1-extra-key": {**stopped(), "extra": 1},
-               "v2-extra-key": {**stopped2(), "extra": 1}, "other-kind": ready2()}
+               "v2-extra-key": {**stopped2(), "extra": 1}, "other-kind": ready2(),
+               "v3-as-mailbox": {**stopped3(), "role": "mailbox"}, "v2-as-watcher": {**stopped2(), "role": "watcher"},
+               "v3-with-version-1": {**stopped3(), "schema_version": "1"},
+               "v3-unknown-reason": {**stopped3(), "reason": "bogus"}, "v3-extra-key": {**stopped3(), "extra": 1},
+               "v3-other-kind": ready3()}
     return good, bad
 
 
 @pytest.mark.parametrize("label, path, key, kind", _WHOLE)
-def test_the_whole_embedded_any_of_validates_both_branches_offline_and_exclusively(label, path, key, kind):
+def test_the_whole_embedded_any_of_validates_every_branch_offline_and_exclusively(label, path, key, kind):
     whole, validators = _whole_validators(path, key)
     good, bad = _instances(kind)
     branches = {role: (no.packaged_schemas(catalog.describe(path), role).ready if key == "item_schema"
@@ -1140,3 +1243,7 @@ def test_the_whole_embedded_any_of_validates_both_branches_offline_and_exclusive
     for name, instance in good.items():
         assert [role for role, v in branches.items() if v.is_valid(instance)] == [instance["role"]], (label, name)
     assert [b["$id"] for b in whole["anyOf"]] == [d["$id"] for d in no.embedded(kind)["anyOf"]]
+    # ordered: witness v1, mailbox v2, watcher v3, matching BRANCH_ROLES
+    assert [(b["properties"]["schema_version"].get("const"), b["properties"]["role"].get("const"))
+            for b in whole["anyOf"]][1:] == [("2", "mailbox"), ("3", "watcher")]
+    assert [b["$id"].rsplit(":", 1)[1] for b in whole["anyOf"]] == ["1", "2", "3"]

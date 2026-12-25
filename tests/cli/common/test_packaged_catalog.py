@@ -36,9 +36,17 @@ FROZEN_SCHEMA_SHA256 = {
     "node-profile-v2.schema.json": "9ccfd76ab0c1ffc686ecc817fafaa00739bf1d634d91112d005ab084a416c9f3",
     "node-ready-v2.schema.json": "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032",
     "node-run-result-v2.schema.json": "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b",
+    # W-119 (W1 section N, P7-W1-watcher.md "Frozen schemas and examples" at
+    # keripy-wt-arch 18328b19): the frozen v3 watcher alternatives, private
+    # like the others and embedded as the ordered {"anyOf": [v1, v2, v3]}.
+    "node-profile-v3.schema.json": "744b979c2a9548cf634c4ec148e169659bea3bfa407fc2297ad545fff64c484a",
+    "node-ready-v3.schema.json": "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08",
+    "node-run-result-v3.schema.json": "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651",
 }
 FROZEN_V2_BYTES = {"node-profile-v2.schema.json": 1322, "node-ready-v2.schema.json": 1564,
                    "node-run-result-v2.schema.json": 785}
+FROZEN_V3_BYTES = {"node-profile-v3.schema.json": 1322, "node-ready-v3.schema.json": 1564,
+                   "node-run-result-v3.schema.json": 785}
 
 
 # ---------------------------------------------------------------------------
@@ -51,11 +59,11 @@ def test_s_packaged_schema_copy_is_byte_identical_to_frozen_contract(name, diges
     assert hashlib.sha256(data).hexdigest() == digest
 
 
-@pytest.mark.parametrize("name,size", sorted(FROZEN_V2_BYTES.items()))
-def test_s_v2_resources_have_the_frozen_byte_length_and_one_final_lf(name, size):
+@pytest.mark.parametrize("name,size", sorted({**FROZEN_V2_BYTES, **FROZEN_V3_BYTES}.items()))
+def test_s_v2_and_v3_resources_have_the_frozen_byte_length_and_one_final_lf(name, size):
     data = resources.files("keri.cli.common.schemas").joinpath(name).read_bytes()
     assert len(data) == size and data.endswith(b"}\n") and not data.endswith(b"\n\n")
-    assert json.loads(data)["$id"] == "urn:keri:kli:" + name[:-15] + ":2"
+    assert json.loads(data)["$id"] == "urn:keri:kli:" + name[:-15] + ":" + name[-13]
 
 
 def test_s_setup_lists_exactly_the_frozen_schemas_and_no_decoy():
@@ -97,14 +105,16 @@ FIXTURES = {
     "keri/cli/commands/vc/schema/w7-deep-fixture.spec.json": b'{"fixture":"deep"}\n',
     "keri/cli/commands/w7_probe/a/b/c/w7-arbitrary-fixture.spec.json": b'{"fixture":"arbitrary"}\n',
 }
-# W-104 (W-97 review note on lines 79-80): the node schema decoys moved from
-# -v2, now shipped, to the genuinely unshipped -v99; a run-result decoy joins
-# them, so every node schema stem has a negative packaging fixture.
+# W-104 (W-97 review note on lines 79-80) moved the node schema decoys from
+# -v2, then shipped, to -v99 and added a run-result decoy. W-119 (W1 section
+# N.6: "Move unshipped-version poison fixtures to v4") moves them to the next
+# unshipped version, -v4, so every node schema stem keeps a negative
+# packaging fixture next to the shipped -v3.
 DECOYS = {
     "keri/cli/common/schemas/unapproved-v2.schema.json": b'{"exclude":true}\n',
-    "keri/cli/common/schemas/node-profile-v99.schema.json": b'{"exclude":true}\n',
-    "keri/cli/common/schemas/node-ready-v99.schema.json": b'{"exclude":true}\n',
-    "keri/cli/common/schemas/node-run-result-v99.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-profile-v4.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-ready-v4.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-run-result-v4.schema.json": b'{"exclude":true}\n',
     "keri/cli/commands/node/w87-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/common/w7-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/w7-unrelated.json": b'{"exclude":true}\n',
@@ -399,10 +409,13 @@ _PROFILES = {
     "mailbox": ({"schema_version": "2", "kind": "keri.node.profile", "role": "mailbox",
                  "head_dir": "/srv/nodes/post", "name": "post", "base": "east", "alias": "box",
                  "http_port": 5641, "tcp_port": None}, "node-profile-v2.schema.json"),
+    "watcher": ({"schema_version": "3", "kind": "keri.node.profile", "role": "watcher",
+                 "head_dir": "/srv/nodes/watch", "name": "watch", "base": "east", "alias": "eye",
+                 "http_port": 5632, "tcp_port": None}, "node-profile-v3.schema.json"),
 }
 
 
-@pytest.mark.parametrize("role", ["witness", "mailbox"])
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
 @pytest.mark.parametrize("label", ["wheel", "rebuilt"])
 def test_i_installed_wheel_resolves_a_node_profile_from_its_own_schema(installs, label, role):
     venv = installs["venvs"][label]
@@ -424,11 +437,12 @@ def test_i_installed_wheel_resolves_a_node_profile_from_its_own_schema(installs,
             path = pathlib.Path(out[key]).resolve()
             assert path.is_relative_to(venv.resolve()) and not path.is_relative_to(ROOT.resolve()), out[key]
         assert _sha(pathlib.Path(out["schema"]).read_bytes()) == FROZEN_SCHEMA_SHA256[schema_name]
-        other = "mailbox" if role == "witness" else "witness"        # the other role refuses this profile
-        r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", _NODE_CHILD, other, "--node", str(prof)],
-                           capture_output=True, text=True, timeout=180, cwd=str(cwd),
-                           stdin=subprocess.DEVNULL, env=_cold_env(cwd))
-        assert r.returncode == 3 and json.loads(r.stdout) == {"error": ["INVALID_ARGUMENT", 2]}, r.stderr[-600:]
+        for other in sorted(set(_PROFILES) - {role}):                 # every other role refuses this profile
+            r = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", _NODE_CHILD, other, "--node", str(prof)],
+                               capture_output=True, text=True, timeout=180, cwd=str(cwd),
+                               stdin=subprocess.DEVNULL, env=_cold_env(cwd))
+            assert r.returncode == 3 and json.loads(r.stdout) == {"error": ["INVALID_ARGUMENT", 2]}, \
+                (other, r.stderr[-600:])
     finally:
         shutil.rmtree(pdir, ignore_errors=True)
 
@@ -444,7 +458,7 @@ _NODE_RUN_CHILD = ("import hashlib, json, sys\n"
                    "from keri.cli.common import catalog, node_options\n"
                    "spec = catalog.describe(('node', 'run'))\n"
                    "branches = {}\n"
-                   "for role in ('witness', 'mailbox'):\n"
+                   "for role in ('witness', 'mailbox', 'watcher'):\n"
                    "    schemas = node_options.packaged_schemas(spec, role)\n"
                    "    branches[role] = [schemas.ready.schema['$id'], schemas.stopped.schema['$id']]\n"
                    "files = {name: str(resources.files(node_options.SCHEMA_PACKAGE).joinpath(name))\n"
@@ -475,7 +489,8 @@ def test_i_installed_wheel_carries_node_run_and_its_verified_private_schemas(ins
     for name, path in out["files"].items():
         assert _sha(pathlib.Path(path).read_bytes()) == FROZEN_SCHEMA_SHA256[name], name
     assert out["branches"] == {"witness": ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-run-result:1"],
-                               "mailbox": ["urn:keri:kli:node-ready:2", "urn:keri:kli:node-run-result:2"]}
+                               "mailbox": ["urn:keri:kli:node-ready:2", "urn:keri:kli:node-run-result:2"],
+                               "watcher": ["urn:keri:kli:node-ready:3", "urn:keri:kli:node-run-result:3"]}
     described, _ = _cold_kli(venv, ["node", "run", "--describe", "--output", "json"], cwd)
     assert described["data"] == cat.describe(("node", "run"))
 
@@ -487,7 +502,10 @@ def test_b_artifact_carries_the_node_package_descriptor_and_both_node_schemas(ar
                 "keri/cli/common/schemas/node-run-result-v1.schema.json",
                 "keri/cli/common/schemas/node-profile-v2.schema.json",
                 "keri/cli/common/schemas/node-ready-v2.schema.json",
-                "keri/cli/common/schemas/node-run-result-v2.schema.json"):
+                "keri/cli/common/schemas/node-run-result-v2.schema.json",
+                "keri/cli/common/schemas/node-profile-v3.schema.json",
+                "keri/cli/common/schemas/node-ready-v3.schema.json",
+                "keri/cli/common/schemas/node-run-result-v3.schema.json"):
         assert got.get(rel) == _sha(SRC / rel), (artifact, rel)
 
 
@@ -508,7 +526,7 @@ _NODE_D_CHILD = ("import importlib, json, sys\n"
                  "for leaf in ('start', 'status', 'stop'):\n"
                  "    spec = catalog.describe(('node', leaf))\n"
                  "    if leaf == 'start':\n"
-                 "        for index, role in enumerate(('witness', 'mailbox')):\n"
+                 "        for index, role in enumerate(('witness', 'mailbox', 'watcher')):\n"
                  "            validator = node_options.result_validator(spec, role)\n"
                  "            assert validator.schema == spec['result_schema']['anyOf'][index]\n"
                  "    else:\n"
