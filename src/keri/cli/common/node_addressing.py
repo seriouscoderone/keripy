@@ -16,8 +16,18 @@ it. It reads no ambient environment, ``sys.argv``, HOME, configuration,
 store, lock or node path. With no profile selector it resolves entirely in
 memory. With ``--node`` (or ``KLI_NODE``) it reads exactly one explicitly
 named profile file, once and bounded, after checking every ancestor
-directory through directory descriptors, plus the packaged
-``node-profile-v1`` schema. It never follows ``head_dir`` anywhere.
+directory through directory descriptors, plus the packaged profile
+schema of the admitted role. It never follows ``head_dir`` anywhere.
+
+M1 section N (P7-M1-mailbox.md at keripy-wt-arch dda20f22) adds the
+keyword-only ``role``: ``"witness"`` (the default, unchanged: the
+``node-profile-v1`` schema and the witness defaults) or ``"mailbox"`` (the
+closed ``node-profile-v2`` schema, no defaults, TCP always disabled). The
+role and version of a selected profile are checked before any field is
+projected, so a v2 profile never selects mailbox for a witness request and
+a v1 profile is never overlaid into a mailbox address. Without a profile a
+mailbox address needs every field explicitly: ``--head-dir``, ``--name``,
+``--base`` (empty allowed), ``--alias``, ``--http`` and ``--no-tcp``.
 
 Failures are ``common.errors.KliError`` values with fixed public messages.
 They never carry a path, value, file content, validation text or chained
@@ -51,6 +61,18 @@ SCHEMA_PACKAGE = "keri.cli.common.schemas"
 SCHEMA_NAME = "node-profile-v1.schema.json"
 SCHEMA_URN = "urn:keri:kli:node-profile:1"
 SCHEMA_SHA256 = "bce5be600a30183feb525d7789fb63b87872b07419a39830d835454b63372f4e"
+
+# The role an address is resolved for selects the one profile schema that
+# may describe it: (schema_version, packaged name, $id, SHA-256). The v2
+# bytes are frozen by P7-M1-mailbox.md "Three versioned resources".
+ROLES = ("witness", "mailbox")
+PROFILE_SCHEMAS = MappingProxyType({
+    "witness": ("1", SCHEMA_NAME, SCHEMA_URN, SCHEMA_SHA256),
+    "mailbox": ("2", "node-profile-v2.schema.json", "urn:keri:kli:node-profile:2",
+                "9ccfd76ab0c1ffc686ecc817fafaa00739bf1d634d91112d005ab084a416c9f3"),
+})
+# A mailbox address without a profile must name every field explicitly.
+_MAILBOX_EXPLICIT = ("head_dir", "name", "base", "alias", "http_port", "tcp_port")
 
 # Exact long options. Values are the field each option sets.
 _VALUE_OPTIONS = MappingProxyType({
@@ -231,25 +253,27 @@ def _parse(argv):
 # Packaged schema (lazy; only when a profile is selected)
 # ---------------------------------------------------------------------------
 
-def _schema_validator():
-    """The packaged node-profile-v1 schema as a local Draft 2020-12
-    validator with internal references only. Missing, altered or invalid
-    packaging fails closed as INTERNAL_ERROR."""
+def _schema_validator(role="witness"):
+    """The packaged profile schema of ``role`` (node-profile-v1 for witness,
+    node-profile-v2 for mailbox) as a local Draft 2020-12 validator with
+    internal references only. Missing, altered or invalid packaging fails
+    closed as INTERNAL_ERROR."""
+    _, name, urn, digest = PROFILE_SCHEMAS[role]
     try:
         from importlib import resources
         from jsonschema import Draft202012Validator
         from referencing import Registry
-        data = resources.files(SCHEMA_PACKAGE).joinpath(SCHEMA_NAME).read_bytes()
+        data = resources.files(SCHEMA_PACKAGE).joinpath(name).read_bytes()
     except Exception:
         raise _Failure("INTERNAL_ERROR") from None
-    if hashlib.sha256(data).hexdigest() != SCHEMA_SHA256:
+    if hashlib.sha256(data).hexdigest() != digest:
         raise _Failure("INTERNAL_ERROR")
     try:
         schema = json.loads(data.decode("utf-8"))
         Draft202012Validator.check_schema(schema)
     except Exception:
         raise _Failure("INTERNAL_ERROR") from None
-    if not isinstance(schema, dict) or schema.get("$id") != SCHEMA_URN:
+    if not isinstance(schema, dict) or schema.get("$id") != urn:
         raise _Failure("INTERNAL_ERROR")
     # An empty registry with no retrieval: any non-internal reference fails.
     return Draft202012Validator(schema, registry=Registry())
@@ -412,15 +436,25 @@ def _decode_profile(data):
         raise _Failure("INVALID_ARGUMENT") from None
 
 
-def _validate_profile(document, validator):
-    """The closed node-profile-v1 object plus the rules JSON Schema cannot
-    state: native types, the full path rule (tilde, surrogates, traversal)
-    and distinct enabled ports."""
-    if not isinstance(document, dict) or not validator.is_valid(document):
+def _validate_profile(document, validator, role="witness"):
+    """The closed profile object of ``role`` plus the rules JSON Schema
+    cannot state: native types, the full path rule (tilde, surrogates,
+    traversal) and distinct enabled ports. The document's own role and
+    schema version are compared with the admitted role first, before any
+    other check and before a field is projected: a profile of the other
+    role or version is refused, never reinterpreted."""
+    version = PROFILE_SCHEMAS[role][0]
+    if (not isinstance(document, dict) or type(document.get("schema_version")) is not str
+            or type(document.get("role")) is not str or document["schema_version"] != version
+            or document["role"] != role):
+        raise _Failure("INVALID_ARGUMENT")
+    if not validator.is_valid(document):
         raise _Failure("INVALID_ARGUMENT")
     if not (_is_safe_path(document["head_dir"]) and _is_component(document["name"])
             and _is_base(document["base"]) and _is_component(document["alias"])):
         raise _Failure("INVALID_ARGUMENT")
+    if role == "mailbox" and document["tcp_port"] is not None:
+        raise _Failure("INVALID_ARGUMENT")                 # unreachable past the v2 schema; fail closed anyway
     _check_ports(document["http_port"], document["tcp_port"])
     return MappingProxyType({field: document[field] for field in FIELDS})
 
@@ -429,8 +463,11 @@ def _validate_profile(document, validator):
 # Resolution
 # ---------------------------------------------------------------------------
 
-def _resolve(argv, environ):
+def _resolve(argv, environ, role="witness"):
     given = _parse(argv)
+    mailbox = role == "mailbox"
+    if mailbox and given.get("tcp_port", None) is not None:
+        raise _Failure("INVALID_ARGUMENT")                 # a mailbox never listens on TCP
 
     if "profile" in given:
         selector = given["profile"]
@@ -443,12 +480,14 @@ def _resolve(argv, environ):
 
     profile = ABSENT
     if selector is not ABSENT:
-        validator = _schema_validator()
+        validator = _schema_validator(role)
         data = _read_profile(selector)
         try:
-            profile = _validate_profile(_decode_profile(data), validator)
+            profile = _validate_profile(_decode_profile(data), validator, role)
         finally:
             del data
+    elif mailbox and not all(field in given for field in _MAILBOX_EXPLICIT):
+        raise _Failure("INVALID_ARGUMENT")                 # no environment head and no defaults for a mailbox
 
     def pick(field, env_name=None):
         if field in given:
@@ -465,17 +504,25 @@ def _resolve(argv, environ):
     head_dir = pick("head_dir", _ENV_HEAD_DIR)
     if head_dir is ABSENT:
         raise _Failure("INVALID_ARGUMENT")
-    name = pick("name")
-    name = DEFAULT_NAME if name is ABSENT else name
-    base = pick("base")
-    base = DEFAULT_BASE if base is ABSENT else base
-    alias = pick("alias")
-    if alias is ABSENT:
-        raise _Failure("INPUT_REQUIRED")
-    http_port = pick("http_port")
-    http_port = DEFAULT_HTTP_PORT if http_port is ABSENT else http_port
-    tcp_port = pick("tcp_port")
-    tcp_port = DEFAULT_TCP_PORT if tcp_port is ABSENT else tcp_port
+    if mailbox:
+        # Every field comes from an explicit option or the matching v2
+        # profile (checked above); there is no default to fall back to.
+        name, base, alias = pick("name"), pick("base"), pick("alias")
+        http_port, tcp_port = pick("http_port"), pick("tcp_port")
+        if ABSENT in (name, base, alias, http_port, tcp_port) or tcp_port is not None:
+            raise _Failure("INVALID_ARGUMENT")
+    else:
+        name = pick("name")
+        name = DEFAULT_NAME if name is ABSENT else name
+        base = pick("base")
+        base = DEFAULT_BASE if base is ABSENT else base
+        alias = pick("alias")
+        if alias is ABSENT:
+            raise _Failure("INPUT_REQUIRED")
+        http_port = pick("http_port")
+        http_port = DEFAULT_HTTP_PORT if http_port is ABSENT else http_port
+        tcp_port = pick("tcp_port")
+        tcp_port = DEFAULT_TCP_PORT if tcp_port is ABSENT else tcp_port
 
     # The resolved tuple is validated again as a whole.
     if not (_is_safe_path(head_dir) and _is_component(name) and _is_base(base) and _is_component(alias)):
@@ -485,21 +532,24 @@ def _resolve(argv, environ):
                              "http_port": http_port, "tcp_port": tcp_port})
 
 
-def resolve_address(argv, *, environ):
-    """Resolve the six node address fields.
+def resolve_address(argv, *, environ, role="witness"):
+    """Resolve the six node address fields for one admitted role.
 
     Parameters:
         argv (tuple[str, ...]): the address options only, never ``sys.argv``.
         environ (Mapping[str, str]): an explicit mapping; only ``KLI_NODE``
             and ``KLI_HEAD_DIR`` are consulted, and only when not shadowed.
+        role (str): ``"witness"`` (default) or ``"mailbox"``; selects the
+            profile schema and whether defaults apply.
 
     Returns:
         MappingProxyType: a fresh read-only mapping with exactly
         ``head_dir, name, base, alias, http_port, tcp_port``.
 
     Raises:
-        TypeError: ``argv`` is not a tuple of str, or ``environ`` is not a
-            mapping with str values for the consulted names.
+        TypeError: ``argv`` is not a tuple of str, ``environ`` is not a
+            mapping with str values for the consulted names, or ``role`` is
+            not one of the two admitted roles.
         KliError: INVALID_ARGUMENT/usage/2, INPUT_FILE_NOT_FOUND/not-found/3,
             INVALID_PERMISSIONS/auth/4, INVALID_STATE/conflict/5,
             INPUT_REQUIRED/input-required/8 or INTERNAL_ERROR/internal/1.
@@ -511,10 +561,12 @@ def resolve_address(argv, *, environ):
     present = {key: environ[key] for key in (_ENV_PROFILE, _ENV_HEAD_DIR) if key in environ}
     if not all(type(value) is str for value in present.values()):
         raise TypeError("environ must be a mapping of str to str")
+    if type(role) is not str or role not in ROLES:
+        raise TypeError("role must be 'witness' or 'mailbox'")
 
     code = None
     try:
-        return _resolve(argv, present)
+        return _resolve(argv, present, role)
     except _Failure as failure:
         code = failure.code
     raise _error(code)

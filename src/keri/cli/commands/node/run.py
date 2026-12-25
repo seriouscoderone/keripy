@@ -2,15 +2,19 @@
 """
 keri.cli.commands.node.run module
 
-``kli node run``: the foreground witness adapter (ADR-011 C; W-80 packet at
-keripy-wt-arch 22ba121a). It is reached only through the entrypoint's node
-branch, which has already admitted every option, refused the controls the
-leaf does not take, required consent, made the startup budget from the
-original start and installed the flag-only SIGINT/SIGTERM observers.
+``kli node run``: the foreground node adapter (ADR-011 C; W-80 packet at
+keripy-wt-arch 22ba121a), for a witness or, since M1 section N
+(P7-M1-mailbox.md at keripy-wt-arch dda20f22), a mailbox. It is reached
+only through the entrypoint's node branch, which has already admitted every
+option, refused the controls the leaf does not take, required consent, made
+the startup budget from the original start and installed the flag-only
+SIGINT/SIGTERM observers.
 
-The adapter verifies the packaged ready and stopped schemas, resolves the
-address once, reads the passcode once, then imports the service and calls
-the frozen ``run_node`` seam with its exact keywords. It renders the
+The adapter verifies the packaged ready and stopped schemas (both
+alternatives of each, checking results against the admitted role's
+branch), resolves the address once for that role, reads the passcode
+once, then imports the service and calls the frozen ``run_node`` seam with
+its exact keywords. It renders the
 drained outcome as exactly one terminal record. Importing this module loads
 no service, store, scheduler or address parser.
 
@@ -45,7 +49,7 @@ def run_cli(parsed, *, flags, budget, renderer):
     invocation = node_options.bound(PATH, parsed)
     request = invocation.request
     spec = catalog.describe(PATH)
-    schemas = node_options.packaged_schemas(spec)          # fail closed before any input or effect
+    schemas = node_options.packaged_schemas(spec, request.role)   # fail closed before any input or effect
     if budget.cancel.requested:
         return renderer.error(node_options.interrupted())
     address = node_options.resolve_address(request)

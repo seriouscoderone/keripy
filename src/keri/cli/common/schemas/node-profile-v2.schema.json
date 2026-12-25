@@ -1,0 +1,70 @@
+{
+  "$defs": {
+    "component": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*(?![\\s\\S])",
+      "type": "string"
+    },
+    "port": {
+      "maximum": 65535,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "$id": "urn:keri:kli:node-profile:2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "alias": {
+      "$ref": "#/$defs/component"
+    },
+    "base": {
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "$ref": "#/$defs/component"
+        }
+      ]
+    },
+    "head_dir": {
+      "maxLength": 4096,
+      "minLength": 2,
+      "pattern": "^/[^\\u0000-\\u001f\\u007f\\u2028\\u2029]+(?![\\s\\S])",
+      "type": "string"
+    },
+    "http_port": {
+      "$ref": "#/$defs/port"
+    },
+    "kind": {
+      "const": "keri.node.profile"
+    },
+    "name": {
+      "$ref": "#/$defs/component"
+    },
+    "role": {
+      "const": "mailbox"
+    },
+    "schema_version": {
+      "const": "2"
+    },
+    "tcp_port": {
+      "type": "null"
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "role",
+    "head_dir",
+    "name",
+    "base",
+    "alias",
+    "http_port",
+    "tcp_port"
+  ],
+  "title": "Standalone mailbox node-profile v2",
+  "type": "object"
+}

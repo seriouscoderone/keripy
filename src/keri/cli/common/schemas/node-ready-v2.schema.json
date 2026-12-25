@@ -1,0 +1,76 @@
+{
+  "$defs": {
+    "port": {
+      "maximum": 65535,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "$id": "urn:keri:kli:node-ready:2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aid": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+      "type": "string"
+    },
+    "generation": {
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+      "type": "string"
+    },
+    "kind": {
+      "const": "keri.node.ready"
+    },
+    "oobis": {
+      "items": {
+        "maxLength": 1024,
+        "pattern": "^http://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])/oobi/[A-Za-z0-9_-]+/controller(?![\\s\\S])",
+        "type": "string"
+      },
+      "maxItems": 1,
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "pid": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ports": {
+      "additionalProperties": false,
+      "properties": {
+        "http": {
+          "$ref": "#/$defs/port"
+        },
+        "tcp": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "http",
+        "tcp"
+      ],
+      "type": "object"
+    },
+    "role": {
+      "const": "mailbox"
+    },
+    "schema_version": {
+      "const": "2"
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "role",
+    "pid",
+    "generation",
+    "aid",
+    "ports",
+    "oobis"
+  ],
+  "title": "Standalone mailbox node-ready v2",
+  "type": "object"
+}

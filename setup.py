@@ -57,6 +57,11 @@ setup(
             # W-87 (ADR-011 C): private node run operation-data schemas.
             'node-ready-v1.schema.json',
             'node-run-result-v1.schema.json',
+            # W-104 (M1 section N, P7-M1-mailbox.md at keripy-wt-arch dda20f22):
+            # the frozen v2 mailbox alternatives of the three node schemas.
+            'node-profile-v2.schema.json',
+            'node-ready-v2.schema.json',
+            'node-run-result-v2.schema.json',
         ],
         **{
             name: ['*.spec.json']
