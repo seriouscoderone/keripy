@@ -85,8 +85,9 @@ KINDS = ("ks", "db", "cf", "reg", "mbx")
 STORE_KINDS = ("ks", "db", "reg", "mbx")
 CLASSES = {"ks": Keeper, "db": Baser, "reg": Reger, "mbx": Mailboxer}
 SENTINEL = "zzJoinSentinelW79"
-PARENT_CATALOG_REVISION = "4910cb62a1bb7dce2eb62c75faf76ea3a98b28abd4456c34e6061e9302c4effb"  # M1 join: W-104 f28b36e4
-# reviewed digest (tests/cli/common/test_node_addressing.py), was the Wave D Join W-91 e9567bb2 digest 0b0e34a8
+PARENT_CATALOG_REVISION = "ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46"  # W1 join: W-119 0840c7db
+# reviewed digest (tests/cli/common/test_node_addressing.py), was the M1 join W-104 f28b36e4 digest 4910cb62,
+# and before it the Wave D Join W-91 e9567bb2 digest 0b0e34a8
 NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
 SRC = pathlib.Path(node_planning.__file__).resolve().parents[3]           # .../src
 

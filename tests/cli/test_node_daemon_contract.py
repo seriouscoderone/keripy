@@ -301,9 +301,17 @@ def test_d4_a_head_longer_than_sun_path_still_binds_by_the_relative_name(sandbox
     check_gone(fx, ready)
 
 
+# The detached duration starts at the first complete ready predicate, and the
+# child drains with OPERATION_TIMEOUT if it lapses before the parent's commit
+# (W-90/Q1c, node_runtime._Node.handoff). A one-second duration raced that
+# commit and failed most runs (W-118 evidence: 13 of 18); five seconds leaves
+# the commit a margin while the node still ends by itself.
+D4_DURATION = "5"
+
+
 def test_d4_a_duration_ends_the_detached_node_by_itself(sandbox, templates, nodes):
     fx = make(sandbox, templates)
-    ready = check_ready(start(fx, "--duration", "1", "--ready-file", "ready.json"), fx)
+    ready = check_ready(start(fx, "--duration", D4_DURATION, "--ready-file", "ready.json"), fx)
     with open(os.path.join(run_dir(fx), "ready.json"), "rb") as f:
         assert json.loads(f.read()) == ready                     # the private ready file is the committed object
     check_gone(fx, ready)                                        # exits, invalidates the ready file, releases

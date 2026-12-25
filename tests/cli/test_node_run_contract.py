@@ -180,14 +180,16 @@ def _validators():
     for kind, stem, embedded in (("ready", "node-ready", spec["item_schema"]),
                                  ("stopped", "node-run-result", spec["result_schema"])):
         packaged = []
-        for version in ("1", "2"):
+        for version in ("1", "2", "3"):
             with open(os.path.join(SCHEMA_DIR, f"{stem}-v{version}.schema.json"), "rb") as f:
                 packaged.append(json.loads(f.read()))
             Draft202012Validator.check_schema(packaged[-1])
-        # M1 (W-97 N, W-104/Q1 erratum): the descriptor embeds exactly the two packaged files under anyOf
+        # M1 (W-97 N, W-104/Q1 erratum) and W1 (W-119, #4928 erratum): the descriptor embeds exactly the
+        # three packaged files, in version order, under anyOf
         assert embedded == {"anyOf": packaged}, kind
         out[kind] = Draft202012Validator(packaged[0], registry=Registry())     # witness output stays v1
         out[kind + "-v2"] = Draft202012Validator(packaged[1], registry=Registry())
+        out[kind + "-v3"] = Draft202012Validator(packaged[2], registry=Registry())
     return out
 
 

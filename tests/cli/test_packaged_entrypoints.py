@@ -158,6 +158,12 @@ M1_MODULES = ("keri/app/mailboxing.py", "keri/app/indirecting.py", "keri/app/sto
               "keri/cli/common/schemas/node-profile-v2.schema.json",
               "keri/cli/common/schemas/node-ready-v2.schema.json",
               "keri/cli/common/schemas/node-run-result-v2.schema.json")
+# W1 join (W-120): the watcher library, driver and v3 schemas ship the same way
+W1_MODULES = ("keri/app/watching.py", "keri/app/watchserving.py", "keri/app/watchevidence.py",
+              "keri/app/watchclient.py", "keri/cli/services/node_watcher.py",
+              "keri/cli/common/schemas/node-profile-v3.schema.json",
+              "keri/cli/common/schemas/node-ready-v3.schema.json",
+              "keri/cli/common/schemas/node-run-result-v3.schema.json")
 
 
 def _installed_python(built, code):
@@ -167,20 +173,24 @@ def _installed_python(built, code):
                           env=_pkg._cold_env(built["home"]))
 
 
-def test_f7_wheel_sdist_and_install_carry_the_m1_modules_byte_for_byte(built):
-    local = {rel: (ROOT / "src" / rel).read_bytes() for rel in M1_MODULES}
+@pytest.mark.parametrize("modules", [M1_MODULES, W1_MODULES], ids=["m1", "w1"])
+def test_f7_wheel_sdist_and_install_carry_the_service_modules_byte_for_byte(built, modules):
+    local = {rel: (ROOT / "src" / rel).read_bytes() for rel in modules}
     with zipfile.ZipFile(built["wheel"]) as z:
-        assert {rel: z.read(rel) for rel in M1_MODULES} == local
+        assert {rel: z.read(rel) for rel in modules} == local
     with zipfile.ZipFile(built["wheel_from_sdist"]) as z:
-        assert {rel: z.read(rel) for rel in M1_MODULES} == local
+        assert {rel: z.read(rel) for rel in modules} == local
     with tarfile.open(built["sdist"]) as t:
         members = {m.name.split("/", 1)[1]: m for m in t.getmembers() if m.isfile()}
-        assert {rel: t.extractfile(members["src/" + rel]).read() for rel in M1_MODULES} == local
+        assert {rel: t.extractfile(members["src/" + rel]).read() for rel in modules} == local
     site = pathlib.Path(_pkg._site_packages(built["venv"]))
-    assert {rel: (site / rel).read_bytes() for rel in M1_MODULES} == local
+    assert {rel: (site / rel).read_bytes() for rel in modules} == local
 
 
-def test_f7_the_installed_catalog_has_four_node_leaves_and_two_roles(built):
+def test_f7_the_installed_catalog_has_four_node_leaves_and_three_roles(built):
+    """W1 join (W-120): the installed catalog offers the watcher role beside
+    witness and mailbox, with the ready-v3 schema appended after v1 and v2,
+    and no new node leaf."""
     r = _installed_kli(built, ["capabilities", "--output", "json"])
     assert r.returncode == 0 and r.stderr == "", r.stderr[-400:]
     paths = sorted(" ".join(d["path"]) for d in json.loads(r.stdout)["data"]["commands"])
@@ -189,15 +199,31 @@ def test_f7_the_installed_catalog_has_four_node_leaves_and_two_roles(built):
         r = _installed_kli(built, ["schema", "node", leaf, "--output", "json"])
         assert r.returncode == 0, r.stderr[-400:]
         d = json.loads(r.stdout)["data"]
-        assert d["input_schema"]["properties"]["role"] == {"type": "string", "enum": ["witness", "mailbox"],
+        assert d["input_schema"]["properties"]["role"] == {"type": "string",
+                                                           "enum": ["witness", "mailbox", "watcher"],
                                                            "default": "witness"}
         ready = d["item_schema"] if leaf == "run" else d["result_schema"]
-        assert [b["$id"] for b in ready["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2"]
+        assert [b["$id"] for b in ready["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
+                                                      "urn:keri:kli:node-ready:3"]
     r = _installed_kli(built, ["node", "run", "--role", "watcher", "--head-dir", "/virtual/m1", "--name", "a",
                                "--base", "", "--alias", "b", "--http", "5999", "--no-tcp", "--expected-aid", "BAAA",
                                "--yes", "--output", "json"])
     env = json.loads(r.stdout)
-    assert r.returncode == 2 and env["error"]["code"] == "UNSUPPORTED_CAPABILITY"   # still-gated negative role
+    # the role is enabled: with no passcode source it stops at the passcode requirement, before any store
+    assert r.returncode == 8 and env["error"]["code"] == "INPUT_REQUIRED", env["error"]
+    assert not os.path.exists("/virtual/m1")
+
+
+def test_f7_the_installed_watcher_library_imports_with_the_cli_poisoned(built):
+    code = ("import sys\n"
+            "for m in ('keri.cli', 'keri.cli.common', 'keri.cli.commands', 'keri.cli.services'):\n"
+            "    sys.modules[m] = None\n"
+            "from keri.app import watching, watchserving, watchevidence, watchclient\n"
+            "assert callable(watching.setupWatcher) and callable(watchserving.provisionWatcher)\n"
+            "assert callable(watchclient.setWatch) and callable(watching.Adjudicator.adjudicateRound)\n"
+            "print(sorted(m for m in sys.modules if m.startswith('keri.cli') and sys.modules[m] is not None))\n")
+    r = _installed_python(built, code)
+    assert r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr[-600:])
 
 
 def test_f7_the_installed_mailbox_library_imports_with_the_cli_poisoned(built):
@@ -214,7 +240,9 @@ def test_f7_the_installed_mailbox_library_imports_with_the_cli_poisoned(built):
 def test_f7_installed_discovery_never_imports_a_node_service(built):
     code = ("import sys, json\n"
             "for m in ('keri.cli.services.node_mailbox', 'keri.cli.services.node_runtime',\n"
-            "          'keri.cli.services.node_witness', 'keri.app.mailboxing'):\n"
+            "          'keri.cli.services.node_witness', 'keri.cli.services.node_watcher', 'keri.app.mailboxing',\n"
+            "          'keri.app.watching', 'keri.app.watchserving', 'keri.app.watchevidence',\n"
+            "          'keri.app.watchclient'):\n"
             "    sys.modules[m] = None\n"
             "from keri.cli.common import catalog\n"
             "caps = catalog.capabilities()\n"
