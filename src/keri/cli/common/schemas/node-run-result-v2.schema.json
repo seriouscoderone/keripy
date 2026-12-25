@@ -1,0 +1,39 @@
+{
+  "$id": "urn:keri:kli:node-run-result:2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aid": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+      "type": "string"
+    },
+    "generation": {
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+      "type": "string"
+    },
+    "kind": {
+      "const": "keri.node.stopped"
+    },
+    "reason": {
+      "const": "duration-expired"
+    },
+    "role": {
+      "const": "mailbox"
+    },
+    "schema_version": {
+      "const": "2"
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "role",
+    "generation",
+    "aid",
+    "reason"
+  ],
+  "title": "Standalone mailbox node-run-result v2",
+  "type": "object"
+}

@@ -6,6 +6,11 @@ packaged node-profile-v1 schema.
 
 T1 addressing/privacy, T5 schema and CLI boundary, T6 no coordination.
 
+W-104 (M1 section N, P7-M1-mailbox.md at keripy-wt-arch dda20f22): the
+keyword-only ``role``; M tests cover the mailbox address (v2 profile, no
+defaults, no TCP, role and version checked before projection) and that the
+witness resolution is unchanged.
+
 Profile fixtures live under a canonical private parent outside world-writable
 temp ancestors (the macOS per-user temporary directory, or XDG_RUNTIME_DIR),
 because the parser refuses profiles below group/other-writable directories
@@ -28,6 +33,7 @@ import tempfile
 import threading
 from collections.abc import Mapping
 from importlib import resources
+from types import MappingProxyType
 
 import pytest
 
@@ -48,12 +54,22 @@ R = na.resolve_address
 VALID = {"schema_version": "1", "kind": "keri.node.profile", "role": "witness",
          "head_dir": "/srv/nodes/east", "name": "witness", "base": "", "alias": "east",
          "http_port": 5631, "tcp_port": None}
+# The F0 v2 profile template (P7-M1-mailbox.md "Frozen fixtures").
+VALID2 = {"schema_version": "2", "kind": "keri.node.profile", "role": "mailbox",
+          "head_dir": "/srv/nodes/post", "name": "post", "base": "east", "alias": "box",
+          "http_port": 5631, "tcp_port": None}
+MBX = ("--head-dir", "/virtual/post", "--name", "post", "--base", "", "--alias", "box", "--http", "5641",
+       "--no-tcp")
 
-# W-91 (ADR-011 D, #4222): the catalog digest with the four upgraded node
-# descriptors (run, start, status, stop). The W-87 revision with `node run`
-# alone was b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f and
+# W-104 (M1 section N): the catalog digest after the run and start
+# descriptors took the two-role enum, the updated summaries and the embedded
+# {"anyOf": [v1, v2]} operation-data schemas (W-104/Q1 erratum; the packet's
+# oneOf form gave ead74768241ab4762b8a1026a6fdba23910b49a8085a05a1ccbd1c975f0aaeab).
+# The W-91 revision with the four witness-only node descriptors was
+# 0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b, the W-87
+# revision with `node run` alone b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f and
 # the b2 parent revision 1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888.
-PARENT_CATALOG_REVISION = "0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b"
+PARENT_CATALOG_REVISION = "4910cb62a1bb7dce2eb62c75faf76ea3a98b28abd4456c34e6061e9302c4effb"
 NODE_RUN = ["node", "run"]
 NODE_LEAVES = [["node", "run"], ["node", "start"], ["node", "status"], ["node", "stop"]]
 PUBLIC_SCHEMA_URNS = {
@@ -130,9 +146,10 @@ def profile(pdir, doc=None, fname="node.json", mode=0o600, **changes):
     return write(os.path.join(pdir, fname), data, mode)
 
 
-def fail(argv, environ=None):
+def fail(argv, environ=None, role=None):
+    kwargs = {} if role is None else {"role": role}
     with pytest.raises(KliError) as info:
-        R(tuple(argv), environ={} if environ is None else environ)
+        R(tuple(argv), environ={} if environ is None else environ, **kwargs)
     err = info.value
     assert err.__cause__ is None and err.__context__ is None and err.__suppress_context__ is False
     return err
@@ -874,9 +891,17 @@ try:
     code = main(sys.argv[1:])
 except SystemExit as e:
     code = e.code
-sys.stderr.write("\nW74-HITS " + json.dumps(hits) + " MODULE " + str("keri.cli.common.node_addressing" in sys.modules) + "\n")
+import keri
+tree = os.path.dirname(os.path.dirname(keri.__file__))
+sys.stderr.write("\nW74-HITS " + json.dumps(hits) + " MODULE " + str("keri.cli.common.node_addressing" in sys.modules)
+                 + " TREE " + tree + "\n")
 sys.exit(code if isinstance(code, int) else 0)
 """
+
+
+# W-104: the subprocesses import the tree under test (this checkout's src),
+# never whatever an isolated interpreter would find on its own path.
+_TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(na.__file__)))))
 
 
 def _stable(stdout):
@@ -911,16 +936,16 @@ def test_t5_help_and_discovery_never_load_a_poisoned_selector(pdir, tmp_path, ar
 
     def run(env_extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_") and k != "PYTHONPATH"}
-        env.update({"NO_COLOR": "1", "W74_POISON_ROOT": poison, **env_extra})
-        r = subprocess.run([sys.executable, "-I", "-c", _POISON_CHILD, *argv], capture_output=True, text=True,
-                           timeout=180, stdin=subprocess.DEVNULL, env=env, cwd=str(tmp_path))
+        env.update({"NO_COLOR": "1", "W74_POISON_ROOT": poison, "PYTHONPATH": _TREE, **env_extra})
+        r = subprocess.run([sys.executable, "-P", "-s", "-c", _POISON_CHILD, *argv], capture_output=True,
+                           text=True, timeout=180, stdin=subprocess.DEVNULL, env=env, cwd=str(tmp_path))
         body, _, tail = r.stderr.rpartition("\nW74-HITS ")
         return r.returncode, _stable(r.stdout), body, tail.strip()
 
     clean = run({})
     poisoned = run({"KLI_NODE": fifo, "KLI_HEAD_DIR": poison})
     assert poisoned[:3] == clean[:3]
-    assert poisoned[3] == clean[3] == "[] MODULE False"
+    assert poisoned[3] == clean[3] == "[] MODULE False TREE " + _TREE
 
 
 def test_t5_execution_flags_do_not_retarget_an_existing_command(pdir, tmp_path):
@@ -928,10 +953,177 @@ def test_t5_execution_flags_do_not_retarget_an_existing_command(pdir, tmp_path):
     poison = os.path.join(pdir, "poison-root")
     os.mkdir(poison, 0o700)
     env = {k: v for k, v in os.environ.items() if not k.startswith("KLI_") and k != "PYTHONPATH"}
-    env.update({"NO_COLOR": "1", "W74_POISON_ROOT": pdir})
-    r = subprocess.run([sys.executable, "-I", "-c", _POISON_CHILD, "status", "--node", prof, "--head-dir", poison,
-                        "--output", "json"], capture_output=True, text=True, timeout=180,
+    env.update({"NO_COLOR": "1", "W74_POISON_ROOT": pdir, "PYTHONPATH": _TREE})
+    r = subprocess.run([sys.executable, "-P", "-s", "-c", _POISON_CHILD, "status", "--node", prof, "--head-dir",
+                        poison, "--output", "json"], capture_output=True, text=True, timeout=180,
                        stdin=subprocess.DEVNULL, env=env, cwd=str(tmp_path))
     assert r.returncode == 2
     assert json.loads(r.stdout)["error"]["category"] == "usage"
-    assert r.stderr.rpartition("\nW74-HITS ")[2].strip() == "[] MODULE False"
+    assert r.stderr.rpartition("\nW74-HITS ")[2].strip() == "[] MODULE False TREE " + _TREE
+
+
+# ---------------------------------------------------------------------------
+# M · W-104 (M1 section N): the mailbox role
+# ---------------------------------------------------------------------------
+
+def test_m_witness_is_the_default_role_and_its_resolution_is_unchanged(pdir):
+    for argv in (BASE, BASE + ("--no-tcp",), ("--node", profile(pdir))):
+        assert R(argv, environ={}) == R(argv, environ={}, role="witness")
+    assert dict(R(BASE, environ={})) == {"head_dir": "/virtual/east", "name": "witness", "base": "",
+                                         "alias": "east", "http_port": 5631, "tcp_port": 5632}
+    assert na.PROFILE_SCHEMAS["witness"] == ("1", na.SCHEMA_NAME, na.SCHEMA_URN, na.SCHEMA_SHA256)
+
+
+@pytest.mark.parametrize("role", ["", "Mailbox", "watcher", None, 1, b"mailbox"])
+def test_m_role_must_be_one_of_the_two_admitted_roles(role):
+    with pytest.raises(TypeError):
+        R(BASE, environ={}, role=role)
+
+
+def test_m_explicit_mailbox_address_resolves_in_memory_with_tcp_null(monkeypatch):
+    with denied_filesystem(monkeypatch) as tripped:
+        got, err = _outcome_role(MBX, {"KLI_HEAD_DIR": "/virtual/other"}, "mailbox")
+    assert os.fstat is _REAL_FSTAT
+    assert tripped == [] and err is None, (tripped, type(err))
+    assert type(got) is MappingProxyType and tuple(got) == na.FIELDS
+    assert dict(got) == {"head_dir": "/virtual/post", "name": "post", "base": "", "alias": "box",
+                         "http_port": 5641, "tcp_port": None}
+
+
+def _outcome_role(argv, environ, role):
+    try:
+        return R(argv, environ=environ, role=role), None
+    except BaseException as err:                          # noqa: BLE001 - examined after the guard is lifted
+        return None, err
+
+
+@pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
+def test_m_without_a_profile_every_field_is_explicit_and_no_default_or_environment_stands_in(missing):
+    argv = list(MBX)
+    i = argv.index(missing)
+    del argv[i:i + (1 if missing == "--no-tcp" else 2)]
+    usage(fail(argv, {"KLI_HEAD_DIR": "/virtual/post"}, role="mailbox"))
+    # the same tokens still resolve for a witness, through its defaults (unchanged)
+    if missing not in ("--head-dir", "--alias"):
+        assert R(tuple(argv), environ={}, role="witness")
+
+
+@pytest.mark.parametrize("tcp", [("--tcp", "5642"), ("--tcp=5642",)])
+def test_m_explicit_tcp_is_refused_for_a_mailbox(pdir, tcp):
+    argv = tuple(a for a in MBX if a != "--no-tcp") + tcp
+    usage(fail(argv, role="mailbox"))
+    usage(fail(("--node", profile(pdir, VALID2)) + tcp, role="mailbox"))
+
+
+def test_m_matching_v2_profile_resolves_with_explicit_overrides_winning_and_tcp_null(pdir):
+    prof = profile(pdir, VALID2)
+    assert dict(R(("--node", prof), environ={}, role="mailbox")) == {k: VALID2[k] for k in na.FIELDS}
+    over = R(("--node", prof, "--head-dir", "/virtual/x", "--name", "n2", "--base", "", "--alias", "a2",
+              "--http", "7001", "--no-tcp"), environ={"KLI_HEAD_DIR": "/virtual/env"}, role="mailbox")
+    assert dict(over) == {"head_dir": "/virtual/x", "name": "n2", "base": "", "alias": "a2", "http_port": 7001,
+                          "tcp_port": None}
+    # explicit head over KLI_HEAD_DIR over the profile head; --node over KLI_NODE
+    env_head = R(("--node", prof), environ={"KLI_HEAD_DIR": "/virtual/env"}, role="mailbox")
+    assert env_head["head_dir"] == "/virtual/env" and env_head["tcp_port"] is None
+    other = profile(pdir, VALID2, fname="other.json", alias="other")
+    assert R((), environ={"KLI_NODE": prof}, role="mailbox")["alias"] == "box"
+    assert R(("--node", other), environ={"KLI_NODE": prof}, role="mailbox")["alias"] == "other"
+
+
+@pytest.mark.parametrize("doc,role", [
+    (VALID2, "witness"),                                         # a v2 profile cannot silently select mailbox
+    ({**VALID2, "schema_version": "1"}, "witness"), ({**VALID2, "role": "witness"}, "witness"),
+    (VALID, "mailbox"),                                          # a v1 profile is never overlaid into a mailbox
+    ({**VALID, "schema_version": "2"}, "mailbox"), ({**VALID, "role": "mailbox"}, "mailbox"),
+    ({**VALID2, "role": "witness", "schema_version": "1"}, "mailbox"),
+    ({**VALID2, "tcp_port": 5632}, "mailbox"), ({**VALID2, "schema_version": 2}, "mailbox"),
+    ({**VALID2, "role": ["mailbox"]}, "mailbox"), ({**VALID2, "extra": 1}, "mailbox"),
+    ({k: v for k, v in VALID2.items() if k != "tcp_port"}, "mailbox"), ({**VALID2, "http_port": 5631.0}, "mailbox"),
+    ({**VALID2, "http_port": True}, "mailbox"), ({**VALID2, "base": "a/b"}, "mailbox"),
+    ({**VALID2, "head_dir": "/srv/../x"}, "mailbox"), ({**VALID2, "kind": "keri.node.ready"}, "mailbox")])
+def test_m_role_and_version_are_checked_before_any_field_is_projected(pdir, doc, role):
+    prof = write(os.path.join(pdir, "node.json"), json.dumps(doc))
+    full = ("--node", prof) + tuple(a for a in MBX[:-1]) + (("--no-tcp",) if role == "mailbox" else ())
+    usage(fail(("--node", prof), role=role))
+    usage(fail(full, role=role))                     # even fully overridden, the wrong profile is refused
+
+
+def test_m_role_check_precedes_projection(pdir, monkeypatch):
+    prof = profile(pdir, VALID)
+    seen = []
+    real = na._validate_profile
+
+    def spy(document, validator, role="witness"):
+        seen.append((document["schema_version"], document["role"], role, validator.schema["$id"]))
+        return real(document, validator, role)
+    monkeypatch.setattr(na, "_validate_profile", spy)
+    usage(fail(("--node", prof) + MBX[:-1], role="mailbox"))
+    assert seen == [("1", "witness", "mailbox", "urn:keri:kli:node-profile:2")]
+
+
+def test_m_mailbox_profile_uses_the_one_bounded_reader(pdir, monkeypatch):
+    prof = profile(pdir, VALID2)
+    reads = []
+    real = os.read
+
+    def read(fd, n):
+        reads.append(n)
+        return real(fd, n)
+    monkeypatch.setattr(os, "read", read)
+    before = open_fds()
+    got = R(("--node", prof), environ={}, role="mailbox")
+    monkeypatch.setattr(os, "read", real)
+    assert reads == [na.PROFILE_READ_BOUND] and open_fds() == before
+    assert type(got) is MappingProxyType and got["tcp_port"] is None
+    big = json.dumps(VALID2).encode()
+    over = write(os.path.join(pdir, "big.json"), big[:-1] + b" " * (na.PROFILE_LIMIT + 1 - len(big)) + b"}")
+    usage(fail(("--node", over), role="mailbox"))
+
+
+def test_m_packaged_v2_profile_schema_is_the_frozen_bytes_and_private():
+    _, name, urn, digest = na.PROFILE_SCHEMAS["mailbox"]
+    data = resources.files(na.SCHEMA_PACKAGE).joinpath(name).read_bytes()
+    assert (name, urn) == ("node-profile-v2.schema.json", "urn:keri:kli:node-profile:2")
+    assert (len(data), hashlib.sha256(data).hexdigest()) == \
+        (1322, "9ccfd76ab0c1ffc686ecc817fafaa00739bf1d634d91112d005ab084a416c9f3") == (len(data), digest)
+    doc = json.loads(data)
+    jsonschema.Draft202012Validator.check_schema(doc)
+    validator = na._schema_validator("mailbox")
+    assert validator.is_valid(VALID2) and not validator.is_valid(VALID)
+    assert not validator.is_valid({**VALID2, "tcp_port": 5632})
+    assert urn not in catalog.SCHEMA_URNS and dict(catalog.SCHEMA_URNS) == PUBLIC_SCHEMA_URNS
+
+
+@pytest.mark.parametrize("damage", ["missing", "altered", "not-json", "wrong-id"])
+def test_m_missing_or_corrupt_v2_profile_schema_fails_closed_as_internal(pdir, monkeypatch, damage):
+    prof = profile(pdir, VALID2)
+    name = na.PROFILE_SCHEMAS["mailbox"][1]
+    real_files = importlib.resources.files
+    good = real_files(na.SCHEMA_PACKAGE).joinpath(name).read_bytes()
+    data = {"missing": None, "altered": good.replace(b"65535", b"65534"), "not-json": b"{",
+            "wrong-id": good.replace(b"node-profile:2", b"node-profile:1")}[damage]
+
+    class Fake:
+        def joinpath(self, joined):
+            assert joined == name                       # only the mailbox schema is consulted
+            return self
+
+        def read_bytes(self):
+            if data is None:
+                raise FileNotFoundError(errno.ENOENT, "absent")
+            return data
+
+    monkeypatch.setattr(importlib.resources, "files", lambda package: Fake())
+    expect(fail(("--node", prof), role="mailbox"), "INTERNAL_ERROR", Category.INTERNAL, 1)
+
+
+def test_m_mailbox_failures_never_echo_input(pdir):
+    secret_dir = os.path.join(pdir, SECRET)
+    os.mkdir(secret_dir, 0o700)
+    cases = [MBX[:-1], MBX + ("--tcp", SECRET), ("--node", profile(secret_dir, VALID, fname="v1.json")),
+             ("--node", write(os.path.join(secret_dir, "p.json"), json.dumps({**VALID2, "alias": SECRET + "!"})))]
+    for argv in cases:
+        err = fail(argv, {"KLI_NODE": "/" + SECRET}, role="mailbox")
+        text = json.dumps(err.to_error_object()) + str(err) + repr(err) + repr(err.args)
+        assert SECRET not in text, argv
+        assert err.message in na._MESSAGES.values()

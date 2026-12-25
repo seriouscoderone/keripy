@@ -42,6 +42,20 @@ dispatch: the budget's origin and deadline come from the parent's begin
 frame, the ready report goes only to the parent, the private secret pipe is
 the sole passcode source and is closed right after the resolver reads it,
 and a parent cancel marks the fresh token without inventing a signal.
+
+M1 section N (P7-M1-mailbox.md at keripy-wt-arch dda20f22) admits a second
+role on run and start. ``witness`` stays the default and keeps every v1
+shape. ``mailbox`` must be asked for with ``--role mailbox``, never takes
+``--tcp``, and needs one explicit passcode file or descriptor in addition
+to ``--expected-aid`` and ``--yes``. Each operation-data schema is now a
+pair of packaged alternatives (v1 witness, v2 mailbox) embedded in the
+descriptors as ``{"anyOf": [v1, v2]}`` (W-104/Q1 erratum to the packet's
+``oneOf``, authorized in board #4841: jsonschema 4.26.0 cannot validate a v1
+instance against the oneOf wrapper; the two branches stay exclusive through
+their required, distinct ``schema_version`` and ``role`` consts); the
+adapters verify both and check
+every result against the one that matches the admitted role. Status and
+stop stay role-free.
 """
 import contextvars
 import hashlib
@@ -68,11 +82,12 @@ STOP_PATH = ("node", "stop")
 SERVICE_PATHS = (RUN_PATH, START_PATH)            # the run inputs: address, role, AID, consent, timings
 CONTROL_PATHS = (STATUS_PATH, STOP_PATH)          # an explicit --head-dir only
 DEFAULT_ROLE = "witness"
-ROLES = frozenset({"witness"})
-# W-80 C: standalone requests the packet refuses (watching.py, mailbox polling,
-# Registrar and Credentialer are client or library operations).
-UNSUPPORTED_ROLES = frozenset({"watcher", "observer", "mailbox", "backer", "registrar", "registry", "oobi",
-                               "query"})
+# M1 N: the two admitted roles, in the order of the packaged alternatives.
+BRANCH_ROLES = ("witness", "mailbox")
+ROLES = frozenset(BRANCH_ROLES)
+# W-80 C: standalone requests the packet refuses (watching.py and Registrar
+# and Credentialer are client or library operations). M1 removed mailbox.
+UNSUPPORTED_ROLES = frozenset({"watcher", "observer", "backer", "registrar", "registry", "oobi", "query"})
 DEFAULT_STARTUP_TIMEOUT = 30.0
 
 # Runtime controls the entrypoint strips (common/runtime.py) that each node leaf accepts.
@@ -92,13 +107,20 @@ _SECONDS = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _BASENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 SCHEMA_PACKAGE = __package__ + ".schemas"
-# Byte-identical copies of keripy-wt-arch 22ba121a docs/decisions/contracts/.
-# They are operation data for this leaf only, never public catalog URNs.
+# Each kind is a pair of alternatives in BRANCH_ROLES order: the v1 witness
+# copy of keripy-wt-arch 22ba121a docs/decisions/contracts/ and the v2
+# mailbox document frozen by P7-M1-mailbox.md "Three versioned resources"
+# (dda20f22). They are operation data for these leaves only, never public
+# catalog URNs.
 SCHEMAS = MappingProxyType({
-    "ready": ("node-ready-v1.schema.json", "urn:keri:kli:node-ready:1",
-              "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267"),
-    "stopped": ("node-run-result-v1.schema.json", "urn:keri:kli:node-run-result:1",
-                "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
+    "ready": (("node-ready-v1.schema.json", "urn:keri:kli:node-ready:1",
+               "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267"),
+              ("node-ready-v2.schema.json", "urn:keri:kli:node-ready:2",
+               "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032")),
+    "stopped": (("node-run-result-v1.schema.json", "urn:keri:kli:node-run-result:1",
+                 "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
+                ("node-run-result-v2.schema.json", "urn:keri:kli:node-run-result:2",
+                 "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b")),
 })
 
 _REFUSED_TEXT = MappingProxyType({path: f"this control is not accepted by kli node {path[1]}"
@@ -139,6 +161,14 @@ def confirmation_required(path=RUN_PATH):
 
 def _internal():
     return errors.internal_error()
+
+
+def passcode_required(path=RUN_PATH):
+    """A mailbox run or start named no explicit passcode source."""
+    return KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
+                    f"kli node {path[1]} --role mailbox needs the keystore passcode from one explicit source",
+                    argument="--passcode-file",
+                    suggested_action="re-run with --passcode-file PATH or --passcode-fd N")
 
 
 def interrupted():
@@ -333,6 +363,8 @@ def admit(prepared, flags, environ):
     # syntax of every option, and the published requirement (--expected-aid),
     # as INVALID_ARGUMENT/2 naming the canonical flag (the W-67 intake rule)
     catalog.validate_input(spec, parsed)
+    if role == "mailbox" and "tcp" in parsed:
+        raise _invalid("--tcp")                              # a mailbox never listens on TCP
 
     startup = DEFAULT_STARTUP_TIMEOUT
     if "startup_timeout" in parsed:
@@ -348,6 +380,8 @@ def admit(prepared, flags, environ):
         raise _invalid("--lock-timeout")
     if parsed.get("yes") is not True:
         raise confirmation_required(path)
+    if role == "mailbox" and not any(flag in flags.secret_flags for flag in ("passcode-file", "passcode-fd")):
+        raise passcode_required(path)
 
     params = _parameters(spec)
     address = []
@@ -607,7 +641,7 @@ def bound(path, parsed):
 
 @dataclass(frozen=True)
 class Schemas:
-    ready: object       # Draft 2020-12 validators over the packaged documents
+    ready: object       # Draft 2020-12 validators over the admitted role's packaged documents
     stopped: object
 
 
@@ -627,25 +661,51 @@ def _schema_document(name, urn, digest):
     return doc
 
 
-def packaged_schemas(spec):
-    """Verify both packaged resources by digest, require the descriptor's
-    embedded item and result schemas to equal them, and return validators
-    whose only references are the documents' own $defs."""
+def _alternatives(kind):
+    """Both packaged documents of one kind, each verified by digest and $id,
+    in BRANCH_ROLES order."""
+    return tuple(_schema_document(*entry) for entry in SCHEMAS[kind])
+
+
+def embedded(kind):
+    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2]}``."""
+    return {"anyOf": list(_alternatives(kind))}
+
+
+def _branch(kind, embedded_schema, role):
+    """Require a descriptor's embedded schema to be exactly the two packaged
+    alternatives (no duplicate, swapped, extra or substituted branch) and
+    return a validator for the branch of the admitted role. Each branch
+    resolves its own $defs under its own $id in an offline registry holding
+    only these two documents; nothing is retrieved or registered globally."""
     from jsonschema import Draft202012Validator
     from jsonschema.exceptions import SchemaError
     from referencing import Registry
-    ready = _schema_document(*SCHEMAS["ready"])
-    stopped = _schema_document(*SCHEMAS["stopped"])
-    if spec.get("item_schema") != ready or spec.get("result_schema") != stopped:
+    from referencing.jsonschema import DRAFT202012
+    if role not in BRANCH_ROLES:
+        raise _internal()
+    documents = _alternatives(kind)
+    if (not isinstance(embedded_schema, dict) or list(embedded_schema) != ["anyOf"]
+            or embedded_schema["anyOf"] != list(documents)):
         raise _internal()
     try:
-        Draft202012Validator.check_schema(ready)
-        Draft202012Validator.check_schema(stopped)
+        for document in documents:
+            Draft202012Validator.check_schema(document)
+        Draft202012Validator.check_schema(embedded_schema)
     except SchemaError:
         raise _internal() from None
-    empty = Registry()
-    return Schemas(ready=Draft202012Validator(ready, registry=empty),
-                   stopped=Draft202012Validator(stopped, registry=empty))
+    registry = Registry().with_resources([(document["$id"], DRAFT202012.create_resource(document))
+                                          for document in documents])
+    return Draft202012Validator(documents[BRANCH_ROLES.index(role)], registry=registry)
+
+
+def packaged_schemas(spec, role=DEFAULT_ROLE):
+    """Verify all four packaged resources by digest, require the
+    descriptor's embedded item and result schemas to be exactly their
+    ``anyOf`` pairs, and return the validators of the admitted role's
+    branches."""
+    return Schemas(ready=_branch("ready", spec.get("item_schema"), role),
+                   stopped=_branch("stopped", spec.get("result_schema"), role))
 
 
 # D2: the closed inline result shapes of status and stop. The sidecars carry
@@ -674,17 +734,22 @@ CONTROL_RESULTS = MappingProxyType({
 })
 
 
-def result_validator(spec):
+def result_validator(spec, role=None):
     """The validator for a D leaf's success data, failing closed before any
-    input or effect: start's result is the packaged ready-v1 document
-    (verified by digest); status and stop carry their closed inline shapes."""
+    input or effect: start's result is the ``anyOf`` pair of packaged ready
+    documents (verified by digest), checked against the admitted role's
+    branch; status and stop carry their closed inline shapes and no role."""
     from jsonschema import Draft202012Validator
     from jsonschema.exceptions import SchemaError
     from referencing import Registry
     path = tuple(spec.get("path", ()))
     if path == START_PATH:
-        expected = _schema_document(*SCHEMAS["ready"])
-    elif path in CONTROL_RESULTS:
+        if spec.get("item_schema") is not None:
+            raise _internal()
+        return _branch("ready", spec.get("result_schema"), DEFAULT_ROLE if role is None else role)
+    if role is not None:
+        raise _internal()                                  # status and stop are role-free
+    if path in CONTROL_RESULTS:
         expected = CONTROL_RESULTS[path]
     else:
         raise _internal()
@@ -702,11 +767,12 @@ def result_validator(spec):
 # ---------------------------------------------------------------------------
 
 def resolve_address(request):
-    """The unchanged Step (b) parser over the address tokens only, then one
-    NodeAddress. The profile, if selected, is read exactly once here."""
+    """The Step (b) parser over the address tokens only, for the admitted
+    role, then one NodeAddress. The profile, if selected, is read exactly
+    once here."""
     from ..services.node_planning import NodeAddress
     from .node_addressing import resolve_address as _resolve
-    fields = _resolve(request.address_tokens, environ=dict(request.selector_env))
+    fields = _resolve(request.address_tokens, environ=dict(request.selector_env), role=request.role)
     try:
         return NodeAddress(**dict(fields))
     except (TypeError, ValueError):
@@ -817,6 +883,32 @@ def controller_oobi(http_port, aid):
     return f"http://127.0.0.1:{http_port}/oobi/{aid}/controller"
 
 
+def same(value, expected):
+    """Equality with exact native JSON types at every level: a bool never
+    equals an int, a float never equals an int, a tuple is not a list.
+    (Draft 2020-12 counts 41.0 as an integer; this does not.)"""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return set(value) == set(expected) and all(same(value[key], expected[key]) for key in expected)
+    if isinstance(expected, list):
+        return len(value) == len(expected) and all(same(a, b) for a, b in zip(value, expected))
+    return value == expected
+
+
+def _ports(address):
+    return {"http": address.http_port, "tcp": address.tcp_port}
+
+
+def _identity(data, request, address):
+    """The fields every ready report of this invocation must carry exactly:
+    the admitted role, the expected AID, the address's HTTP port, its TCP
+    port (null for a mailbox) and the single controller OOBI."""
+    return (same(data["role"], request.role) and same(data["aid"], request.expected_aid)
+            and type(data["pid"]) is int and same(data["ports"], _ports(address))
+            and same(data["oobis"], [controller_oobi(address.http_port, request.expected_aid)]))
+
+
 def _human_ready(data):
     tcp = data["ports"]["tcp"]
     return (f"{data['role']} ready: aid {data['aid']} http {data['ports']['http']} "
@@ -849,10 +941,7 @@ class ReadySink:
         data = _plain(ready)
         if not isinstance(data, dict) or not self._validator.is_valid(data):
             raise _internal()
-        address, request = self._address, self._request
-        if (data["role"] != request.role or data["aid"] != request.expected_aid or data["pid"] != self._pid
-                or data["ports"] != {"http": address.http_port, "tcp": address.tcp_port}
-                or data["oobis"] != [controller_oobi(address.http_port, data["aid"])]):
+        if not _identity(data, self._request, self._address) or not same(data["pid"], self._pid):
             raise _internal()
         if self._forward is not None:
             self._forward(_plain(data))       # a fresh plain copy; raises on any send failure
@@ -879,8 +968,13 @@ def render_outcome(renderer, outcome, *, sink, validator, request, public_flags,
     if error is not None:
         return renderer.error(error)
     ready = sink.published
-    if (ready is None or not validator.is_valid(data) or data["role"] != request.role
-            or data["aid"] != request.expected_aid or data["generation"] != ready["generation"]):
+    try:
+        data = _plain(data)
+    except KliError:
+        return renderer.error(_internal())
+    if (ready is None or not isinstance(data, dict) or not validator.is_valid(data)
+            or not same(data["role"], request.role) or not same(data["aid"], request.expected_aid)
+            or not same(data["generation"], ready["generation"])):
         return renderer.error(_internal())
     if not renderer.mode.machine:
         for warning in warnings:
@@ -915,15 +1009,13 @@ def started_check(request, address):
     """start's success data is the committed child's ready report for exactly
     this request and address, from a process other than this one."""
     def check(data):
-        return (data["role"] == request.role and data["aid"] == request.expected_aid and data["pid"] != os.getpid()
-                and data["ports"] == {"http": address.http_port, "tcp": address.tcp_port}
-                and data["oobis"] == [controller_oobi(address.http_port, data["aid"])])
+        return _identity(data, request, address) and data["pid"] != os.getpid()
     return check
 
 
 def stopped_check(request):
     """stop's success data names exactly the targeted generation."""
-    return lambda data: data["generation"] == request.generation
+    return lambda data: same(data["generation"], request.generation)
 
 
 _HUMAN = MappingProxyType({START_PATH: _human_started, STATUS_PATH: _human_status, STOP_PATH: _human_stopped})
