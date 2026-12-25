@@ -375,11 +375,11 @@ def test_signature_is_the_frozen_seam():
     sig = inspect.signature(nc.probe_existing)
     params = list(sig.parameters.values())
     assert [p.name for p in params] == ["address", "authorized", "budget", "select_root", "preflight",
-                                        "lock_timeout_s"]
+                                        "lock_timeout_s", "role"]
     assert params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in params[1:])
     assert all(p.default is inspect.Parameter.empty for p in params[:5])
-    assert params[5].default is None
+    assert params[5].default is None and params[6].default == "witness"
 
 
 @pytest.mark.parametrize("authorized", [False, None, 1, "yes", "true", [True]])
@@ -434,15 +434,16 @@ def test_plan_is_recomputed_once_and_handed_to_preflight(box, monkeypatch):
     seen = []
     real = nc._plan
 
-    def counting(address):
-        seen.append(address)
-        return real(address)
+    def counting(address, *, role):
+        seen.append((address, role))
+        return real(address, role=role)
 
     monkeypatch.setattr(nc, "_plan", counting)
     address = box.address()
     outcome, rec = probe(box, address=address)
     assert outcome.value is not None
-    assert seen == [address]
+    # computed once at admission, then recomputed for the requested role just before preflight and lease
+    assert seen == [(address, "witness"), (address, "witness")]
     assert type(rec.plan) is np_.NodePlan and rec.plan == np_.plan(address)
 
 
@@ -1805,3 +1806,90 @@ def test_lock_root_walk_error_at_a_checkpoint(box, monkeypatch, err, expect):
 def ident_fd(fd):
     st = os.fstat(fd)
     return st.st_dev, st.st_ino
+
+
+# ---------------------------------------------------------------------------
+# W-105 (P7-M1 S.2): the requested role selects and pins the plan
+# ---------------------------------------------------------------------------
+
+def test_run_session_takes_role_keyword_only_after_identity():
+    params = list(inspect.signature(nc.run_session).parameters.values())
+    assert [p.name for p in params][-2:] == ["identity", "role"]
+    assert params[-1].kind is inspect.Parameter.KEYWORD_ONLY and params[-1].default == "witness"
+
+
+@pytest.mark.parametrize("role", ["watcher", "Mailbox", "", None, 1, b"mailbox"])
+def test_an_unknown_role_is_invalid_input_before_any_callback_or_io(box, role):
+    called = []
+    with spying() as events:
+        outcome = nc.probe_existing(box.address(tcp_port=None), authorized=True, budget=budget(),
+                                    select_root=lambda: called.append("root"),
+                                    preflight=lambda *a, **k: called.append("pre"), role=role)
+    assert failure(outcome) == ("invalid_input", "INVALID_ARGUMENT")
+    assert called == [] and events == []
+
+
+def test_a_mailbox_with_tcp_is_invalid_input_before_any_callback_or_io(box):
+    called = []
+    with spying() as events:
+        outcome = nc.probe_existing(box.address(), authorized=True, budget=budget(),
+                                    select_root=lambda: called.append("root"),
+                                    preflight=lambda *a, **k: called.append("pre"), role="mailbox")
+    assert failure(outcome) == ("invalid_input", "INVALID_ARGUMENT")
+    assert called == [] and events == []
+
+
+def test_a_mailbox_probe_hands_the_four_kind_plan_and_leases_four_claims(box):
+    address = box.address(tcp_port=None)
+    held = []
+
+    def look(rec):
+        held.append(sorted(n for n in os.listdir(box.root) if n.endswith(".lock")))
+
+    rec = Rec({"open:mbx": look})
+    with spying() as events:
+        outcome = nc.probe_existing(address, authorized=True, budget=budget(), select_root=lambda: box.root,
+                                    preflight=rec.preflight, role="mailbox")
+    assert outcome.value == {"checked": True}
+    assert outside(events, box.base) == []
+    mplan = np_.plan(address, role="mailbox")
+    assert rec.plan == mplan and rec.plan.role == "mailbox" and rec.opens == ["ks", "db", "cf", "mbx"]
+    assert held == [sorted(c.identity + ".lock" for c in mplan.claims)]
+    witness_reg = next(c for c in np_.plan(address).claims if c.kind == "reg")
+    assert not os.path.exists(os.path.join(box.root, witness_reg.identity + ".lock"))
+    assert_unwound(box, address)
+
+
+@pytest.mark.parametrize("forge", ["other-role", "other-plan"])
+def test_a_plan_differing_from_the_requested_role_is_internal_before_preflight_and_lease(box, monkeypatch, forge):
+    real = nc._plan
+    calls = []
+
+    def forged(address, *, role):
+        calls.append(role)
+        if forge == "other-role":
+            return real(address, role="witness")          # a witness plan for a mailbox request
+        if len(calls) == 1:
+            return real(address, role=role)
+        return real(np_.NodeAddress(head_dir=address.head_dir, name="other", base="", alias="east",
+                                    http_port=5631, tcp_port=None), role=role)
+
+    monkeypatch.setattr(nc, "_plan", forged)
+    rec = Rec()
+    outcome = nc.probe_existing(box.address(tcp_port=None), authorized=True, budget=budget(),
+                                select_root=lambda: box.root, preflight=rec.preflight, role="mailbox")
+    assert failure(outcome) == ("internal", "INTERNAL_ERROR")
+    assert rec.calls == [] and not os.path.exists(box.root)
+
+
+def test_m1_role_fits_refuses_only_a_named_role_the_address_cannot_serve():
+    from keri.cli.services.node_planning import NodeAddress
+    tcp = NodeAddress(head_dir="/virtual/w105", name="post", base="east", alias="box", http_port=5631,
+                      tcp_port=5632)
+    http = NodeAddress(head_dir="/virtual/w105", name="post", base="east", alias="box", http_port=5631,
+                       tcp_port=None)
+    assert nc.role_fits(tcp, "mailbox") is False
+    assert nc.role_fits(http, "mailbox") is True and nc.role_fits(tcp, "witness") is True
+    assert nc.role_fits(http, "witness") is True
+    # not this check's business: other types are left to the session's own validation
+    assert nc.role_fits("not an address", "mailbox") is True and nc.role_fits(tcp, 5) is True

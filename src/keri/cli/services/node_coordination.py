@@ -8,7 +8,8 @@ one deadline for checking an existing, already provisioned node graph.
 probe_existing validates its inputs and the caller's consent, recomputes the
 node plan once, then owns everything with an effect: the frozen installation
 lock root, the pinned R and R/run directories, R/run/node.lock at rank zero,
-one installation Lease over the plan's five WRITE claims at rank one, the
+one installation Lease over the plan's WRITE claims (five for a witness,
+four for a mailbox) at rank one, the
 bounded R/run/node.json PID/generation record (starting, then draining, then
 removal), the cleanup stack of closers registered by the caller's preflight
 inspection, and the single terminal ServiceOutcome.
@@ -39,6 +40,7 @@ import time
 from ...kering import (ExactTargetChangedError, ExactTargetError, ExactTargetMissingError,
                        ExactTargetUnsafeError, ExactTargetVersionError)
 from .locking import Lease, LeaseBusy, LeaseCancelled, LeaseUnsafe
+from .node_planning import NodeAddress, NodePlan
 from .node_planning import plan as _plan
 from .types import ExecutionBudget, Observation, ServiceFailure, ServiceOutcome
 
@@ -311,7 +313,8 @@ def _read_meta(run_fd):
 class _Run:
     """State of one invocation. Built after validation and consent, used once."""
 
-    def __init__(self, nplan, budget, select_root, lock_timeout_s, pairs=_PAIRS, identity=None):
+    def __init__(self, nplan, budget, select_root, lock_timeout_s, pairs=_PAIRS, identity=None, role="witness"):
+        self.role = role              # the independently requested role (W-97 P7-M1 S.2)
         self.pairs = pairs
         self.identity = identity      # (start_time, boot_id): the detached child publishes PID v2
         self.plan = nplan
@@ -376,6 +379,7 @@ class _Run:
     # -- the whole admission, in order ---------------------------------------
 
     def body(self, preflight, guard=None):
+        self.pin_plan()
         self.check()
         self.root = self.choose_root()
         self.check()
@@ -406,6 +410,16 @@ class _Run:
             self.checkpoint()
         self.check()
         self.checkpoint()
+
+    def pin_plan(self):
+        """Before preflight and the lease: the complete plan, recomputed, is
+        exactly the one for the independently requested role."""
+        try:
+            fresh = _plan(self.plan.address, role=self.role)
+        except (TypeError, ValueError):
+            raise _Stop(_INTERNAL) from None
+        if type(self.plan) is not NodePlan or self.plan.role != self.role or fresh != self.plan:
+            raise _Stop(_INTERNAL)
 
     # -- installation lock root ----------------------------------------------
 
@@ -832,25 +846,40 @@ class _Run:
         return _refused((stop.kind, stop.code), local, cleanup, self.network)
 
 
-def probe_existing(address, *, authorized, budget, select_root, preflight, lock_timeout_s=None):
+def role_fits(address, role):
+    """False only when a NodeAddress cannot serve a role it names (a mailbox
+    with TCP, W-97 P7-M1 S.1): the caller refuses invalid_input before any
+    consent, secret or I/O. Anything else is left to the session's own
+    validation. Pure: no I/O."""
+    if type(address) is not NodeAddress or type(role) is not str:
+        return True
+    try:
+        _plan(address, role=role)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def probe_existing(address, *, authorized, budget, select_root, preflight, lock_timeout_s=None, role="witness"):
     """Check one existing node graph under its node lock and installation
     lease, then release everything. Returns a ServiceOutcome whose value is
     exactly {"checked": True} on success, otherwise a fixed failure pair.
-    Nothing is invoked and no I/O happens before validation and consent."""
-    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s)
+    Nothing is invoked and no I/O happens before validation and consent.
+    role selects the planned kinds from the closed table (witness default)."""
+    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s, role)
     if isinstance(nplan, ServiceOutcome):
         return nplan
-    return _Run(nplan, budget, select_root, lock_timeout_s).execute(preflight)
+    return _Run(nplan, budget, select_root, lock_timeout_s, role=role).execute(preflight)
 
 
-def _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s):
-    """The plan, or the refusal ServiceOutcome: nothing is invoked and no I/O
-    happens before validation and consent."""
+def _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s, role):
+    """The plan for role, or the refusal ServiceOutcome: nothing is invoked
+    and no I/O happens before validation and consent."""
     if (type(budget) is not ExecutionBudget or not callable(select_root) or not callable(preflight)
             or not _valid_timeout(lock_timeout_s)):
         return _refused(_INVALID_INPUT)
     try:
-        nplan = _plan(address)
+        nplan = _plan(address, role=role)
     except (TypeError, ValueError):
         return _refused(_INVALID_INPUT)
     if authorized is not True:
@@ -863,7 +892,7 @@ def _admissible(address, authorized, budget, select_root, preflight, lock_timeou
 
 
 def run_session(address, *, authorized, budget, select_root, preflight, work, guard=None, lock_timeout_s=None,
-                identity=None):
+                identity=None, role="witness"):
     """Admit one existing node graph exactly as probe_existing does, then call
     work(session) under the same locks, claims and generation. work returns the
     success value (a mapping, or None) or raises through session.refuse. The
@@ -872,17 +901,19 @@ def run_session(address, *, authorized, budget, select_root, preflight, work, gu
     result. guard(session), when given, runs under every lock after the
     starting record and before the first store opens. Returns the single
     terminal ServiceOutcome. identity, given only by the detached child
-    (Wave D), is its frozen (start_time, boot_id): the record is then PID v2."""
+    (Wave D), is its frozen (start_time, boot_id): the record is then PID v2.
+    role selects the planned kinds (W-97 P7-M1 S.2); the plan is pinned to it
+    again before preflight and the lease."""
     if not callable(work) or not (guard is None or callable(guard)):
         return _refused(_INVALID_INPUT)
     if identity is not None and not (type(identity) is tuple and len(identity) == 2
                                      and all(_token(t) for t in identity)):
         return _refused(_INVALID_INPUT)
-    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s)
+    nplan = _admissible(address, authorized, budget, select_root, preflight, lock_timeout_s, role)
     if isinstance(nplan, ServiceOutcome):
         return nplan
     return _Run(nplan, budget, select_root, lock_timeout_s, pairs=_RUN_PAIRS,
-                identity=identity).execute(preflight, work, guard)
+                identity=identity, role=role).execute(preflight, work, guard)
 
 
 # ---------------------------------------------------------------------------
