@@ -802,6 +802,7 @@ def test_start_refuses_before_any_process_or_secret_read(sandbox, templates, mon
     monkeypatch.setattr(subprocess, "Popen", poisoned)
     cases = [
         (dict(role="watcher"), ("invalid_input", "UNSUPPORTED_CAPABILITY")),
+        (dict(role="mailbox"), ("invalid_input", "INVALID_ARGUMENT")),           # this address has TCP
         (dict(role="bogus"), ("invalid_input", "INVALID_ARGUMENT")),
         (dict(expected_aid="not an aid"), ("invalid_input", "INVALID_ARGUMENT")),
         (dict(ready_name="node.log"), ("invalid_input", "INVALID_ARGUMENT")),
@@ -992,3 +993,100 @@ def test_a_foreground_run_still_publishes_v1_and_binds_no_control_socket_or_log(
                                                                               "generation", "state"}
     assert seen["entries"] == ["node.json", "node.lock"]
     assert entries(fx) == ["node.lock"]
+
+
+# ---------------------------------------------------------------- W-105 (P7-M1 S.6): the mailbox role
+
+
+def test_a_mailbox_start_commits_a_verified_ready_v2_then_status_and_stop(sandbox, monkeypatch, detached):
+    from tests.cli.services.test_node_mailbox import provision
+    fx = provision(sandbox)
+    fx.tcp = None
+    argv = node_daemon._run_argv(fx.address, "mailbox", fx.aid, None, None, None, 30)
+    assert argv[argv.index("--role") + 1] == "mailbox" and "--no-tcp" in argv and "--tcp" not in argv
+    once = Once()
+    out = start(fx, sandbox, monkeypatch, passcode=once, role="mailbox")
+    assert failure(out) is None, out
+    ready = json.loads(json.dumps({k: (dict(v) if k == "ports" else list(v) if k == "oobis" else v)
+                                   for k, v in out.value.items()}))
+    gen = ready["generation"]
+    proc = child(out)
+    assert ready == {"schema_version": "2", "kind": "keri.node.ready", "role": "mailbox", "pid": proc.pid,
+                     "generation": gen, "aid": fx.aid, "ports": {"http": fx.http, "tcp": None},
+                     "oobis": [f"http://127.0.0.1:{fx.http}/oobi/{fx.aid}/controller"]}
+    assert once.calls == 1 and proc.poll() is None
+    assert status(fx).value == {"schema_version": "1", "kind": "keri.node.status", "state": "ready",
+                                "pid": proc.pid, "generation": gen}
+    res = stop(fx, gen)
+    assert failure(res) is None, res
+    assert proc.wait(timeout=20) == 130
+    assert entries(fx) == ["node.lock", "node.log"] and status(fx).value["state"] == "absent"
+    assert bindable(fx.http)
+    assert not os.path.exists(os.path.join(fx.head, "keri", "reg"))
+
+
+def _starter(role, address, aid, pid=4242):
+    st = node_daemon._Start(address, role, aid, budget(), quiet)
+    st.proc = type("P", (), {"pid": pid})()
+    return st
+
+
+def _ready(kind_, address, who, pid=4242, **over):
+    port = address.http_port
+    ready = {"schema_version": "2" if kind_ == "mailbox" else "1", "kind": "keri.node.ready", "role": kind_,
+             "pid": pid, "generation": "0123456789abcdef0123456789abcdef", "aid": who,
+             "ports": {"http": port, "tcp": address.tcp_port},
+             "oobis": [f"http://127.0.0.1:{port}/oobi/{who}/controller"]}
+    ready.update(over)
+    return ready
+
+
+SHAPES = {
+    "extra key": dict(extra=1),
+    "missing kind": dict(kind=None),
+    "wrong kind": dict(kind="keri.node.stopped"),
+    "v1 for mailbox": dict(schema_version="1"),
+    "int version": dict(schema_version=2),
+    "witness role": dict(role="witness"),
+    "other aid": dict(aid="BOther"),
+    "other pid": dict(pid=1),
+    "bool pid": dict(pid=True),
+    "upper generation": dict(generation="0123456789ABCDEF0123456789ABCDEF"),
+    "tcp port": dict(ports={"http": 5631, "tcp": 5632}),
+    "bool port": dict(ports={"http": True, "tcp": None}),
+    "two oobis": dict(oobis=["http://127.0.0.1:5631/oobi/BAid/controller"] * 2),
+    "oobi host": dict(oobis=["http://localhost:5631/oobi/BAid/controller"]),
+    "oobi aid": dict(oobis=["http://127.0.0.1:5631/oobi/BOther/controller"]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SHAPES))
+def test_verify_refuses_any_ready_that_is_not_the_exact_closed_shape_before_any_io(case, monkeypatch):
+    from keri.cli.services.node_planning import NodeAddress
+    address = NodeAddress(head_dir="/virtual/w105", name="post", base="east", alias="box", http_port=5631,
+                          tcp_port=None)
+    ready = _ready("mailbox", address, "BAid", **SHAPES[case])
+    if SHAPES[case].get("kind", 0) is None:
+        del ready["kind"]
+    monkeypatch.setattr(node_coordination, "inspect_run", lambda *a: (_ for _ in ()).throw(AssertionError("io")))
+    with pytest.raises(node_control.ControlError) as info:
+        _starter("mailbox", address, "BAid").verify(ready)
+    assert info.value.pair == ("invalid_state", "INVALID_STATE")
+
+
+def test_verify_accepts_the_exact_witness_v1_shape_up_to_the_live_checks(monkeypatch):
+    from keri.cli.services.node_planning import NodeAddress
+    address = NodeAddress(head_dir="/virtual/w105", name="wit", base="", alias="wit", http_port=5631,
+                          tcp_port=5632)
+    seen = []
+
+    def inspect(head):
+        seen.append(head)
+        raise node_coordination.RunRefused(("missing_resource", "KEYSTORE_NOT_FOUND"))
+    monkeypatch.setattr(node_coordination, "inspect_run", inspect)
+    with pytest.raises(node_coordination.RunRefused):
+        _starter("witness", address, "BAid").verify(_ready("witness", address, "BAid"))
+    assert seen == ["/virtual/w105"]
+    for bad in (dict(schema_version="2"), dict(ports={"http": 5631, "tcp": None})):
+        with pytest.raises(node_control.ControlError):
+            _starter("witness", address, "BAid").verify(_ready("witness", address, "BAid", **bad))

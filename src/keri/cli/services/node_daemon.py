@@ -63,6 +63,7 @@ _INTERRUPTED = ("interrupted", "INTERRUPTED")
 _INTERNAL = ("internal", "INTERNAL_ERROR")
 
 _DETACHED = []               # started children: never collected (and never waited) in this process
+_READY_KEYS = frozenset({"schema_version", "kind", "role", "pid", "generation", "aid", "ports", "oobis"})
 
 
 def _observation(local="unchanged", network="not-started", cleanup="complete", aid=None):
@@ -116,7 +117,8 @@ def start_node(address, *, role, expected_aid, authorized, budget, lock_timeout_
     pair = node_runtime.screen(role, expected_aid, duration_s, ready_name)
     if pair is None and (type(address) is not NodeAddress or type(budget) is not ExecutionBudget
                          or not callable(observe) or not (passcode is None or callable(passcode))
-                         or not node_coordination._valid_timeout(lock_timeout_s)):
+                         or not node_coordination._valid_timeout(lock_timeout_s)
+                         or not node_runtime.compatible(address, role)):
         pair = _INVALID
     if pair is not None:
         return _refused(pair)
@@ -237,17 +239,36 @@ class _Start:
         return ServiceOutcome(value=ready, failure=None,
                               observation=_observation("changed", "started", "complete", aid=self.expected_aid))
 
+    def shape(self, ready):
+        """The closed ready shape for the requested role, independent of any
+        renderer validation (W-97 P7-M1 S.6): exact keys, native types,
+        schema version, kind, PID, role, AID, ports and the one controller URL."""
+        from .node_runtime import _RESULT_VERSION   # the request's role was screened before launch
+        addr, aid = self.address, self.expected_aid
+        ports = ready.get("ports")
+        oobis = ready.get("oobis")
+        http = None if not hasattr(ports, "get") else ports.get("http")
+        return (set(ready) == _READY_KEYS
+                and type(ready["schema_version"]) is str and ready["schema_version"] == _RESULT_VERSION.get(self.role)
+                and ready["kind"] == "keri.node.ready" and ready["role"] == self.role
+                and type(ready["pid"]) is int and ready["pid"] == self.proc.pid
+                and node_control._hex32(ready["generation"])
+                and type(ready["aid"]) is str and ready["aid"] == aid
+                and hasattr(ports, "keys") and set(ports.keys()) == {"http", "tcp"}
+                and type(http) is int and http == addr.http_port
+                and (ports["tcp"] is None if addr.tcp_port is None
+                     else type(ports["tcp"]) is int and ports["tcp"] == addr.tcp_port)
+                and isinstance(oobis, (list, tuple)) and len(oobis) == 1
+                and oobis[0] == f"http://127.0.0.1:{addr.http_port}/oobi/{aid}/controller")
+
     def verify(self, ready):
         """The exact ready object from the same child, matching PID v2
         metadata and OS identity, and a live control answer from the same
         generation. Returns the generation."""
         addr = self.address
-        generation = ready.get("generation")
-        if (not node_control._hex32(generation) or type(ready.get("pid")) is not int
-                or ready["pid"] != self.proc.pid or ready.get("role") != self.role
-                or ready.get("aid") != self.expected_aid
-                or ready.get("ports") != {"http": addr.http_port, "tcp": addr.tcp_port}):
+        if not hasattr(ready, "keys") or not self.shape(ready):
             raise ControlError(_STATE)
+        generation = ready["generation"]
         view = node_coordination.inspect_run(addr.head_dir)
         try:
             record = _v2(view)

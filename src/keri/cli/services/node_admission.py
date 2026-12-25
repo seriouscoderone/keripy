@@ -23,7 +23,7 @@ unexpected errors propagate unchanged for the coordinator's internal handling.
 
 The continuous node (ADR-011 Wave C, P6-ADR011-step-c-and-daemon.md at
 22ba121a, "Continuous admission and setup") uses four further inspection
-methods, only after all five members were admitted: check_profile validates
+methods, only after every member of the role was admitted: check_profile validates
 the provisioned profile while every store is still readonly; config_view
 reads the held CF descriptor once into an empty-configuration view;
 close_probes closes the four readonly probes; open_writable opens fresh
@@ -39,6 +39,7 @@ import stat
 import lmdb
 
 from ... import kering
+from ...app import mailboxing
 from ...app.configing import Configer
 from ...app.keeping import Keeper
 from ...app.storing import Mailboxer
@@ -369,7 +370,7 @@ def _distinct(snap):
         if key in seen and seen[key] != path:
             return False
         seen[key] = path
-    return True                                  # the five targets are distinct paths, hence distinct objects
+    return True                                  # the role's targets are distinct paths, hence distinct objects
 
 
 # ---------------------------------------------------------------- closers
@@ -416,7 +417,7 @@ class _Inspection:
         self._next = 0
         self._baser = None
         self._finished = False
-        self._admitted = False       # all five members admitted, no refusal
+        self._admitted = False       # every member of the role admitted, no refusal
         self._probes = {}            # kind: (readonly store, its registered closer)
         self._cf = None              # (descriptor, entry identity) of the checked CF file
         self._cf_read = False
@@ -486,6 +487,33 @@ class _Inspection:
         self._continuous()
         ks, db = self._probes["ks"][0], self._probes["db"][0]
         if not self._profile(ks, db, expected_aid, alias):
+            self._stop(_STATE)
+
+    def check_binding(self, role, expected_aid):
+        """While every store is still readonly and under both locks (W-97
+        P7-M1 S.3-4): a witness store must carry no m1policy. reservation; a
+        mailbox root must be completely provisioned for exactly this head,
+        name, base, alias and expected AID, every grant must verify against
+        accepted evidence and the deny control must read for the binding.
+        Refuses invalid_state otherwise. Returns None."""
+        self._continuous()
+        db = self._probes["db"][0]
+        ok = False
+        try:
+            if role == "witness":
+                mailboxing.assertWitnessEligible(db)
+                ok = True
+            elif role == "mailbox" and "mbx" in self._probes:
+                b = mailboxing.checkMailboxProvisioned(db=db, mbx=self._probes["mbx"][0])
+                if (b.aid == expected_aid and b.root == self._head and b.name == self._leaves["name"]
+                        and b.base == self._base and b.alias == self._leaves["alias"]):
+                    for grant in b.grants:
+                        mailboxing.checkGrant(db, b.aid, grant)
+                    mailboxing.readMailboxDeny(binding=b)
+                    ok = True
+        except mailboxing.MailboxPolicyError:
+            ok = False
+        if not ok:
             self._stop(_STATE)
 
     @staticmethod

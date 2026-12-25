@@ -7,11 +7,12 @@ at 22ba121a, "Frozen C seam and registry", "Continuous admission and setup"
 and "R9, clocks and wire").
 
 run_node validates its inputs without effects, then runs one private
-coordinator session (node_coordination.run_session): one node.lock, the five
-ordered installation claims and one generation from the starting record
+coordinator session (node_coordination.run_session): one node.lock, the
+role's ordered installation claims (five for a witness, four for a mailbox) and one generation from the starting record
 through drain. Under those locks it refuses a colliding ready destination
 before any store opens, checks the readonly profile, reads the checked empty
-configuration once, closes every readonly probe, reopens the four stores
+configuration once, checks the role's binding (W-97 P7-M1 S.3-4), closes every
+readonly probe, reopens the role's stores
 writable under H1, and hands them to the role driver. It then drives one
 real-time HIO Doist with explicit enter, recur and exit, publishes the ready
 observation once the driver's predicate holds, runs until the duration ends,
@@ -49,7 +50,7 @@ from types import MappingProxyType
 
 from hio.base import doing
 
-from . import node_admission, node_control, node_coordination, node_witness
+from . import node_admission, node_control, node_coordination, node_mailbox, node_witness
 from .types import Observation, ServiceFailure, ServiceOutcome
 
 TOCK = 0.03125                       # directing.py:620-625 cadence
@@ -57,7 +58,9 @@ _CHECK_EVERY = 1.0                   # seconds between namespace checkpoints whi
 _DIAGNOSTICS_KEPT = 64
 
 # Closed immutable registry: role token -> driver module. Nothing else is loaded.
-_DRIVERS = MappingProxyType({"witness": node_witness})
+_DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox})
+# The result documents' schema version follows the admitted role (W-97 P7-M1 S.5).
+_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2"})
 # Role tokens a client might name that this command knows and does not run.
 _KNOWN_ROLES = frozenset({"witness", "watcher", "observer", "mailbox", "backer", "registrar",
                           "registry", "oobi", "query"})
@@ -112,6 +115,12 @@ def screen(role, expected_aid, duration_s, ready_name):
     return None
 
 
+def compatible(address, role):
+    """False when a NodeAddress cannot serve a registered role (a mailbox
+    with TCP). Anything else is left to the session's own validation."""
+    return type(role) is not str or _DRIVERS.get(role) is None or node_coordination.role_fits(address, role)
+
+
 def run_node(address, *, role, expected_aid, authorized, budget, lock_timeout_s,
              duration_s, ready_name, passcode, select_root, publish, observe):
     """Run one foreground node until its duration ends, a signal or
@@ -134,7 +143,8 @@ def _run_node(daemon, address, *, role, expected_aid, authorized, budget, lock_t
     pair = screen(role, expected_aid, duration_s, ready_name)
     if pair is not None:
         return _refused(pair)
-    if not callable(publish) or not callable(observe) or not (passcode is None or callable(passcode)):
+    if (not callable(publish) or not callable(observe) or not (passcode is None or callable(passcode))
+            or not compatible(address, role)):
         return _refused(_INVALID)
     if authorized is not True:
         return _refused(_NO_CONSENT)
@@ -145,7 +155,7 @@ def _run_node(daemon, address, *, role, expected_aid, authorized, budget, lock_t
     outcome = node_coordination.run_session(address, authorized=authorized, budget=budget,
                                             select_root=select_root, preflight=node_admission.preflight,
                                             work=node.work, guard=node.guard, lock_timeout_s=lock_timeout_s,
-                                            identity=None if daemon is None else daemon.tokens)
+                                            identity=None if daemon is None else daemon.tokens, role=role)
     return node.freeze(outcome)
 
 
@@ -313,6 +323,7 @@ class _Node:
     def work(self, session):
         insp = session.inspection
         insp.check_profile(self.expected_aid, self.address.alias)
+        insp.check_binding(self.role, self.expected_aid)      # readonly, under both locks
         self.check(session, startup=True)
         view = insp.config_view()
         insp.close_probes()
@@ -424,7 +435,7 @@ class _Node:
                 due = _now() + _CHECK_EVERY
             elif self.signalled():
                 session.refuse(*_INTERRUPTED)
-        return {"schema_version": "1", "kind": "keri.node.stopped", "role": self.role,
+        return {"schema_version": _RESULT_VERSION[self.role], "kind": "keri.node.stopped", "role": self.role,
                 "generation": session.generation, "aid": graph.aid, "reason": "duration-expired"}
 
     def handoff(self, session, graph, doist, origin):
