@@ -11,6 +11,10 @@ keyword-only ``role``; M tests cover the mailbox address (v2 profile, no
 defaults, no TCP, role and version checked before projection) and that the
 witness resolution is unchanged.
 
+W-136 (P8-CHO section N, P8-CHO-hosted-bulk.md at keripy-wt-arch 8b64819a):
+G tests cover the registrar address on the same terms with the frozen v4
+profile schema.
+
 Profile fixtures live under a canonical private parent outside world-writable
 temp ancestors (the macOS per-user temporary directory, or XDG_RUNTIME_DIR),
 because the parser refuses profiles below group/other-writable directories
@@ -67,6 +71,12 @@ VALID3 = {"schema_version": "3", "kind": "keri.node.profile", "role": "watcher",
           "http_port": 5632, "tcp_port": None}
 WATCH = ("--head-dir", "/virtual/watch", "--name", "watch", "--base", "", "--alias", "eye", "--http", "5651",
          "--no-tcp")
+# A v4 registrar profile (P8-CHO section N): the v3 shape with role registrar.
+VALID4 = {"schema_version": "4", "kind": "keri.node.profile", "role": "registrar",
+          "head_dir": "/srv/nodes/pub", "name": "pub", "base": "east", "alias": "reg",
+          "http_port": 5661, "tcp_port": None}
+REG = ("--head-dir", "/virtual/pub", "--name", "pub", "--base", "", "--alias", "reg", "--http", "5662",
+       "--no-tcp")
 
 # W-119 (W1 section N): the catalog digest after the run and start
 # descriptors took the three-role enum, the updated summaries and the
@@ -83,8 +93,11 @@ WATCH = ("--head-dir", "/virtual/watch", "--name", "watch", "--base", "", "--ali
 # W-119's revision was
 # ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46.
 # W-133 (P8-CHO section B): the registrar and observer roles on init and
-# provision, --capture-fd, the TEL effect and the two bulk revise leaves give 6da68082....
-PARENT_CATALOG_REVISION = "42fbf8ea007599cbab27d89aa224213afbdac6425d1e743a9831729696813afc"
+# provision, --capture-fd, the TEL effect and the two bulk revise leaves gave
+# 42fbf8ea007599cbab27d89aa224213afbdac6425d1e743a9831729696813afc.
+# W-136 (P8-CHO section N): the run and start descriptors take the four-role
+# enum, the registrar summaries and the ordered {"anyOf": [v1, v2, v3, v4]}.
+PARENT_CATALOG_REVISION = "1a7717388a12f156711d0c10184e3ee925cec9f7a6211d0fa185829ff1ecd76a"
 NODE_RUN = ["node", "run"]
 NODE_LEAVES = [["node", "run"], ["node", "start"], ["node", "status"], ["node", "stop"]]
 CUSTODY_LEAVES = [["node", "client", "provision"], ["node", "init"], ["node", "mailbox", "deny"],
@@ -1004,8 +1017,9 @@ def test_m_witness_is_the_default_role_and_its_resolution_is_unchanged(pdir):
     assert na.PROFILE_SCHEMAS["witness"] == ("1", na.SCHEMA_NAME, na.SCHEMA_URN, na.SCHEMA_SHA256)
 
 
-@pytest.mark.parametrize("role", ["", "Mailbox", "Watcher", "backer", None, 1, b"mailbox", b"watcher"])
-def test_m_role_must_be_one_of_the_three_admitted_roles(role):
+@pytest.mark.parametrize("role", ["", "Mailbox", "Watcher", "Registrar", "registrar ", "observer", "backer", None,
+                                  1, b"mailbox", b"watcher", b"registrar"])
+def test_m_role_must_be_one_of_the_four_admitted_roles(role):
     with pytest.raises(TypeError):
         R(BASE, environ={}, role=role)
 
@@ -1164,7 +1178,7 @@ def test_m_mailbox_failures_never_echo_input(pdir):
 # ---------------------------------------------------------------------------
 
 def test_w_watcher_profile_schema_entry_and_the_roles():
-    assert na.ROLES == ("witness", "mailbox", "watcher") and na.EXPLICIT_ROLES == {"mailbox", "watcher"}
+    assert na.ROLES[:3] == ("witness", "mailbox", "watcher") and {"mailbox", "watcher"} <= na.EXPLICIT_ROLES
     assert na.PROFILE_SCHEMAS["watcher"] == (
         "3", "node-profile-v3.schema.json", "urn:keri:kli:node-profile:3",
         "744b979c2a9548cf634c4ec148e169659bea3bfa407fc2297ad545fff64c484a")
@@ -1317,5 +1331,173 @@ def test_w_mailbox_and_witness_resolution_are_unchanged_by_the_watcher(pdir):
                                                         "alias": "box", "http_port": 5641, "tcp_port": None}
     assert dict(R(("--node", profile(pdir, VALID2)), environ={}, role="mailbox")) == \
         {k: VALID2[k] for k in na.FIELDS}
+    assert dict(R(("--node", profile(pdir, VALID, fname="w.json")), environ={})) == \
+        {k: VALID[k] for k in na.FIELDS}
+
+
+# ---------------------------------------------------------------------------
+# G · W-136 (P8-CHO section N): the registrar role, on the mailbox terms with v4
+# ---------------------------------------------------------------------------
+
+def test_g_registrar_profile_schema_entry_and_the_roles():
+    assert na.ROLES == ("witness", "mailbox", "watcher", "registrar")
+    assert na.EXPLICIT_ROLES == {"mailbox", "watcher", "registrar"}
+    assert na.PROFILE_SCHEMAS["registrar"] == (
+        "4", "node-profile-v4.schema.json", "urn:keri:kli:node-profile:4",
+        "d5fb31b1fcace15245bfd8a982c22e08cf9e06719a203e6b09db969c262c59d6")
+    assert "observer" not in na.PROFILE_SCHEMAS                  # v5 waits for its own stage
+
+
+def test_g_explicit_registrar_address_resolves_in_memory_with_tcp_null(monkeypatch):
+    with denied_filesystem(monkeypatch) as tripped:
+        got, err = _outcome_role(REG, {"KLI_HEAD_DIR": "/virtual/other"}, "registrar")
+    assert os.fstat is _REAL_FSTAT
+    assert tripped == [] and err is None, (tripped, type(err))
+    assert type(got) is MappingProxyType and tuple(got) == na.FIELDS
+    assert dict(got) == {"head_dir": "/virtual/pub", "name": "pub", "base": "", "alias": "reg",
+                         "http_port": 5662, "tcp_port": None}
+
+
+@pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
+def test_g_without_a_profile_all_six_fields_are_explicit_and_nothing_stands_in(missing):
+    argv = list(REG)
+    i = argv.index(missing)
+    del argv[i:i + (1 if missing == "--no-tcp" else 2)]
+    usage(fail(argv, {"KLI_HEAD_DIR": "/virtual/pub"}, role="registrar"))
+    if missing not in ("--head-dir", "--alias"):
+        assert R(tuple(argv), environ={}, role="witness")         # the witness defaults are unchanged
+
+
+@pytest.mark.parametrize("tcp", [("--tcp", "5642"), ("--tcp=5642",), ("--tcp", "5662")])
+def test_g_tcp_injection_is_refused_for_a_registrar_even_after_overrides(pdir, tcp):
+    argv = tuple(a for a in REG if a != "--no-tcp") + tcp
+    usage(fail(argv, role="registrar"))
+    usage(fail(REG + tcp, role="registrar"))
+    usage(fail(("--node", profile(pdir, VALID4)) + tcp, role="registrar"))
+    usage(fail(("--node", profile(pdir, VALID4, fname="b.json")) + REG[:-1] + tcp, role="registrar"))
+
+
+def test_g_matching_v4_profile_resolves_with_explicit_overrides_winning_and_tcp_null(pdir):
+    prof = profile(pdir, VALID4)
+    assert dict(R(("--node", prof), environ={}, role="registrar")) == {k: VALID4[k] for k in na.FIELDS}
+    over = R(("--node", prof, "--head-dir", "/virtual/x", "--name", "n2", "--base", "", "--alias", "a2",
+              "--http", "7001", "--no-tcp"), environ={"KLI_HEAD_DIR": "/virtual/env"}, role="registrar")
+    assert dict(over) == {"head_dir": "/virtual/x", "name": "n2", "base": "", "alias": "a2", "http_port": 7001,
+                          "tcp_port": None}
+    # explicit head over KLI_HEAD_DIR over the profile head; --node over KLI_NODE (current precedence)
+    env_head = R(("--node", prof), environ={"KLI_HEAD_DIR": "/virtual/env"}, role="registrar")
+    assert env_head["head_dir"] == "/virtual/env" and env_head["tcp_port"] is None
+    other = profile(pdir, VALID4, fname="other.json", alias="other")
+    assert R((), environ={"KLI_NODE": prof}, role="registrar")["alias"] == "reg"
+    assert R(("--node", other), environ={"KLI_NODE": prof}, role="registrar")["alias"] == "other"
+
+
+@pytest.mark.parametrize("doc,role", [
+    (VALID4, "witness"), (VALID4, "mailbox"), (VALID4, "watcher"),   # a v4 profile never selects another role
+    (VALID3, "registrar"), (VALID2, "registrar"), (VALID, "registrar"),   # nor is another role's profile overlaid
+    ({**VALID4, "schema_version": "3"}, "registrar"), ({**VALID4, "role": "watcher"}, "registrar"),
+    ({**VALID4, "schema_version": "3", "role": "watcher"}, "registrar"),
+    ({**VALID3, "schema_version": "4"}, "registrar"), ({**VALID3, "role": "registrar"}, "registrar"),
+    ({**VALID4, "schema_version": "5", "role": "observer"}, "registrar"),
+    ({**VALID4, "role": "observer"}, "registrar"), ({**VALID4, "schema_version": "5"}, "registrar"),
+    ({**VALID4, "tcp_port": 5633}, "registrar"), ({**VALID4, "schema_version": 4}, "registrar"),
+    ({**VALID4, "role": ["registrar"]}, "registrar"), ({**VALID4, "extra": 1}, "registrar"),
+    ({k: v for k, v in VALID4.items() if k != "tcp_port"}, "registrar"),
+    ({**VALID4, "http_port": 5632.0}, "registrar"), ({**VALID4, "http_port": True}, "registrar"),
+    ({**VALID4, "base": "a/b"}, "registrar"), ({**VALID4, "head_dir": "/srv/../x"}, "registrar"),
+    ({**VALID4, "kind": "keri.node.ready"}, "registrar")])
+def test_g_role_and_version_are_checked_before_any_field_is_projected(pdir, doc, role):
+    prof = write(os.path.join(pdir, "node.json"), json.dumps(doc))
+    full = ("--node", prof) + tuple(a for a in REG[:-1]) + (("--no-tcp",) if role != "witness" else ())
+    usage(fail(("--node", prof), role=role))
+    usage(fail(full, role=role))                     # even fully overridden, the wrong profile is refused
+
+
+def test_g_role_check_precedes_projection(pdir, monkeypatch):
+    prof = profile(pdir, VALID3)
+    seen = []
+    real = na._validate_profile
+
+    def spy(document, validator, role="witness"):
+        seen.append((document["schema_version"], document["role"], role, validator.schema["$id"]))
+        return real(document, validator, role)
+    monkeypatch.setattr(na, "_validate_profile", spy)
+    usage(fail(("--node", prof) + REG[:-1], role="registrar"))
+    assert seen == [("3", "watcher", "registrar", "urn:keri:kli:node-profile:4")]
+
+
+def test_g_registrar_profile_uses_the_one_bounded_reader(pdir, monkeypatch):
+    prof = profile(pdir, VALID4)
+    reads = []
+    real = os.read
+
+    def read(fd, n):
+        reads.append(n)
+        return real(fd, n)
+    monkeypatch.setattr(os, "read", read)
+    before = open_fds()
+    got = R(("--node", prof), environ={}, role="registrar")
+    monkeypatch.setattr(os, "read", real)
+    assert reads == [na.PROFILE_READ_BOUND] and open_fds() == before
+    assert type(got) is MappingProxyType and got["tcp_port"] is None
+
+
+def test_g_packaged_v4_profile_schema_is_the_frozen_bytes_and_private():
+    _, name, urn, digest = na.PROFILE_SCHEMAS["registrar"]
+    data = resources.files(na.SCHEMA_PACKAGE).joinpath(name).read_bytes()
+    assert (name, urn) == ("node-profile-v4.schema.json", "urn:keri:kli:node-profile:4")
+    assert (len(data), hashlib.sha256(data).hexdigest()) == \
+        (1326, "d5fb31b1fcace15245bfd8a982c22e08cf9e06719a203e6b09db969c262c59d6") == (len(data), digest)
+    doc = json.loads(data)
+    jsonschema.Draft202012Validator.check_schema(doc)
+    validator = na._schema_validator("registrar")
+    assert validator.is_valid(VALID4)
+    assert not any(validator.is_valid(other) for other in (VALID3, VALID2, VALID))
+    assert not validator.is_valid({**VALID4, "tcp_port": 5632})
+    assert urn not in catalog.SCHEMA_URNS and dict(catalog.SCHEMA_URNS) == PUBLIC_SCHEMA_URNS
+    assert "node-profile" not in json.dumps(catalog.capabilities())
+
+
+@pytest.mark.parametrize("damage", ["missing", "altered", "not-json", "wrong-id", "v3-bytes"])
+def test_g_missing_or_corrupt_v4_profile_schema_fails_closed_as_internal(pdir, monkeypatch, damage):
+    prof = profile(pdir, VALID4)
+    name = na.PROFILE_SCHEMAS["registrar"][1]
+    real_files = importlib.resources.files
+    good = real_files(na.SCHEMA_PACKAGE).joinpath(name).read_bytes()
+    v3 = real_files(na.SCHEMA_PACKAGE).joinpath("node-profile-v3.schema.json").read_bytes()
+    data = {"missing": None, "altered": good.replace(b"65535", b"65534"), "not-json": b"{",
+            "wrong-id": good.replace(b"node-profile:4", b"node-profile:3"), "v3-bytes": v3}[damage]
+
+    class Fake:
+        def joinpath(self, joined):
+            assert joined == name                       # only the registrar schema is consulted
+            return self
+
+        def read_bytes(self):
+            if data is None:
+                raise FileNotFoundError(errno.ENOENT, "absent")
+            return data
+
+    monkeypatch.setattr(importlib.resources, "files", lambda package: Fake())
+    expect(fail(("--node", prof), role="registrar"), "INTERNAL_ERROR", Category.INTERNAL, 1)
+
+
+def test_g_registrar_failures_never_echo_input(pdir):
+    secret_dir = os.path.join(pdir, SECRET)
+    os.mkdir(secret_dir, 0o700)
+    cases = [REG[:-1], REG + ("--tcp", SECRET), ("--node", profile(secret_dir, VALID3, fname="v3.json")),
+             ("--node", write(os.path.join(secret_dir, "p.json"), json.dumps({**VALID4, "alias": SECRET + "!"})))]
+    for argv in cases:
+        err = fail(argv, {"KLI_NODE": "/" + SECRET}, role="registrar")
+        text = json.dumps(err.to_error_object()) + str(err) + repr(err) + repr(err.args)
+        assert SECRET not in text, argv
+        assert err.message in na._MESSAGES.values()
+
+
+def test_g_other_roles_resolution_is_unchanged_by_the_registrar(pdir):
+    assert dict(R(MBX, environ={}, role="mailbox"))["tcp_port"] is None
+    assert dict(R(WATCH, environ={}, role="watcher"))["alias"] == "eye"
+    assert dict(R(("--node", profile(pdir, VALID3)), environ={}, role="watcher")) == \
+        {k: VALID3[k] for k in na.FIELDS}
     assert dict(R(("--node", profile(pdir, VALID, fname="w.json")), environ={})) == \
         {k: VALID[k] for k in na.FIELDS}

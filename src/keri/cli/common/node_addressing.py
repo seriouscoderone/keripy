@@ -35,6 +35,10 @@ W1 section N (P7-W1-watcher.md at keripy-wt-arch 18328b19) adds
 version, no defaults, every field explicit without a profile, and TCP null
 even after overrides. No role is ever taken from a profile.
 
+P8-CHO section N (P8-CHO-hosted-bulk.md at keripy-wt-arch 8b64819a) adds
+``"registrar"`` on the same terms with the closed ``node-profile-v4``
+schema.
+
 Failures are ``common.errors.KliError`` values with fixed public messages.
 They never carry a path, value, file content, validation text or chained
 exception, and nothing is printed and no process exits here.
@@ -71,18 +75,21 @@ SCHEMA_SHA256 = "bce5be600a30183feb525d7789fb63b87872b07419a39830d835454b63372f4
 # The role an address is resolved for selects the one profile schema that
 # may describe it: (schema_version, packaged name, $id, SHA-256). The v2
 # bytes are frozen by P7-M1-mailbox.md "Three versioned resources", the v3
-# bytes by P7-W1-watcher.md "Frozen schemas and examples".
-ROLES = ("witness", "mailbox", "watcher")
+# bytes by P7-W1-watcher.md "Frozen schemas and examples", the v4 bytes by
+# P8-CHO-hosted-bulk.md section N.
+ROLES = ("witness", "mailbox", "watcher", "registrar")
 PROFILE_SCHEMAS = MappingProxyType({
     "witness": ("1", SCHEMA_NAME, SCHEMA_URN, SCHEMA_SHA256),
     "mailbox": ("2", "node-profile-v2.schema.json", "urn:keri:kli:node-profile:2",
                 "9ccfd76ab0c1ffc686ecc817fafaa00739bf1d634d91112d005ab084a416c9f3"),
     "watcher": ("3", "node-profile-v3.schema.json", "urn:keri:kli:node-profile:3",
                 "744b979c2a9548cf634c4ec148e169659bea3bfa407fc2297ad545fff64c484a"),
+    "registrar": ("4", "node-profile-v4.schema.json", "urn:keri:kli:node-profile:4",
+                  "d5fb31b1fcace15245bfd8a982c22e08cf9e06719a203e6b09db969c262c59d6"),
 })
 # Roles that never listen on TCP and have no defaults: without a profile
 # their address must name every field explicitly.
-EXPLICIT_ROLES = frozenset({"mailbox", "watcher"})
+EXPLICIT_ROLES = frozenset({"mailbox", "watcher", "registrar"})
 _EXPLICIT_FIELDS = ("head_dir", "name", "base", "alias", "http_port", "tcp_port")
 
 # Exact long options. Values are the field each option sets.
@@ -266,7 +273,7 @@ def _parse(argv):
 
 def _schema_validator(role="witness"):
     """The packaged profile schema of ``role`` (node-profile-v1 for witness,
-    v2 for mailbox, v3 for watcher) as a local Draft 2020-12 validator with
+    v2 for mailbox, v3 for watcher, v4 for registrar) as a local Draft 2020-12 validator with
     internal references only. Missing, altered or invalid packaging fails
     closed as INTERNAL_ERROR."""
     _, name, urn, digest = PROFILE_SCHEMAS[role]
@@ -465,7 +472,7 @@ def _validate_profile(document, validator, role="witness"):
             and _is_base(document["base"]) and _is_component(document["alias"])):
         raise _Failure("INVALID_ARGUMENT")
     if role in EXPLICIT_ROLES and document["tcp_port"] is not None:
-        raise _Failure("INVALID_ARGUMENT")                 # unreachable past the v2/v3 schema; fail closed anyway
+        raise _Failure("INVALID_ARGUMENT")                 # unreachable past the v2-v4 schema; fail closed anyway
     _check_ports(document["http_port"], document["tcp_port"])
     return MappingProxyType({field: document[field] for field in FIELDS})
 
@@ -478,7 +485,7 @@ def _resolve(argv, environ, role="witness"):
     given = _parse(argv)
     explicit = role in EXPLICIT_ROLES
     if explicit and given.get("tcp_port", None) is not None:
-        raise _Failure("INVALID_ARGUMENT")                 # a mailbox or watcher never listens on TCP
+        raise _Failure("INVALID_ARGUMENT")                 # these roles never listen on TCP
 
     if "profile" in given:
         selector = given["profile"]
@@ -516,7 +523,7 @@ def _resolve(argv, environ, role="witness"):
     if head_dir is ABSENT:
         raise _Failure("INVALID_ARGUMENT")
     if explicit:
-        # Every field comes from an explicit option or the matching v2 or v3
+        # Every field comes from an explicit option or the matching v2-v4
         # profile (checked above); there is no default to fall back to.
         name, base, alias = pick("name"), pick("base"), pick("alias")
         http_port, tcp_port = pick("http_port"), pick("tcp_port")
@@ -550,7 +557,7 @@ def resolve_address(argv, *, environ, role="witness"):
         argv (tuple[str, ...]): the address options only, never ``sys.argv``.
         environ (Mapping[str, str]): an explicit mapping; only ``KLI_NODE``
             and ``KLI_HEAD_DIR`` are consulted, and only when not shadowed.
-        role (str): ``"witness"`` (default), ``"mailbox"`` or ``"watcher"``;
+        role (str): ``"witness"`` (default), ``"mailbox"``, ``"watcher"`` or ``"registrar"``;
             selects the profile schema and whether defaults apply.
 
     Returns:
@@ -560,7 +567,7 @@ def resolve_address(argv, *, environ, role="witness"):
     Raises:
         TypeError: ``argv`` is not a tuple of str, ``environ`` is not a
             mapping with str values for the consulted names, or ``role`` is
-            not one of the three admitted roles.
+            not one of the four admitted roles.
         KliError: INVALID_ARGUMENT/usage/2, INPUT_FILE_NOT_FOUND/not-found/3,
             INVALID_PERMISSIONS/auth/4, INVALID_STATE/conflict/5,
             INPUT_REQUIRED/input-required/8 or INTERNAL_ERROR/internal/1.
@@ -573,7 +580,7 @@ def resolve_address(argv, *, environ, role="witness"):
     if not all(type(value) is str for value in present.values()):
         raise TypeError("environ must be a mapping of str to str")
     if type(role) is not str or role not in ROLES:
-        raise TypeError("role must be 'witness', 'mailbox' or 'watcher'")
+        raise TypeError("role must be 'witness', 'mailbox', 'watcher' or 'registrar'")
 
     code = None
     try:

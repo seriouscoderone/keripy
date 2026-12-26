@@ -1,0 +1,70 @@
+{
+  "$defs": {
+    "port": {
+      "maximum": 65535,
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "$id": "urn:keri:kli:node-ready:4",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "aid": {
+      "maxLength": 256,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+      "type": "string"
+    },
+    "generation": {
+      "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+      "type": "string"
+    },
+    "kind": {
+      "const": "keri.node.ready"
+    },
+    "oobis": {
+      "maxItems": 0,
+      "minItems": 0,
+      "type": "array"
+    },
+    "pid": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "ports": {
+      "additionalProperties": false,
+      "properties": {
+        "http": {
+          "$ref": "#/$defs/port"
+        },
+        "tcp": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "http",
+        "tcp"
+      ],
+      "type": "object"
+    },
+    "role": {
+      "const": "registrar"
+    },
+    "schema_version": {
+      "const": "4"
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "role",
+    "pid",
+    "generation",
+    "aid",
+    "ports",
+    "oobis"
+  ],
+  "title": "Standalone registrar node-ready v4",
+  "type": "object"
+}
