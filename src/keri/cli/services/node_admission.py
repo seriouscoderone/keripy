@@ -38,7 +38,12 @@ import stat
 
 import lmdb
 
+import json
+import time
+
 from ... import kering
+from ...acdc import bulkpolicy as bp
+from ...acdc import bulkreading as br
 from ...app import mailboxing, watchserving
 from ...app.configing import Configer
 from ...app.keeping import Keeper
@@ -112,6 +117,8 @@ def _check_plan(plan):
     cf = os.path.join(head, Configer.TailDirPath, base, a.name + ".json")
     if paths["cf"] != cf:
         raise ValueError("plan CF target differs from the literal CF path")
+    if "acdc" in kinds and paths["acdc"] != br._PublicationStore.exactPath(head, base, a.name):
+        raise ValueError("plan publication target differs from the library exact path")
     rels = {}
     for kind, path in targets:
         if type(path) is not str or not path.startswith(head + "/"):
@@ -396,6 +403,7 @@ def _distinct(snap):
 # state belongs to a mailbox installation.
 _FOREIGN = (b"bulkpolicy.", b"w1client.", b"bulkbind.", b"bulkseen.")  # W-132: every bulk Baser marker
 _REPLAY = (b"m1seen.",)
+_CLIENT = (b"w1client.",)          # W-135: a registrar Baser carries its own bulk tables, never a client's
 
 
 def _reserved(store, names):
@@ -509,6 +517,8 @@ class _Inspection:
         try:
             if kind == "cf":
                 self._open_cf()
+            elif kind == "acdc":
+                self._open_publication()
             else:
                 self._open_store(kind)
         except BaseException:
@@ -555,11 +565,16 @@ class _Inspection:
         and expected AID. Refuses invalid_state otherwise. Returns None."""
         self._continuous()
         db = self._probes["db"][0]
-        if _reserved(db, _FOREIGN) or (role == "witness" and "mbx" in self._probes
-                                       and _reserved(self._probes["mbx"][0], _REPLAY)):
+        foreign = _CLIENT if role == "registrar" else _FOREIGN       # P's Baser carries its bulk tables
+        if _reserved(db, foreign) or (role == "witness" and "mbx" in self._probes
+                                      and _reserved(self._probes["mbx"][0], _REPLAY)):
             self._stop(_STATE)       # W-127 · P8-P §B: foreign service or client use, unmatched replay
         ok = False
         try:
+            if role == "registrar":
+                watchserving.assertNotWatcher(db)
+                mailboxing.assertWitnessEligible(db)              # no mailbox reservation either
+                ok = self._registrar(db, expected_aid)
             if role in ("witness", "mailbox"):
                 watchserving.assertNotWatcher(db)
             if role == "witness":
@@ -577,10 +592,34 @@ class _Inspection:
                     for grant in b.grants:
                         mailboxing.checkGrant(db, b.aid, grant)
                     ok = True
-        except (mailboxing.MailboxPolicyError, watchserving.WatcherPolicyError):
+        except (mailboxing.MailboxPolicyError, watchserving.WatcherPolicyError, bp.BulkPolicyError,
+                br.BulkReadError):
             ok = False
         if not ok:
             self._stop(_STATE)
+
+    def _registrar(self, db, expected_aid):
+        """W-135 · P8-CHO §N4: P's complete publication service for exactly
+        this head, name, base, alias, HTTP port and expected AID; its policy
+        and binding checked against the retained root, habitat, accepted KELs
+        and pin (bulkpolicy); the replay floor not ahead of the clock; and
+        the readonly publication verified against its pin and grant."""
+        state = bp.readService(db, role="publication")
+        policy, binding = state.policy, state.binding
+        if not (policy["aid"] == expected_aid and binding["aid"] == expected_aid
+                and policy["root"] == self._head and policy["name"] == self._leaves["name"]
+                and policy["base"] == self._base and policy["alias"] == self._leaves["alias"]
+                and binding["http"] == self._port and binding["epoch"] == policy["epoch"]):
+            return False
+        now = time.time_ns() // 1000
+        if state.floor > now:
+            return False                         # a clock behind the persisted floor never serves
+        bp._against(db, "publication", policy, binding, now, br.Budget())
+        pin = br.decodeCheckpoint(json.dumps(policy["checkpoint"], separators=(",", ":"),
+                                             ensure_ascii=False).encode("utf-8"))
+        publication = br.openPublication(baser=self._probes["acdc"][0], db=db, checkpoint=pin)
+        publication.close()
+        return publication.checkpoint == pin
 
     @staticmethod
     def _material(ks, pre):
@@ -651,6 +690,8 @@ class _Inspection:
         self._continuous()
         if not self._cf_read:
             raise _CallbackContract("configuration not read")
+        if "acdc" in self._probes:
+            self._probes["acdc"][1]()
         for kind in reversed(self._store_kinds()):
             self._probes[kind][1]()
         self._closed = True
@@ -687,6 +728,8 @@ class _Inspection:
             if failure is not None:
                 self._stop(failure)
             stores[kind] = store
+        if "acdc" in self._kinds:
+            stores["acdc"] = self._publication_store(probe=False)
         self._stores = stores
         return dict(stores)
 
@@ -705,6 +748,35 @@ class _Inspection:
         if not stat.S_ISDIR(leaf.st_mode) or not stat.S_ISREG(data.st_mode):
             return None
         return (leaf.st_dev, leaf.st_ino, data.st_dev, data.st_ino)
+
+    def _publication_store(self, *, probe):
+        """The registrar's publication registry store, opened exactly and readonly
+        in every phase (P8-CHO §B1), registered before the open and compared
+        immediately before and after it (H1). Returns the store."""
+        path = dict(self._targets)["acdc"]
+        store = br._PublicationStore(name=self._leaves["name"], base=self._base, headDirPath=self._head)
+        closer = _store_closer(store)
+        self._register(closer)
+        before = self._h1(path)
+        failure = None
+        try:
+            store.openExisting()
+        except br.BulkReadError:
+            failure = _STATE
+        if failure is None and (before is None or self._h1(path) != before or not store.opened
+                                or store.readonly is not True or store.exact != "existing"
+                                or store.path != path or store.env is None or store.env.path() != path):
+            failure = _STATE
+        if failure is None and self._drifted(pin="acdc"):
+            failure = _STATE
+        if failure is not None:
+            self._stop(failure)
+        if probe:
+            self._probes["acdc"] = (store, closer)
+        return store
+
+    def _open_publication(self):
+        self._publication_store(probe=True)
 
     def _open_cf(self):
         path = dict(self._targets)["cf"]

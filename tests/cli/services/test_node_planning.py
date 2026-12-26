@@ -541,7 +541,8 @@ def test_m1_role_is_keyword_only_and_the_role_table_is_closed():
         np_.plan(addr(), "witness")
     assert dict(np_._ROLE_KINDS) == {"witness": ("ks", "db", "cf", "reg", "mbx"),
                                      "mailbox": ("ks", "db", "cf", "mbx"),
-                                     "watcher": ("ks", "db", "cf")}
+                                     "watcher": ("ks", "db", "cf"),
+                                     "registrar": ("ks", "db", "cf", "acdc")}       # W-135 · P8-CHO §N4
     with pytest.raises(TypeError):
         np_._ROLE_KINDS["observer"] = ("ks",)
 
@@ -663,7 +664,7 @@ def test_b1_bulk_custody_is_exactly_ks_db_cf_and_the_acdc_registry(role, base):
     assert not any(p.endswith("/me") or "/keri/reg/" in p or "/keri/mbx/" in p for _, p in targets)
 
 
-@pytest.mark.parametrize("role", ["registrar", "observer"])
+@pytest.mark.parametrize("role", ["observer"])   # W-135 · P8-CHO §N4: the registrar joins; O waits for wave O
 def test_b1_bulk_roles_never_join_the_online_role_table_in_this_wave(role):
     with pytest.raises(ValueError):
         np_.role_kinds(role)
@@ -671,3 +672,17 @@ def test_b1_bulk_roles_never_join_the_online_role_table_in_this_wave(role):
         np_.plan(addr(tcp_port=None), role=role)
     for online in ("witness", "mailbox", "watcher"):
         assert all(kind != "acdc" for kind, _ in np_.plan(addr(tcp_port=None), role=online).targets)
+
+
+def test_the_registrar_node_plan_targets_its_keeper_baser_config_and_bulk_registry_without_tcp():
+    from keri.cli.services import node_planning as np_
+    a = np_.NodeAddress(head_dir="/srv/p", name="svc", base="", alias="node", http_port=5701, tcp_port=None)
+    plan = np_.plan(a, role="registrar")
+    assert [k for k, _ in plan.targets] == ["ks", "db", "cf", "acdc"]
+    assert dict(plan.targets)["acdc"] == "/srv/p/keri/acdc/reg/svc"
+    assert len(plan.claims) == 4 and np_.role_kinds("registrar") == ("ks", "db", "cf", "acdc")
+    with pytest.raises(ValueError):
+        np_.plan(np_.NodeAddress(head_dir="/srv/p", name="svc", base="", alias="node", http_port=5701,
+                                 tcp_port=5702), role="registrar")
+    with pytest.raises(ValueError):
+        np_.role_kinds("observer")                                     # the observer runs only in wave O

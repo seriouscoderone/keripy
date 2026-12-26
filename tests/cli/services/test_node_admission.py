@@ -1151,7 +1151,7 @@ def test_module_holds_no_cross_invocation_state():
              and not isinstance(v, type(os))}
     assert names == {"KINDS", "_STORES", "_INVALID_INPUT", "_MISSING", "_UNSAFE", "_STATE", "_DIR_FLAGS",
                      "_CF_FLAGS", "_GO_WRITE", "_PRIVATE_DIR", "_DATA", "_LOCK",
-                     "_FOREIGN", "_REPLAY"}                         # W-127: fixed reservation names
+                     "_FOREIGN", "_REPLAY", "_CLIENT"}              # W-127, W-135: fixed reservation names
     assert all(isinstance(vars(na)[n], (tuple, int, str, dict)) for n in names)
 
 

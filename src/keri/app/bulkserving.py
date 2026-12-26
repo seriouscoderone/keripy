@@ -22,6 +22,7 @@ requests get 503 and check() raises, which ends the node's graph. Nothing
 here imports the CLI.
 """
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -75,6 +76,7 @@ class Replay:
             raise br.BulkReadError("store-invalid")
         self.db, self.clock = db, clock
         self._after = b""                          # rolling sweep position
+        self.uncertain = False                     # a write of unknown durability: refuse until restart
         try:
             with db.env.begin(write=False, buffers=True) as txn:
                 seen = self._handle(txn)
@@ -110,7 +112,10 @@ class Replay:
         return handle
 
     def _now(self):
-        """The current UTC microseconds, never below the persisted floor."""
+        """The current UTC microseconds, never below the persisted floor.
+        Refuses once any write's durability is uncertain."""
+        if self.uncertain:
+            raise br.BulkReadError("store-invalid")
         try:
             now = self.clock()
         except Exception:
@@ -139,8 +144,8 @@ class Replay:
                 if raw is None or bytes(raw) != self._policy or floor is None or len(floor) != _U64.size:
                     raise br.BulkReadError("store-invalid")
                 floor = _U64.unpack(bytes(floor))[0]
-                if floor != self.floor or now < floor:
-                    raise br.BulkReadError("store-invalid")
+                if floor < self.floor or now < floor:
+                    raise br.BulkReadError("store-invalid")   # regressed state or a clock behind it
                 if txn.stat(seen)["entries"] - 1 >= SEEN_ROWS:
                     raise br.BulkReadError("busy")            # never evict to make space
                 if not txn.put(key, _U64.pack(expiry), db=seen, overwrite=False):
@@ -148,6 +153,7 @@ class Replay:
                 txn.put(FLOOR_KEY, _U64.pack(now), db=seen)
             self.db.env.sync(True)
         except lmdb.Error:
+            self.uncertain = True
             raise br.BulkReadError("store-invalid") from None
         self.floor = now
         self.count += 1
@@ -162,8 +168,11 @@ class Replay:
             with self.db.env.begin(write=True) as txn:
                 seen = self._handle(txn)
                 floor = txn.get(FLOOR_KEY, db=seen)
-                if floor is None or _U64.unpack(bytes(floor))[0] != self.floor:
+                if floor is None or len(floor) != _U64.size:
                     raise br.BulkReadError("store-invalid")
+                floor = _U64.unpack(bytes(floor))[0]
+                if floor < self.floor or now < floor:
+                    raise br.BulkReadError("store-invalid")   # regressed state or a clock behind it
                 with txn.cursor(db=seen) as cursor:
                     found = cursor.set_range(self._after) if self._after else cursor.first()
                     while found and inspected < SWEEP_ROWS:
@@ -173,7 +182,10 @@ class Replay:
                             continue
                         inspected += 1
                         self._after = key
-                        if key != FLOOR_KEY and _U64.unpack(bytes(cursor.value()))[0] < now:
+                        value = bytes(cursor.value())
+                        if len(value) != _U64.size or (key != FLOOR_KEY and not _SEEN_ROW.fullmatch(key)):
+                            raise br.BulkReadError("store-invalid")
+                        if key != FLOOR_KEY and _U64.unpack(value)[0] < now:
                             # delete moves to the next row; past the last row the
                             # cursor is unpositioned and its key is empty
                             found = cursor.delete() and cursor.key() != b""
@@ -185,7 +197,9 @@ class Replay:
             if deleted:
                 self.db.env.sync(True)
         except lmdb.Error:
+            self.uncertain = True
             raise br.BulkReadError("store-invalid") from None
+        self.floor = floor
         self.count -= deleted
         return inspected, deleted
 
@@ -503,12 +517,67 @@ _P8Limits = indirecting._HttpLimits(
 _STATUS_MAP = {414: 413, 431: 413, 408: 400}
 
 
+_CANONICAL = re.compile(rb"\A(?:0|[1-9][0-9]{0,8})\Z")
+
+
+def _ambiguous(raw):
+    """True when staged request bytes frame ambiguously (§H failure row): a
+    bare CR or LF in the head, a folded line, any transfer coding, more than
+    one or a noncanonical Content-Length, or a complete POST head without a
+    length. Such a connection closes with no response at all."""
+    end = raw.find(b"\r\n\r\n")
+    region = raw if end < 0 else raw[:end]
+    stripped = region.replace(b"\r\n", b"")
+    if b"\n" in stripped or b"\r" in (stripped if end >= 0 else stripped[:-1]):
+        return True
+    lineEnd = region.find(b"\r\n")
+    if lineEnd < 0:
+        return False
+    method = region[:lineEnd].split(b" ")[0]
+    lengths, coded = [], False
+    for line in region[lineEnd + 2:].split(b"\r\n") if len(region) > lineEnd + 2 else []:
+        if line[:1] in (b" ", b"\t"):
+            return True
+        name, sep, value = line.partition(b":")
+        key = name.rstrip(b" \t").lower()
+        if key == b"transfer-encoding":
+            coded = True
+        elif key == b"content-length" and sep:
+            lengths.append(value.strip(b" \t"))
+    if coded or len(lengths) > 1 or (lengths and not _CANONICAL.match(lengths[0])):
+        return True
+    return end >= 0 and not lengths and method in (b"POST", b"PUT", b"PATCH")
+
+
 class _P8Servant(indirecting._M1Servant):
     """The bounded M1 servant under _P8Limits, refusing before the parser
-    with §H's statuses only."""
+    with §H's statuses only: oversize heads and lines are an empty 413, a
+    stalled partial request an empty 400 (no output has started), and
+    ambiguous framing closes with no response, whether the M1 gate refused
+    it or released it to the parser."""
 
     def _refuse(self, ix, conn, status):
-        super()._refuse(ix, conn, _STATUS_MAP.get(status, status))
+        status = _STATUS_MAP.get(status, status)
+        if status == 400 and _ambiguous(bytes(conn.stage)):
+            self._close(conn)
+            return
+        super()._refuse(ix, conn, status)
+
+    @staticmethod
+    def _close(conn):
+        conn.stage.clear()
+        conn.closing = True
+
+    def serviceReceivesAllIx(self):
+        before = {ca: conn.released for ca, conn in self.conns.items()}
+        super().serviceReceivesAllIx()
+        for ca, conn in list(self.conns.items()):
+            ix = self.ixes.get(ca)
+            if ix is None or conn.released == before.get(ca, 0):
+                continue
+            if _ambiguous(bytes(ix.rxbs)):           # released this tick, before the parser sees it
+                ix.rxbs.clear()
+                self._close(conn)
 
 
 def setupRegistrar(*, service, httpHost, httpPort, owner, diagnostic):

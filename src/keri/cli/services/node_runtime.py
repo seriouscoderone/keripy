@@ -51,7 +51,8 @@ from types import MappingProxyType
 
 from hio.base import doing
 
-from . import node_admission, node_control, node_coordination, node_mailbox, node_watcher, node_witness
+from . import (node_admission, node_control, node_coordination, node_mailbox, node_registrar, node_watcher,
+               node_witness)
 from .types import Observation, ServiceFailure, ServiceOutcome
 
 TOCK = 0.03125                       # directing.py:620-625 cadence
@@ -59,9 +60,10 @@ _CHECK_EVERY = 1.0                   # seconds between namespace checkpoints whi
 _DIAGNOSTICS_KEPT = 64
 
 # Closed immutable registry: role token -> driver module. Nothing else is loaded.
-_DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox, "watcher": node_watcher})
+_DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox, "watcher": node_watcher,
+                             "registrar": node_registrar})
 # The result documents' schema version follows the admitted role (W-97 P7-M1 S.5, W-118 P7-W1 N.5).
-_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2", "watcher": "3"})
+_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"})
 # Role tokens a client might name that this command knows and does not run.
 _KNOWN_ROLES = frozenset({"witness", "watcher", "observer", "mailbox", "backer", "registrar",
                           "registry", "oobi", "query"})

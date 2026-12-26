@@ -1063,11 +1063,11 @@ def _starter(role, address, aid, pid=4242):
 
 def _ready(kind_, address, who, pid=4242, **over):
     port = address.http_port
-    ready = {"schema_version": {"witness": "1", "mailbox": "2", "watcher": "3"}[kind_], "kind": "keri.node.ready",
-             "role": kind_,
+    ready = {"schema_version": {"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"}[kind_],
+             "kind": "keri.node.ready", "role": kind_,
              "pid": pid, "generation": "0123456789abcdef0123456789abcdef", "aid": who,
              "ports": {"http": port, "tcp": address.tcp_port},
-             "oobis": [f"http://127.0.0.1:{port}/oobi/{who}/controller"]}
+             "oobis": [] if kind_ == "registrar" else [f"http://127.0.0.1:{port}/oobi/{who}/controller"]}
     ready.update(over)
     return ready
 
@@ -1243,3 +1243,45 @@ def test_p8_a_custody_init_root_refuses_start_until_provision_then_starts_and_st
     assert failure(res) is None, res
     assert child(out).wait(timeout=20) == 130
     assert ".custody-v1" not in entries(fx)
+
+
+REGISTRAR_SHAPES = {
+    "v3": dict(schema_version="3"),
+    "v5": dict(schema_version="5"),
+    "int version": dict(schema_version=4),
+    "extra key": dict(extra=1),
+    "watcher role": dict(role="watcher"),
+    "observer role": dict(role="observer"),
+    "tcp port": dict(ports={"http": 5641, "tcp": 5642}),
+    "other http port": dict(ports={"http": 5642, "tcp": None}),
+    "controller oobi": dict(oobis=["http://127.0.0.1:5641/oobi/BAid/controller"]),
+    "oobis tuple": dict(oobis=("http://127.0.0.1:5641/oobi/BAid/controller",)),
+    "oobis none": dict(oobis=None),
+}
+
+
+def _registrar_address():
+    from keri.cli.services.node_planning import NodeAddress
+    return NodeAddress(head_dir="/virtual/w135", name="svc", base="", alias="node", http_port=5641, tcp_port=None)
+
+
+@pytest.mark.parametrize("case", sorted(REGISTRAR_SHAPES))
+def test_verify_refuses_any_registrar_ready_that_is_not_the_exact_closed_v4_shape_before_any_io(case, monkeypatch):
+    address = _registrar_address()
+    monkeypatch.setattr(node_coordination, "inspect_run", lambda *a: (_ for _ in ()).throw(AssertionError("io")))
+    with pytest.raises(node_control.ControlError) as info:
+        _starter("registrar", address, "BAid").verify(_ready("registrar", address, "BAid", **REGISTRAR_SHAPES[case]))
+    assert info.value.pair == ("invalid_state", "INVALID_STATE")
+
+
+def test_verify_accepts_the_exact_registrar_v4_shape_with_no_oobi_up_to_the_live_checks(monkeypatch):
+    address = _registrar_address()
+    seen = []
+
+    def inspect(head):
+        seen.append(head)
+        raise node_coordination.RunRefused(("missing_resource", "KEYSTORE_NOT_FOUND"))
+    monkeypatch.setattr(node_coordination, "inspect_run", inspect)
+    with pytest.raises(node_coordination.RunRefused):
+        _starter("registrar", address, "BAid").verify(_ready("registrar", address, "BAid"))
+    assert seen == ["/virtual/w135"]

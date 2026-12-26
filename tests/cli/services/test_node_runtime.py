@@ -81,11 +81,12 @@ def test_the_run_node_signature_is_frozen():
                for p in params[1:])
 
 
-def test_the_registry_is_closed_immutable_and_maps_witness_mailbox_and_watcher():
+def test_the_registry_is_closed_immutable_and_maps_witness_mailbox_watcher_and_registrar():
+    from keri.cli.services import node_registrar as nrg
     assert isinstance(nr._DRIVERS, MappingProxyType)
-    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa}
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa, "registrar": nrg}
     assert isinstance(nr._RESULT_VERSION, MappingProxyType)
-    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3"}
+    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"}
     with pytest.raises(TypeError):
         nr._DRIVERS["observer"] = nw
     with pytest.raises(TypeError):
@@ -103,7 +104,7 @@ def test_no_dynamic_import_by_role_token():
 
 @pytest.mark.parametrize("role, expected", [
     ("observer", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("Watcher", ("invalid_input", "INVALID_ARGUMENT")),
-    ("registrar", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("backer", ("invalid_input", "UNSUPPORTED_CAPABILITY")),
+    ("Registrar", ("invalid_input", "INVALID_ARGUMENT")), ("backer", ("invalid_input", "UNSUPPORTED_CAPABILITY")),
     ("Witness", ("invalid_input", "INVALID_ARGUMENT")), ("Mailbox", ("invalid_input", "INVALID_ARGUMENT")),
     ("nope", ("invalid_input", "INVALID_ARGUMENT")),
     (5, ("invalid_input", "INVALID_ARGUMENT")), (None, ("invalid_input", "INVALID_ARGUMENT")),
@@ -915,3 +916,11 @@ def test_p8_a_fence_before_readiness_refuses_and_never_publishes(sandbox, templa
     monkeypatch.setattr(nr._Node, "check", lambda node, session, *, startup: None)   # only the explicit hook
     res = run(fx)
     assert failure(res) == STATE and res.published == []
+
+
+def test_a_registrar_address_with_tcp_is_invalid_before_any_effect():
+    from keri.cli.services.node_planning import NodeAddress
+    tcp = NodeAddress(head_dir="/virtual/w135", name="svc", base="", alias="node", http_port=5701, tcp_port=5702)
+    http = NodeAddress(head_dir="/virtual/w135", name="svc", base="", alias="node", http_port=5701, tcp_port=None)
+    assert nr.screen("registrar", "BAid", None, None) is None
+    assert nr.compatible(tcp, "registrar") is False and nr.compatible(http, "registrar") is True

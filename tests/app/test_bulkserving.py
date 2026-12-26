@@ -8,10 +8,11 @@ HTTP servant. Observers sign with their real nontransferable keys.
 """
 
 import contextlib
-import json
 import socket
+import threading
 from types import SimpleNamespace
 
+import lmdb
 import pytest
 from hio.base import doing
 
@@ -101,7 +102,7 @@ def test_h2_clock_rollback_floor_loss_and_malformed_state_refuse(tmp_path, world
     with habery(root) as ph:                                            # floor loss: never recreated
         assert reason(lambda: bs.Replay(ph.db, clock=Clocks().clock)) == "store-invalid"
         with ph.db.env.begin() as txn:
-            with pytest.raises(Exception):
+            with pytest.raises(lmdb.NotFoundError):                    # the table is still absent
                 ph.db.env.open_db(bs.SEEN_TABLE, txn=txn, create=False)
     root = provisioned(tmp_path / "nofloor", world)
     with habery(root) as ph:
@@ -157,6 +158,7 @@ def test_h2_an_uncertain_write_fails_closed_and_the_durable_row_still_replays(tm
         monkeypatch.setattr(env.db, "env", real)
         assert row(world.observer, said(50), 0)[0] in seen(env.db)
         assert reason(lambda: admit(env, world.observer, said(51))) == "store-invalid"   # uncertain: fail closed
+        assert env.replay.uncertain and reason(env.replay.sweep) == "store-invalid"     # latched until restart
         restarted = bs.Replay(env.db, clock=env.clocks.clock)
         assert reason(lambda: restarted.admit(epoch=EPOCH, observer=world.observer, request=said(50), dt=NOW)) \
             == "unauthorized"
@@ -397,12 +399,13 @@ def test_h1_loopback_exchange_through_the_bounded_servant(tmp_path, world, obser
             assert replayed.startswith(b"HTTP/1.1 403 ") and replayed.endswith(b"\r\n\r\n")   # empty, no echo
             framed = {
                 b"GET /bulk/page HTTP/1.1\r\nContent-Length: 0\r\n\r\n": b"400",
-                b"POST /bulk/page HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n": b"400",
                 b"POST /bulk/page HTTP/1.1\r\nContent-Length: 16385\r\n\r\n": b"413",
                 b"POST /bulk/page HTTP/1.1\r\n" + b"X: y\r\n" * 25 + b"\r\n": b"413",
             }
             for request, code in framed.items():
                 assert exchange(doist, port, request).startswith(b"HTTP/1.1 " + code), request[:40]
+            # P8-CHO §H: ambiguous framing closes with no response at all
+            assert exchange(doist, port, b"POST /bulk/page HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == b""
             assert env.service.authority._issued == {}
         finally:
             doist.exit()
@@ -448,8 +451,27 @@ def test_h1_transport_bounds_at_limit_and_limit_plus_one(tmp_path, world, observ
         assert code(head([b"Content-Length: 1", b"CESR-ATTACHMENT: " + b"A" * 4097], b"x")) == b"413"
         assert code(head([b"Content-Length: 16384"], b"{" * 16384)) == b"400"           # at the body limit
         assert code(head([b"Content-Length: 16385"], b"{" * 16385)) == b"413"
-        assert code(head([b"Content-Length: 1", b"Content-Length: 1"], b"x")) == b"400"   # length ambiguity
-        assert code(head([b"Content-Length: 1", b" folded"], b"x")) == b"400"
+        # Ambiguous framing closes with no response (§H failure row): transfer coding, conflicting,
+        # duplicate or noncanonical lengths, a body without a length, folded lines and bare CR or LF.
+        ambiguous = [
+            head([b"Transfer-Encoding: chunked"]),
+            head([b"Content-Length: 0", b"Transfer-Encoding: identity"]),
+            head([b"Content-Length: 1", b"Content-Length: 1"], b"x"),
+            head([b"Content-Length: 1", b"Content-Length: 2"], b"xx"),
+            head([b"Content-Length: 01"], b"x"),
+            head([b"Content-Length: +1"], b"x"),
+            head([b"Content-Length: 1", b" folded"], b"x"),
+            head([b"Content-Length: 1", b"\tfolded"], b"x"),
+            head([b"Host: a"], b""),                                                  # POST without a length
+            b"POST /bulk/page HTTP/1.1\r\nContent-Length: 0\nX: y\r\n\r\n",         # bare LF
+            b"POST /bulk/page HTTP/1.1\r\nContent-Length: 0\rX: y\r\n\r\n",         # bare CR
+        ]
+        for raw in ambiguous:
+            assert exchange(doist, port, raw) == b"", raw[:60]
+        # Malformed but unambiguous stays an empty 400.
+        assert code(head(length + [b"X: y", b"x: z"])) == b"400"                    # duplicate other header
+        assert code(b"POST bulk HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == b"400"
+        assert code(head(length + [b"Bad Name: y"])) == b"400"
         assert code(b"POST /bulk/page HTTP/1.0\r\nContent-Length: 0\r\n\r\n") == b"400"
         assert code(b"POST /bulk/page?x=1 HTTP/1.1\r\nContent-Length: 0\r\n\r\n") == b"400"
         assert env.service.authority._issued == {} and env.service.fault is None
@@ -512,3 +534,65 @@ def test_r9_drain_mid_write_releases_every_live_reference(tmp_path, world, obser
         assert env.service.streams == [] and env.service.authority._issued == {}
         assert env.service.stopped and all(getattr(r, "opened", False) is False for r in owned
                                            if hasattr(r, "opened"))
+
+
+def test_h2_identical_requests_racing_on_one_root_admit_exactly_once(tmp_path, world):
+    racers = 8
+    with replaying(tmp_path, world) as env:
+        gate = threading.Barrier(racers)
+        results = []
+
+        def race():
+            replay = bs.Replay(env.db, clock=env.clocks.clock)          # an independent handle on the same root
+            gate.wait()
+            try:
+                results.append(replay.admit(epoch=EPOCH, observer=world.observer, request=said(7), dt=NOW))
+            except br.BulkReadError as ex:
+                results.append(ex.reason)
+        threads = [threading.Thread(target=race) for _ in range(racers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert not any(thread.is_alive() for thread in threads)
+        assert sorted(results, key=str) == [NOW + SKEW] + ["unauthorized"] * (racers - 1)
+        assert [k for k in seen(env.db) if k != bs.FLOOR_KEY] == [row(world.observer, said(7), 0)[0]]
+
+
+def test_h2_an_identical_request_during_the_first_reply_is_a_replay_not_busy(tmp_path, world, observerKey):
+    with serving(tmp_path, world, observerKey) as env:
+        signed = bw.pageRequest(sender=observerKey.aid, sign=observerKey.sign, dst=env.aid, epoch=EPOCH,
+                                checkpoint=env.pub.checkpoint, cursor=br.startCursor(env.pub.checkpoint),
+                                dt=env.clocks.utc, nonce=Noncer().qb64)
+        headers = [("HOST", "127.0.0.1:5700"), ("CONTENT-TYPE", "application/cesr"),
+                   ("CONTENT-LENGTH", str(len(signed.body))), ("CESR-ATTACHMENT", signed.attachment.decode()),
+                   ("CESR-DESTINATION", env.aid)]
+
+        def send():
+            return env.service.handle(method="POST", path="/bulk/page", query="", headers=headers, body=signed.body)
+        first = send()
+        assert first.status == 200 and len(env.service.authority._issued) == 1
+        second = send()                                                   # while the first is still unwritten
+        assert (second.status, second.body, second.stream) == (403, b"", None)
+        assert len(env.service.authority._issued) == 1
+        assert len(drain(first)) == first.length and env.service.authority._issued == {}
+        third = send()                                                    # and after it completed
+        assert third.status == 403 and env.diagnostics == []
+
+
+@pytest.mark.parametrize("bad", ["short-row", "short-floor", "regressed-floor", "floor-ahead-of-clock"])
+def test_h2_state_changed_behind_the_handle_fails_closed_in_sweep_and_admit(tmp_path, world, bad):
+    with replaying(tmp_path, world, rows=[row(world.observer, said(1), NOW - 5)]) as env:
+        with env.db.env.begin(write=True) as txn:
+            handle = env.db.env.open_db(bs.SEEN_TABLE, txn=txn, create=False)
+            if bad == "short-row":
+                txn.put(row(world.observer, said(2), 0)[0], b"\x00" * 7, db=handle)
+            elif bad == "short-floor":
+                txn.put(bs.FLOOR_KEY, b"\x00" * 7, db=handle)
+            elif bad == "regressed-floor":
+                txn.put(bs.FLOOR_KEY, (NOW - 2).to_bytes(8, "big"), db=handle)
+            else:
+                txn.put(bs.FLOOR_KEY, (NOW + 1).to_bytes(8, "big"), db=handle)
+        assert reason(env.replay.sweep) == "store-invalid"
+        if bad != "short-row":
+            assert reason(lambda: admit(env, world.observer, said(3))) == "store-invalid"

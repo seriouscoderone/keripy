@@ -42,15 +42,21 @@ _LAYOUT = (
     ("mbx", ("keri", "mbx"), "alias", ""),
     ("acdc", ("keri", "acdc", "reg"), "name", ""),
 )
-# Closed role table (W-97 P7-M1 S.1, W-118 P7-W1 N.2): role token -> the kinds
-# it owns, in target-table order. A mailbox owns no Reger; a watcher owns only
-# its Keeper, Baser and Configer. Neither runs a TCP listener.
+# W-132 · P8-CHO §B: the hosted bulk registrar (P) and observer (O) own
+# Keeper, Baser, Configer and the exact RegBaser keri/acdc/reg[/base]/name.
+_BULK_KINDS = ("ks", "db", "cf", "acdc")
+# Closed role table (W-97 P7-M1 S.1, W-118 P7-W1 N.2, W-135 P8-CHO §N4): role
+# token -> the kinds it owns, in target-table order. A mailbox owns no Reger;
+# a watcher owns only its Keeper, Baser and Configer; the registrar its bulk
+# kinds. None of the three runs a TCP listener. The observer stays a custody
+# target set until wave O.
 _ROLE_KINDS = (
     ("witness", ("ks", "db", "cf", "reg", "mbx")),
     ("mailbox", ("ks", "db", "cf", "mbx")),
     ("watcher", ("ks", "db", "cf")),
+    ("registrar", _BULK_KINDS),
 )
-_NO_TCP_ROLES = frozenset({"mailbox", "watcher"})
+_NO_TCP_ROLES = frozenset({"mailbox", "watcher", "registrar"})
 _RUN_DIR = "run"
 _NODE_LOCK = "node.lock"
 
@@ -157,12 +163,9 @@ def _targets(a, kinds):
 # W-127 · P8-P §B.1: custody also covers a controller's existing private
 # root (Keeper, Baser, Configer only). "client" is a custody target set,
 # never a node role: it stays out of _ROLE_KINDS and role_kinds.
-# W-132 · P8-CHO §B: the hosted bulk registrar (P) and observer (O) are
-# custody target sets in this wave, not node roles: Keeper, Baser, Configer
-# and the exact RegBaser keri/acdc/reg[/base]/name.
-_BULK_KINDS = ("ks", "db", "cf", "acdc")
-_CUSTODY_KINDS = dict(_ROLE_KINDS + (("client", ("ks", "db", "cf")), ("registrar", _BULK_KINDS),
-                                     ("observer", _BULK_KINDS)))
+# W-132 · P8-CHO §B: the observer (O) is a custody target set here, not a
+# node role; the registrar (P) is both since W-135.
+_CUSTODY_KINDS = dict(_ROLE_KINDS + (("client", ("ks", "db", "cf")), ("observer", _BULK_KINDS)))
 
 
 def custody_targets(*, head_dir, name, base, alias, role):
