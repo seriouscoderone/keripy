@@ -25,7 +25,9 @@ any owned sidecar, snapshot every reachable owner, retry Doist.exit and each nes
 on the remaining deeds within a fixed bound, then run the independent owner
 closers in reverse. Clean release needs separate resource evidence: every
 snapshotted socket closed and no socket descriptor beyond the pre-graph
-census, and a quiescent graph (W-138: the observer's worker joined).
+census, and no owner closer reporting unproven quiescence (W-138: a closer
+returning False, such as the observer's settle when its worker did not join,
+even when prepare refused and the graph never reached run_node).
 Otherwise custody (stores, record, claims and node lock) is retained until
 process teardown and the result is never a clean success.
 
@@ -646,12 +648,10 @@ class _Node:
                     break                                         # no progress
             quiet = _remaining(doist, owners) == 0
         for close in reversed(stack):
-            attempt(close)
-        quiescent = None if graph is None else getattr(graph, "quiescent", None)
-        if quiescent is not None:
-            settled = []
-            attempt(lambda: settled.append(quiescent() is True))
-            quiet = quiet and settled == [True]          # W-138: a worker not joined retains custody
+            results = []
+            if attempt(lambda: results.append(close())) and results[0] is False:
+                session.cleanup_failed = True
+                quiet = False                # W-138: quiescence unproven by its owner retains custody
         extra = _socket_census() - census
         if self.daemon is not None:
             mine = self.daemon.control_fds()             # control clients outlive the graph by design

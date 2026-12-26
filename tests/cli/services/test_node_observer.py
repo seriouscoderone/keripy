@@ -250,6 +250,45 @@ def test_n5_a_worker_that_cannot_be_joined_retains_custody(sandbox, remotes, bul
     monkeypatch.undo()
 
 
+@pytest.mark.parametrize("joined", [True, False])
+def test_n5_a_refusal_after_the_worker_started_settles_it_and_a_failed_join_retains_custody(sandbox, remotes, bulk,
+                                                                                            monkeypatch, joined):
+    """W-138 review B1: prepare refuses after begin (setupObserver fails), so
+    run_node never sees a graph. The settle closer still retires and joins
+    the worker; a failed join holds every custody even without a graph."""
+    x = provisioned(sandbox, remotes, bulk)
+    seen, released = {}, []
+    real_begin, real_finish, real_release = bo.SyncWorker.begin, bo.SyncWorker.finish, nc._ObservedLease.release
+
+    def begin(worker, timeout):
+        seen["reason"] = real_begin(worker, timeout)
+        return seen["reason"]
+
+    def finish(worker, bound):
+        seen["real"] = real_finish(worker, bound)
+        seen["alive"] = worker.is_alive()
+        return joined and seen["real"]
+
+    def broken(**kwa):
+        raise ValueError("listener")
+
+    def release(lease, *pa, **kw):
+        released.append(1)
+        return real_release(lease, *pa, **kw)
+    monkeypatch.setattr(bo.SyncWorker, "begin", begin)
+    monkeypatch.setattr(bo.SyncWorker, "finish", finish)
+    monkeypatch.setattr(bo, "setupObserver", broken)
+    monkeypatch.setattr(nc._ObservedLease, "release", release)
+    out, published = run(x.O, x.oreq, "observer", x.oaid, duration=0.5)
+    assert failed(out) == STATE and published == []
+    assert seen == {"reason": None, "real": True, "alive": False}     # started, then retired and joined by settle
+    if joined:
+        assert released == [1] and out.observation.cleanup == "complete"
+    else:
+        assert released == [] and out.observation.network == "unknown"      # custody retained, never released
+        assert out.observation.cleanup == "failed"
+
+
 def test_the_observer_driver_surface_matches_the_other_roles():
     for name in ("prepare", "check_ready", "sidecar", "Refusal", "Graph"):
         assert hasattr(nob, name)

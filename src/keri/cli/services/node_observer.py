@@ -39,10 +39,13 @@ acknowledgment and liveness, and the doers bound to them. It returns the
 ready-v5 object, which carries no OOBI, or raises Refusal. sidecar names
 R/run/bulk-reader.json and its canonical {aid, generation, epoch} document,
 the per-start 64-hex lookup challenge, which node_runtime publishes before
-ready and retires first at drain. retire and quiescent are node_runtime's
-drain hooks: retire invalidates the challenge and halts the worker first, and
-quiescent is False until the worker's cooperative join succeeded. A failed
-join therefore retains every custody.
+ready and retires first at drain. retire is node_runtime's first drain hook:
+it invalidates the challenge and halts the worker. The settle closer, which
+prepare registers before the worker starts, retires too and then joins the
+worker cooperatively. It returns False when the join (or the worker's own
+mirror close) did not succeed, which node_runtime treats as unproven
+quiescence and so retains every custody, even when prepare refused after the
+start and no graph ever reached node_runtime (W-138 review B1).
 
 Private internal module.
 """
@@ -82,7 +85,7 @@ class Graph:
     the listener, its app, the service and its worker, and every owned
     resource."""
 
-    __slots__ = ("hby", "hab", "aid", "doers", "owned", "http", "tcp", "app", "service", "worker", "joined")
+    __slots__ = ("hby", "hab", "aid", "doers", "owned", "http", "tcp", "app", "service", "worker")
 
     def __init__(self):
         self.hby = self.hab = self.aid = None
@@ -90,7 +93,6 @@ class Graph:
         self.owned = []          # (resource, closer) in construction order
         self.http = self.app = self.service = self.worker = None
         self.tcp = None          # an observer never runs a TCP listener
-        self.joined = None       # the worker's cooperative join: None until settled
 
     def dynamic(self):
         """O holds no dynamic client on main: the worker's one owned page
@@ -104,10 +106,6 @@ class Graph:
             self.service.stop()
         if self.worker is not None:
             self.worker.halt()
-
-    def quiescent(self):
-        """True only once the worker joined cleanly (or never started)."""
-        return self.worker is None or self.joined is True
 
 
 def _pin(policy):
@@ -199,9 +197,7 @@ def prepare(address, *, expected_aid, stores, config, passcode, register, diagno
 
     def settle():
         graph.retire()
-        graph.joined = worker.finish(bo.JOIN_SECONDS)
-        if not graph.joined:
-            raise RuntimeError("observer worker not joined")     # custody is retained
+        return worker.finish(bo.JOIN_SECONDS) is True             # False: node_runtime retains custody
     register(settle)                     # registered before the start: drain always settles the worker
     reason = worker.begin(bo.STARTUP_SECONDS)                     # the transfer: main never reads the Baser again
     if reason is not None:
