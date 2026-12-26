@@ -62,9 +62,9 @@ def test_installed_sidecars_are_the_only_upgraded_leaves(baseline):
     assert all(name.endswith(".spec.json") for name in names) and len(names) == len(set(names))
     assert {"capabilities.spec.json", "schema.spec.json"} <= set(names)
     assert len(baseline.seed_paths) == BASELINE_LEAVES
-    # W-87 (ADR-011 C), W-91 (ADR-011 D): the four node leaves are the new upgraded leaves outside the
-    # seed besides discovery.
-    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",)} | set(NODE_LEAVES)
+    # W-87 (ADR-011 C), W-91 (ADR-011 D): the four node leaves, and W-128 (P8-P) the five offline custody
+    # leaves, are the new upgraded leaves outside the seed besides discovery.
+    assert baseline.upgraded - baseline.seed_paths <= {("capabilities",), ("schema",)} | set(ALL_NODE_LEAVES)
     assert len(baseline.tables.commands) == len(baseline.seed_paths | baseline.upgraded)
     assert {tuple(d["path"]) for d in baseline.tables.commands if d["status"] == "upgraded"} == baseline.upgraded
     assert all(d["status"] == "legacy" for d in baseline.tables.commands
@@ -152,6 +152,10 @@ def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
 _NODE_ALL = ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]
 NODE_LEAVES = (("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop"))
 D_LEAVES = NODE_LEAVES[1:]
+# W-128 (P8-P sections A and E): the five offline custody leaves and their two subgroups.
+CUSTODY_LEAVES = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+ALL_NODE_LEAVES = NODE_LEAVES + CUSTODY_LEAVES
 
 
 def _node(path, **over):
@@ -189,9 +193,10 @@ def _refused_replacing(baseline, path, name, text):
 
 def test_the_installed_node_descriptors_are_the_only_node_leaves(baseline):
     node = sorted(p for p in baseline.upgraded if p[0] == "node")
-    assert node == sorted(NODE_LEAVES) and ("node",) in baseline.tables.groups
+    assert node == sorted(ALL_NODE_LEAVES) and len(node) == 9 and ("node",) in baseline.tables.groups
+    assert {("node", "client"), ("node", "mailbox")} <= set(baseline.tables.groups)
     assert not any(p[0] == "node" for p in baseline.seed_paths)
-    for path in NODE_LEAVES:
+    for path in ALL_NODE_LEAVES:
         assert baseline.tables.by_path[path]["status"] == "upgraded"
 
 
@@ -255,3 +260,99 @@ def test_a_second_node_descriptor_is_a_duplicate(baseline, path):
     # genuine duplicate controls: an otherwise valid copy beside the installed sidecar
     _refused(baseline, "x/node-%s.spec.json" % path[1], _node(path))
     _replacing(baseline, path, [("x/node-%s.spec.json" % path[1], _node(path))])      # alone it compiles
+
+
+# ---------------------------------------------------------------------------
+# W-128 (P8-P section E): each custody path compiles only with its exact
+# contract: formats, features, exit codes, effects, protocol versions, the
+# closed parameter set, no environment, no runtime-control or secret flag,
+# and the frozen private result document.
+# ---------------------------------------------------------------------------
+
+def _installed(baseline, path):
+    return next(json.loads(text) for _, text in baseline.sidecars if tuple(json.loads(text)["path"]) == path)
+
+
+def _custody(baseline, path, change):
+    descriptor = json.loads(json.dumps(_installed(baseline, path)))
+    change(descriptor)
+    return json.dumps(descriptor)
+
+
+@pytest.mark.parametrize("path", CUSTODY_LEAVES)
+def test_each_installed_custody_descriptor_recompiles_alone(baseline, path):
+    tables = _replacing(baseline, path, [("node/c.spec.json", json.dumps(_installed(baseline, path)))])
+    assert tables.by_path[path]["status"] == "upgraded"
+
+
+def _add_param(name, flag, *, secret=False, env=()):
+    def change(d):
+        d["parameters"].append({"name": name, "flags": [flag], "arity": "1", "secret": secret, "env": list(env)})
+        d["input_schema"]["properties"][name] = {"type": "string"}
+    return change
+
+
+_CUSTODY_DRIFT = [
+    ("formats", lambda d: d.update(formats=["human", "json", "ndjson"])),
+    ("features", lambda d: d.update(features=["--yes", "--dry-run"])),
+    ("item schema", lambda d: d.update(item_schema={"type": "object"})),
+    ("exit codes", lambda d: d.update(exit_codes=[0, 1, 2, 3, 4, 5, 6, 7, 8])),
+    ("blank summary", lambda d: d.update(summary="  ")),
+    ("result id", lambda d: d["result_schema"].update({"$id": "urn:kli:node-custody-result:v2"})),
+    ("env", lambda d: d["parameters"][0].update(env=["KLI_HEAD_DIR"])),
+    ("two flags", lambda d: d["parameters"][0].update(flags=d["parameters"][0]["flags"] + ["--hd"])),
+    ("extra property", lambda d: d["input_schema"]["properties"].update(extra={"type": "string"})),
+    ("dry-run flag", _add_param("preview", "--dry-run")),
+    ("confirm-token flag", _add_param("token", "--confirm-token")),
+    ("timeout flag", _add_param("limit", "--timeout")),
+    ("node selector", _add_param("node", "--node")),
+    ("passcode file flag", _add_param("source", "--passcode-file")),
+    ("salt flag", _add_param("salt", "--salt")),
+    ("secret parameter", _add_param("code", "--code", secret=True)),
+]
+
+
+@pytest.mark.parametrize("path", CUSTODY_LEAVES)
+@pytest.mark.parametrize("label,change", _CUSTODY_DRIFT, ids=[label for label, _ in _CUSTODY_DRIFT])
+def test_a_drifted_custody_descriptor_fails_closed(baseline, path, label, change):
+    _refused_replacing(baseline, path, "node/d.spec.json", _custody(baseline, path, change))
+
+
+@pytest.mark.parametrize("path,effects", [
+    (("node", "init"), ["read", "local-write"]), (("node", "provision"), ["read", "local-write"]),
+    (("node", "mailbox", "revise"), ["read", "local-write"]),
+    (("node", "client", "provision"), ["read", "local-write", "kel-irreversible"]),
+    (("node", "mailbox", "deny"), ["read", "local-write", "kel-irreversible"]),
+    (("node", "init"), ["read", "local-write", "kel-irreversible", "network-coord"])])
+def test_custody_paths_with_other_effects_fail_closed(baseline, path, effects):
+    mutability = effects[-1]
+    _refused_replacing(baseline, path, "node/e.spec.json",
+                       _custody(baseline, path, lambda d: d.update(effects=effects, mutability=mutability)))
+
+
+@pytest.mark.parametrize("path,emits", [
+    (("node", "init"), []), (("node", "provision"), ["2.0"]), (("node", "mailbox", "deny"), ["2.0"])])
+def test_custody_protocol_versions_are_exact(baseline, path, emits):
+    _refused_replacing(baseline, path, "node/p.spec.json", _custody(
+        baseline, path, lambda d: d.update(protocol_versions={"reads": ["2.0"], "emits": emits})))
+
+
+@pytest.mark.parametrize("path,role", [(("node", "client", "provision"), "--role"),
+                                       (("node", "mailbox", "deny"), "--role")])
+def test_only_init_and_provision_take_a_role(baseline, path, role):
+    _refused_replacing(baseline, path, "node/r.spec.json", _custody(baseline, path, _add_param("role", role)))
+
+
+@pytest.mark.parametrize("path", [("node", "client"), ("node", "mailbox"), ("node", "client", "list"),
+                                  ("node", "mailbox", "clear"), ("node", "witness", "provision"),
+                                  ("node", "mailbox", "deny", "extra"), ("node", "Init")])
+def test_an_unreserved_custody_like_path_fails_closed(baseline, path):
+    descriptor = json.loads(json.dumps(_installed(baseline, ("node", "mailbox", "deny"))))
+    descriptor.update(path=list(path), command="kli " + " ".join(path))
+    _refused(baseline, "node/u.spec.json", json.dumps(descriptor))
+
+
+@pytest.mark.parametrize("path", CUSTODY_LEAVES)
+def test_a_second_custody_descriptor_is_a_duplicate(baseline, path):
+    text = json.dumps(_installed(baseline, path))
+    _refused(baseline, "x/custody.spec.json", text)

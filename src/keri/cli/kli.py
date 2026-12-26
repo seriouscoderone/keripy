@@ -922,6 +922,8 @@ def _dispatch_upgraded(renderer, lexed, flags, mode):
     through rendering. No legacy parser, LegacyRun or static write profile
     wraps a typed operation: its declared access graph governs execute()."""
     prepared = dispatching.prepare(lexed, mode)
+    if dispatching.is_node_custody(prepared.path):
+        return _dispatch_custody(renderer, prepared, flags)
     if dispatching.is_node_service(prepared.path):
         return _dispatch_node(renderer, prepared, flags)
     budget = start_budget(flags)
@@ -961,6 +963,36 @@ def _dispatch_node(renderer, prepared, flags):
             code = dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
     if not isinstance(code, int) or isinstance(code, bool):
         dispatching._clear(code)                     # a control record never reaches a node branch caller
+        return renderer.error(errors.internal_error()) if not renderer.terminal else dispatching._late(renderer)
+    if latch.restore_failed:
+        if renderer.terminal or not renderer.mode.machine:
+            renderer.diagnostic("INTERNAL_ERROR: a signal handler could not be restored")
+            return errors.EXIT_CODES[errors.Category.INTERNAL]
+        return renderer.error(errors.internal_error())
+    return code
+
+
+def _dispatch_custody(renderer, prepared, flags):
+    """W-128 / P8-P sections A and E: the offline custody branch, after
+    metadata admission and before the online node branch. Every input-free
+    decision comes first (S1 refusals and syntax, usage 2, even with --yes;
+    then consent and the passcode source, exit 8). Then both frozen private
+    schemas and the descriptor's result schema are verified, before any
+    input. The one 120 s budget starts from main's own monotonic start, and
+    the flag-only SIGINT/SIGTERM observers span adapter loading, input,
+    execution and rendering. No legacy parser, LegacyRun, input gate,
+    online child or write planner is involved; the central boundary and the
+    single-terminal guard of dispatching.invoke are."""
+    from .common import node_custody_options, node_options
+    request = node_custody_options.admit(prepared, flags, os.environ)
+    schemas = node_custody_options.load_schemas(prepared.spec)
+    budget = node_custody_options.budget(renderer.started)
+    with node_options.signal_observer(budget.cancel) as latch:
+        adapter = dispatching.resolve_adapter(prepared)
+        with node_custody_options.bind(request, schemas=schemas, observe=latch.observe):
+            code = dispatching.invoke(adapter, prepared, flags=flags, budget=budget, renderer=renderer)
+    if not isinstance(code, int) or isinstance(code, bool):
+        dispatching._clear(code)                     # a control record never reaches a custody caller
         return renderer.error(errors.internal_error()) if not renderer.terminal else dispatching._late(renderer)
     if latch.restore_failed:
         if renderer.terminal or not renderer.mode.machine:

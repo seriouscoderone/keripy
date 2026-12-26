@@ -67,6 +67,10 @@ setup(
             'node-profile-v3.schema.json',
             'node-ready-v3.schema.json',
             'node-run-result-v3.schema.json',
+            # W-128 (P8-P section D, keripy-wt-arch 6b7dd218): the frozen
+            # private offline custody manifest and result documents.
+            'node-custody-manifest-v1.schema.json',
+            'node-custody-result-v1.schema.json',
         ],
         **{
             name: ['*.spec.json']

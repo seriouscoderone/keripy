@@ -88,8 +88,10 @@ def test_catalog_is_the_97_baseline_leaves_plus_installed_sidecars_sorted_and_un
     assert upgraded == sorted(set(upgraded)) and {"capabilities", "schema"} <= set(upgraded)
     assert LEGACY not in upgraded, "the legacy-runtime fixture must stay a legacy leaf"
     # W-87/Q3 (#4104), W-91 (#4222): discovery plus the four ADR-011 node leaves (C run; D start,
-    # status, stop) are the only upgraded leaves outside the seed.
-    node = {"node run", "node start", "node status", "node stop"}
+    # status, stop) and, W-128 (P8-P section A, W-128/Q2 ruling #5668), the five offline custody
+    # leaves are the only upgraded leaves outside the seed.
+    node = {"node run", "node start", "node status", "node stop", "node init", "node provision",
+            "node client provision", "node mailbox revise", "node mailbox deny"}
     assert node <= set(upgraded) and not node & set(BASELINE_PATHS)
     assert set(upgraded) - set(BASELINE_PATHS) <= {"capabilities", "schema"} | node, \
         "new leaves arrive only as discovery sidecars or the ADR-011 node sidecars"

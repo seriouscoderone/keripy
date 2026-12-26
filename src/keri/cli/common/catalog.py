@@ -315,15 +315,63 @@ _NODE_EFFECTS = {
 }
 _NODE_FORBIDDEN_FLAGS = frozenset({"--dry-run", "--confirm-token", "--once", "--timeout", "--passcode"})
 
+# W-128 (P8-P section E, keripy-wt-arch 6b7dd218): exactly five offline custody
+# leaves join the four service paths, nine node leaves in all. Each is an
+# upgraded descriptor with the packet's maximal effect class (imported KELs
+# included; no TEL or network capability), human and JSON formats, --yes as
+# its only feature, the fixed exit codes, no item schema, no environment
+# name and no secret, profile, address-default, timeout or passcode option.
+# Only init and provision take --role. The adapter (common/node_custody_options)
+# additionally requires the descriptor to equal its own closed contract and
+# the result schema to be the whole frozen result document.
+NODE_CUSTODY_PATHS = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
+                      ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+_KEL_EFFECTS = frozenset({"read", "local-write", "kel-irreversible"})
+_LOCAL_EFFECTS = frozenset({"read", "local-write"})
+_NODE_EFFECTS.update({
+    ("node", "init"): ("kel-irreversible", _KEL_EFFECTS),
+    ("node", "provision"): ("kel-irreversible", _KEL_EFFECTS),
+    ("node", "client", "provision"): ("local-write", _LOCAL_EFFECTS),
+    ("node", "mailbox", "revise"): ("kel-irreversible", _KEL_EFFECTS),
+    ("node", "mailbox", "deny"): ("local-write", _LOCAL_EFFECTS),
+})
+_CUSTODY_FORBIDDEN_FLAGS = _NODE_FORBIDDEN_FLAGS | frozenset({
+    "--node", "--lock-timeout", "--startup-timeout", "--passcode-file", "--passcode-fd", "--nopasscode",
+    "--salt", "--seed", "--aeid", "--duration", "--ready-file", "--generation", "--non-interactive"})
+_CUSTODY_ROLE_PATHS = frozenset({("node", "init"), ("node", "provision")})
+_CUSTODY_RESULT_ID = "urn:keri:kli:node-custody-result:1"
+_CUSTODY_EXIT_CODES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 130]
+
 
 def _check_node_descriptor(d, path, flags):
-    if path not in NODE_SERVICE_PATHS or d["status"] != "upgraded":
+    if path not in NODE_SERVICE_PATHS + NODE_CUSTODY_PATHS or d["status"] != "upgraded":
         raise _invalid("node path")
     mutability, effects = _NODE_EFFECTS[path]
     if d["mutability"] != mutability or set(d["effects"]) != effects:
         raise _invalid("node effects")
     if flags & _NODE_FORBIDDEN_FLAGS or any(p["secret"] for p in d["parameters"]):
         raise _invalid("node controls")
+    if path in NODE_CUSTODY_PATHS:
+        _check_custody_descriptor(d, path, flags)
+
+
+def _check_custody_descriptor(d, path, flags):
+    """W-128: the per-path closed shape of an offline custody leaf."""
+    if (d["formats"] != ["human", "json"] or d["features"] != ["--yes"] or d["item_schema"] is not None
+            or d["exit_codes"] != _CUSTODY_EXIT_CODES or not d["summary"].strip()):
+        raise _invalid("custody fields")
+    emits = ["2.0"] if path == ("node", "init") else []
+    if d["protocol_versions"] != {"reads": ["2.0"], "emits": emits}:
+        raise _invalid("custody protocol versions")
+    if flags & _CUSTODY_FORBIDDEN_FLAGS or ("--role" in flags) != (path in _CUSTODY_ROLE_PATHS):
+        raise _invalid("custody controls")
+    if any(p["env"] or len(p["flags"]) != 1 for p in d["parameters"]):
+        raise _invalid("custody parameters")
+    if set(d["input_schema"].get("properties", {})) != {p["name"] for p in d["parameters"]}:
+        raise _invalid("custody input")
+    result = d["result_schema"]
+    if not isinstance(result, dict) or result.get("$id") != _CUSTODY_RESULT_ID:
+        raise _invalid("custody result")
 
 
 # ---------------------------------------------------------------------------

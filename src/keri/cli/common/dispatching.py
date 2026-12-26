@@ -34,7 +34,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 
 from . import errors
 from . import catalog
@@ -65,6 +65,23 @@ NODE_SERVICE_PATHS = frozenset(catalog.NODE_SERVICE_PATHS)
 def is_node_service(path):
     """True only for one of the four reserved node service paths."""
     return tuple(path) in NODE_SERVICE_PATHS
+
+
+# W-128 (P8-P section E): the five offline custody paths have their own
+# predicate, tested before the online node branch. A custody path never
+# reaches the online child, the normal write planner or the legacy parser.
+NODE_CUSTODY_PATHS = frozenset(catalog.NODE_CUSTODY_PATHS)
+
+
+def is_node_custody(path):
+    """True only for one of the five offline node custody paths."""
+    return tuple(path) in NODE_CUSTODY_PATHS
+
+
+def _silent_error(parser, message):
+    """A custody leaf's parse failure: no usage text or argparse message,
+    which can quote a rejected value, reaches stderr (P8-P section A)."""
+    raise SystemExit(2)
 
 
 def module_name(path):
@@ -131,6 +148,8 @@ def prepare(lexed, mode):
         raise errors.usage_error("UNSUPPORTED_CAPABILITY", resource_type="command")
     tokens = list(lexed.argv)[len(lexed.path):]
     parser = catalog.build_parser(spec)
+    if is_node_custody(lexed.path):
+        parser.error = MethodType(_silent_error, parser)
     try:
         namespace, extras = parser.parse_known_args(tokens)
     except SystemExit:

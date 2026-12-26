@@ -601,3 +601,79 @@ def test_i_installed_scratch_leaf_runs_cold_with_the_same_routing(scratch, tmp_p
     assert human.returncode == 0 and human.stdout == "legacy line from the delegated doer\n", human.stderr[-600:]
     machine = subprocess.run([py, "-I", "-c", entry, "w36deleg", "--output", "json"], **run)
     assert machine.returncode == 2 and json.loads(machine.stdout)["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+
+# ---------------------------------------------------------------------------
+# W-128 (P8-P section F): the five offline custody paths have their own
+# predicate and branch, tested before the online node branch, and their
+# argparse failures print nothing (no usage text, no echoed value).
+# ---------------------------------------------------------------------------
+
+CUSTODY = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
+           ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+
+
+def test_custody_predicate_names_exactly_the_five_offline_paths():
+    from keri.cli.common import catalog, dispatching
+    assert tuple(catalog.NODE_CUSTODY_PATHS) == CUSTODY
+    assert dispatching.NODE_CUSTODY_PATHS == frozenset(CUSTODY)
+    for path in CUSTODY:
+        assert dispatching.is_node_custody(path) and not dispatching.is_node_service(path)
+        assert dispatching.is_node_custody(list(path))
+    for path in catalog.NODE_SERVICE_PATHS:
+        assert not dispatching.is_node_custody(path)
+    for path in [("node",), ("node", "client"), ("node", "mailbox"), ("node", "client", "provision", "x"),
+                 ("node", "mailbox", "clear"), ("init",), ("provision",), ("vc", "issue")]:
+        assert not dispatching.is_node_custody(path)
+    assert [dispatching.module_name(p) for p in CUSTODY] == [
+        "keri.cli.commands.node.init", "keri.cli.commands.node.provision",
+        "keri.cli.commands.node.client.provision", "keri.cli.commands.node.mailbox.revise",
+        "keri.cli.commands.node.mailbox.deny"]
+
+
+@pytest.mark.parametrize("path", CUSTODY)
+@pytest.mark.parametrize("tail", [["--yes=W128SECRETVALUE"], ["--head-dir"], ["--expected-aid"]])
+def test_custody_parse_failures_print_nothing(capsys, path, tail):
+    from keri.cli.common import catalog, dispatching
+    from keri.cli.common.outputting import OutputMode
+    lexed = catalog.lex(list(path) + tail)
+    with pytest.raises(errors.KliError) as e:
+        dispatching.prepare(lexed, OutputMode.JSON)
+    out, err = capsys.readouterr()
+    assert e.value.exit_code == 2 and out == "" and err == ""
+    assert "W128SECRETVALUE" not in repr(e.value) + str(e.value)
+
+
+def test_the_silent_parser_is_installed_only_for_custody_paths(monkeypatch):
+    from keri.cli.common import catalog, dispatching
+    from keri.cli.common.outputting import OutputMode
+    built = []
+    real = catalog.build_parser
+
+    def spy(spec):
+        parser = real(spec)
+        built.append((tuple(spec["path"]), parser))
+        return parser
+    monkeypatch.setattr(catalog, "build_parser", spy)
+    for argv in (["node", "status", "--head-dir", "/srv/w128x"], ["node", "mailbox", "deny", "--yes"]):
+        try:
+            dispatching.prepare(catalog.lex(argv), OutputMode.JSON)
+        except errors.KliError:
+            pass
+    status, deny = built
+    assert getattr(status[1].error, "__func__", None) is not dispatching._silent_error
+    assert deny[1].error.__func__ is dispatching._silent_error
+
+
+@pytest.mark.parametrize("path", CUSTODY)
+def test_custody_routes_to_its_own_branch_before_the_online_node_branch(monkeypatch, path):
+    from keri.cli import kli
+    from keri.cli.common import dispatching
+    seen = []
+    prepared = dispatching.Prepared(path=path, spec={}, parsed={}, module=dispatching.module_name(path), tokens=())
+    monkeypatch.setattr(dispatching, "prepare", lambda lexed, mode: prepared)
+    monkeypatch.setattr(kli, "_dispatch_custody", lambda r, p, f: seen.append(("custody", p.path)) or 0)
+    monkeypatch.setattr(kli, "_dispatch_node", lambda *a: seen.append("node") or 1)
+    monkeypatch.setattr(dispatching, "resolve_adapter", lambda *a: seen.append("finite") or None)
+    assert kli._dispatch_upgraded(None, None, None, None) == 0
+    assert seen == [("custody", path)]
