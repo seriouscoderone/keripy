@@ -286,8 +286,8 @@ def test_the_driver_surface_matches_the_witness_and_mailbox_drivers():
 
 
 def test_the_registry_maps_witness_mailbox_and_watcher_with_result_versions():
-    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa}
-    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3"}
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa, "registrar": nr.node_registrar}
+    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"}
 
 
 def test_the_driver_builds_no_witness_mailbox_tel_tcp_or_cli_component():
