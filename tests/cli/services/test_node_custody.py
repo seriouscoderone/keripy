@@ -1251,3 +1251,47 @@ def test_f7_init_and_provision_open_no_socket_and_store_no_passcode(sandbox, rem
     for top, _dirs, files in os.walk(R):
         blobs += [open(os.path.join(top, n), "rb").read() for n in files]
     assert not any(PASS.encode() in b for b in blobs)
+
+
+# ---------------------------------------------------------------------------
+# W-130 (W-129/D1): the import boundary of the fence predicate's importers
+# ---------------------------------------------------------------------------
+
+FORBIDDEN = ("keri.db", "keri.app", "keri.core", "keri.vdr", "keri.cli.common", "keri.cli.commands",
+             "keri.cli.services.node_runtime", "keri.cli.services.node_witness",
+             "keri.cli.services.node_admission")
+
+
+def _fresh(code):
+    from keri.cli.services import node_control
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                         env=node_control.trusted_env(), cwd="/", timeout=60)
+    assert out.returncode == 0, out.stderr[-600:]
+    return out.stdout.strip()
+
+
+@pytest.mark.parametrize("modules", [
+    ("keri.cli.services.node_control", "keri.cli.services.node_daemon"),
+    ("keri.cli.services.node_custody",),
+    ("keri.cli.services.node_coordination", "keri.cli.services.node_custody", "keri.cli.services.node_daemon"),
+], ids=["control+daemon", "custody", "coordination+custody+daemon"])
+def test_w130_a_fresh_import_of_the_fence_importers_loads_no_store_core_or_adapter(modules):
+    code = ("import sys\n"
+            + "".join(f"import {m}\n" for m in modules)
+            + f"print(sorted(k for k in sys.modules if k.split('.')[0] == 'lmdb' or k.startswith({FORBIDDEN!r})"
+            + " or k == 'keri.cli.services.node_enrollment'))\n")
+    assert _fresh(code) == "[]"
+
+
+def test_w130_the_enrollment_module_loads_on_first_custody_use_and_is_the_real_module():
+    code = ("import sys\n"
+            "from keri.cli.services import node_custody as c\n"
+            "assert 'keri.cli.services.node_enrollment' not in sys.modules\n"
+            "frame = c._ne.verify_frame\n"
+            "import keri.cli.services.node_enrollment as e\n"
+            "assert frame is e.verify_frame and c._ne.ManifestError is e.ManifestError\n"
+            "try:\n"
+            "    c._ne.no_such_name\n"
+            "except AttributeError:\n"
+            "    print('ok')\n")
+    assert _fresh(code) == "ok"

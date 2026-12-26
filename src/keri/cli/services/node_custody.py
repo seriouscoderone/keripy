@@ -333,7 +333,20 @@ import secrets
 from dataclasses import dataclass
 
 from . import node_coordination as _nc
-from . import node_enrollment as _ne
+class _Enrollment:
+    """node_enrollment, imported on first attribute use. The fence predicate
+    and its importers (node_coordination, node_daemon) then load no keri.core,
+    keri.db or lmdb at import time; only a custody call (execute and the
+    session, after validation) needs the parser and the store helpers."""
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        from . import node_enrollment
+        return getattr(node_enrollment, name)
+
+
+_ne = _Enrollment()
 from .node_planning import custody_targets as _custody_targets
 from .types import ExecutionBudget, Observation, ServiceOutcome
 
