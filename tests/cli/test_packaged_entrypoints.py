@@ -133,10 +133,11 @@ def test_r_installed_capabilities_and_schema_run_cleanly(built):
     env = json.loads(r.stdout)
     assert env["ok"] is True and env["command"] == "kli capabilities"
     paths = [" ".join(d["path"]) for d in env["data"]["commands"]]
-    # P8-P Wave 3 (W-129): 103 plus the five offline custody leaves
-    assert "status" in paths and "klid" not in paths and len(paths) == 108 and "node run" in paths
+    # P8-P Wave 3 (W-129): 103 plus the five offline custody leaves; P8-CHO C and B join (W-134): plus
+    # the registrar and observer revise leaves
+    assert "status" in paths and "klid" not in paths and len(paths) == 110 and "node run" in paths
     assert {"node start", "node status", "node stop"} <= set(paths)          # Wave D Join (W-92)
-    assert {" ".join(p) for p in P8_LEAVES} <= set(paths)
+    assert {" ".join(p) for p in P8_LEAVES + CHO_LEAVES} <= set(paths)
     r = _installed_kli(built, ["schema", "status", "--output", "json"])
     assert r.returncode == 0, (r.stdout[:200], r.stderr[-400:])
     assert json.loads(r.stdout)["ok"] is True
@@ -187,6 +188,25 @@ P8_SCHEMA_DIGESTS = {
         "1654e062de664c65f68a2c041944218e48af4ec4a0988e3776452c13a96ed02e"}
 P8_LEAVES = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
              ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+# P8-CHO C and B join (W-134): the two bulk revise leaves (init and provision gain two roles)
+CHO_LEAVES = (("node", "registrar", "revise"), ("node", "observer", "revise"))
+# ... the capture and policy libraries, the services, the adapters and both bulk schemas ship the same way
+CHO_MODULES = ("keri/acdc/bulkcapture.py", "keri/acdc/bulkpolicy.py", "keri/acdc/bulkreading.py",
+               "keri/acdc/mirroring.py", "keri/cli/services/node_custody.py", "keri/cli/services/node_enrollment.py",
+               "keri/cli/services/node_planning.py", "keri/cli/services/node_admission.py",
+               "keri/cli/common/node_custody_options.py",
+               "keri/cli/commands/node/registrar/__init__.py", "keri/cli/commands/node/registrar/revise.py",
+               "keri/cli/commands/node/registrar/revise.spec.json",
+               "keri/cli/commands/node/observer/__init__.py", "keri/cli/commands/node/observer/revise.py",
+               "keri/cli/commands/node/observer/revise.spec.json",
+               "keri/cli/common/schemas/node-bulk-manifest-v1.schema.json",
+               "keri/cli/common/schemas/node-bulk-result-v1.schema.json")
+# W-133 F0: the frozen bulk digests (one final LF included)
+CHO_SCHEMA_DIGESTS = {
+    "keri/cli/common/schemas/node-bulk-manifest-v1.schema.json":
+        "3760ba06b76571b2f9162972e861b65f9c798fedaeba005884269b9afbd2ea3d",
+    "keri/cli/common/schemas/node-bulk-result-v1.schema.json":
+        "3af5ecee2a1f8de1f41673ff0ca6f9e4b4f58a0bfc861550598f469f403fb88b"}
 
 
 def _installed_python(built, code):
@@ -196,7 +216,7 @@ def _installed_python(built, code):
                           env=_pkg._cold_env(built["home"]))
 
 
-@pytest.mark.parametrize("modules", [M1_MODULES, W1_MODULES, P8_MODULES], ids=["m1", "w1", "p8"])
+@pytest.mark.parametrize("modules", [M1_MODULES, W1_MODULES, P8_MODULES, CHO_MODULES], ids=["m1", "w1", "p8", "cho"])
 def test_f7_wheel_sdist_and_install_carry_the_service_modules_byte_for_byte(built, modules):
     local = {rel: (ROOT / "src" / rel).read_bytes() for rel in modules}
     with zipfile.ZipFile(built["wheel"]) as z:
@@ -210,22 +230,26 @@ def test_f7_wheel_sdist_and_install_carry_the_service_modules_byte_for_byte(buil
     assert {rel: (site / rel).read_bytes() for rel in modules} == local
 
 
-def test_f7_the_installed_catalog_has_nine_node_leaves_and_three_roles(built):
+def test_f7_the_installed_catalog_has_eleven_node_leaves_and_five_custody_roles(built):
     """W1 join (W-120): the installed catalog offers the watcher role beside
     witness and mailbox, with the ready-v3 schema appended after v1 and v2.
     P8-P Wave 3 (W-129): the five offline custody leaves join the four online
-    ones; no other node leaf exists."""
+    ones. P8-CHO C and B join (W-134): the registrar and observer revise
+    leaves join them, and init and provision offer the two bulk roles after
+    the three service roles; run and start still offer only the three. No
+    other node leaf exists."""
     r = _installed_kli(built, ["capabilities", "--output", "json"])
     assert r.returncode == 0 and r.stderr == "", r.stderr[-400:]
     paths = sorted(" ".join(d["path"]) for d in json.loads(r.stdout)["data"]["commands"])
     assert [p for p in paths if p.startswith("node ")] == [
-        "node client provision", "node init", "node mailbox deny", "node mailbox revise", "node provision",
-        "node run", "node start", "node status", "node stop"]
+        "node client provision", "node init", "node mailbox deny", "node mailbox revise",
+        "node observer revise", "node provision", "node registrar revise", "node run", "node start",
+        "node status", "node stop"]
     for leaf in ("init", "provision"):
         r = _installed_kli(built, ["schema", "node", leaf, "--output", "json"])
         assert r.returncode == 0, r.stderr[-400:]
         assert json.loads(r.stdout)["data"]["input_schema"]["properties"]["role"]["enum"] == [
-            "witness", "mailbox", "watcher"]
+            "witness", "mailbox", "watcher", "registrar", "observer"]
     for leaf in ("run", "start"):
         r = _installed_kli(built, ["schema", "node", leaf, "--output", "json"])
         assert r.returncode == 0, r.stderr[-400:]
@@ -280,14 +304,15 @@ def test_f7_installed_discovery_never_imports_a_node_service(built):
             "caps = catalog.capabilities()\n"
             "for leaf in (('node', 'run'), ('node', 'start'), ('node', 'status'), ('node', 'stop'),\n"
             "             ('node', 'init'), ('node', 'provision'), ('node', 'client', 'provision'),\n"
-            "             ('node', 'mailbox', 'revise'), ('node', 'mailbox', 'deny')):\n"
+            "             ('node', 'mailbox', 'revise'), ('node', 'mailbox', 'deny'),\n"
+            "             ('node', 'registrar', 'revise'), ('node', 'observer', 'revise')):\n"
             "    catalog.describe(leaf)\n"
             "print(json.dumps([len(caps['commands']), caps['catalog_revision']]))\n")
     r = _installed_python(built, code)
     assert r.returncode == 0, r.stderr[-800:]
     count, revision = json.loads(r.stdout)
     from keri.cli.common import catalog as local
-    assert count == 108 and revision == local.catalog_revision()        # W-129: 103 + five custody leaves
+    assert count == 110 and revision == local.catalog_revision()        # W-129: 103 + 5 custody; W-134: + 2 revise
 
 
 def test_f7_the_installed_mailbox_driver_imports_no_cli_layer_by_ast(built):
@@ -303,19 +328,21 @@ def test_f7_the_installed_mailbox_driver_imports_no_cli_layer_by_ast(built):
     assert mods == {"os", "hio.core", "...app", "...app.storing", "...kering"}, mods
 
 
-def test_p8_f0_the_frozen_custody_schemas_keep_their_digests_in_source_wheel_sdist_and_install(built):
+@pytest.mark.parametrize("digests", [P8_SCHEMA_DIGESTS, CHO_SCHEMA_DIGESTS], ids=["p8", "cho"])
+def test_p8_f0_the_frozen_custody_schemas_keep_their_digests_in_source_wheel_sdist_and_install(built, digests):
     """P8-P F0: the two section D resources hash to the frozen digests in the
     source tree, the wheel, the wheel rebuilt from the sdist, the sdist and
-    the installed site."""
+    the installed site. P8-CHO C and B join (W-134): so do the two bulk
+    resources."""
     import hashlib
     digest = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
-    assert {rel: digest((ROOT / "src" / rel).read_bytes()) for rel in P8_SCHEMA_DIGESTS} == P8_SCHEMA_DIGESTS
+    assert {rel: digest((ROOT / "src" / rel).read_bytes()) for rel in digests} == digests
     for wheel in (built["wheel"], built["wheel_from_sdist"]):
         with zipfile.ZipFile(wheel) as z:
-            assert {rel: digest(z.read(rel)) for rel in P8_SCHEMA_DIGESTS} == P8_SCHEMA_DIGESTS
+            assert {rel: digest(z.read(rel)) for rel in digests} == digests
     with tarfile.open(built["sdist"]) as t:
         members = {m.name.split("/", 1)[1]: m for m in t.getmembers() if m.isfile()}
         assert {rel: digest(t.extractfile(members["src/" + rel]).read())
-                for rel in P8_SCHEMA_DIGESTS} == P8_SCHEMA_DIGESTS
+                for rel in digests} == digests
     site = pathlib.Path(_pkg._site_packages(built["venv"]))
-    assert {rel: digest((site / rel).read_bytes()) for rel in P8_SCHEMA_DIGESTS} == P8_SCHEMA_DIGESTS
+    assert {rel: digest((site / rel).read_bytes()) for rel in digests} == digests

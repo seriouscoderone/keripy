@@ -88,14 +88,17 @@ KINDS = ("ks", "db", "cf", "reg", "mbx")
 STORE_KINDS = ("ks", "db", "reg", "mbx")
 CLASSES = {"ks": Keeper, "db": Baser, "reg": Reger, "mbx": Mailboxer}
 SENTINEL = "zzJoinSentinelW79"
-# P8-P Wave 3 (W-129): the five custody leaves; the W-128 reviewed digest at cab2c0ad
-# (tests/cli/common/test_node_addressing.py), was the W1 join W-119 0840c7db digest ac09b47b
-PARENT_CATALOG_REVISION = "800c165dd06899f6dcab72e5feb0acaf430cdb1ba003c2d6550dc41435f00a66"
+# P8-CHO C and B join (W-134): the registrar and observer roles and their two revise leaves; the
+# W-133 reviewed digest at 6c34e6ef (tests/cli/common/test_node_addressing.py), was the P8-P Wave 3
+# W-129 digest 800c165d (the five custody leaves; W-128 at cab2c0ad), and before it the W1 join W-119
+# 0840c7db digest ac09b47b
+PARENT_CATALOG_REVISION = "42fbf8ea007599cbab27d89aa224213afbdac6425d1e743a9831729696813afc"
 # reviewed digest (tests/cli/common/test_node_addressing.py), was the M1 join W-104 f28b36e4 digest 4910cb62,
 # and before it the Wave D Join W-91 e9567bb2 digest 0b0e34a8
 NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
 CUSTODY_LEAVES = {("node", "init"), ("node", "provision"), ("node", "client", "provision"),   # P8-P Wave 3 (W-129)
-                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny")}
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+                  ("node", "registrar", "revise"), ("node", "observer", "revise")}       # P8-CHO join (W-134)
 SRC = pathlib.Path(node_planning.__file__).resolve().parents[3]           # .../src
 
 

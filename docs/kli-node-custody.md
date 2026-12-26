@@ -13,6 +13,11 @@ they exit.
 | `kli node mailbox revise` | Replaces a stopped mailbox's grants | `revised` |
 | `kli node mailbox deny` | Revokes recipients of a stopped mailbox | `denied` |
 
+`kli node init` and `kli node provision` also set up a hosted bulk
+registrar or observer, and two more commands, `kli node registrar revise`
+and `kli node observer revise`, maintain them.
+[kli-node-bulk.md](kli-node-bulk.md) covers those two roles.
+
 `kli node run`, `kli node start`, `kli node status` and `kli node stop`
 are unchanged, and roots set up before these commands existed keep working
 as before. [kli-node-mailbox.md](kli-node-mailbox.md) and
@@ -76,15 +81,18 @@ most 5 seconds of that, and contention ends with `KEYSTORE_BUSY` (exit 6).
 
 ### When the passcode is read and checked
 
-The passcode is read once and only once. The command first validates the
-request and takes the node lock and the installation lease. It then
-surveys and probes every existing store **read-only**, and checks
-everything that can be decided from reading alone: the identity, the
-fence, the manifest's grants and evidence, the epoch and the deny set.
-Only then does it read the passcode. It verifies the passcode
-**read-only**, against the keystore's stored authentication key
-(`init_credential_verifies`), before any store is opened for writing and
-before any fence is written. A wrong passcode is `KEYSTORE_AUTH_FAILED`
+The passcode is loaded once and used once. kli loads its bytes from
+`--passcode-file` or `--passcode-fd` before it hands the request to the
+custody service, so an unreadable or malformed source fails before any
+lock is taken. The service does not use the passcode yet. It first takes
+the node lock and the installation lease, then surveys and probes every
+existing store **read-only**, and checks everything that can be decided
+from reading alone: the identity, the fence, the manifest's grants and
+evidence, the epoch and the deny set. Only then does it take the
+passcode. It verifies the passcode **read-only**, against the keystore's
+stored authentication key (`init_credential_verifies`), before any store
+is opened for writing and before any fence is written. A refusal before
+that point discards the loaded bytes unused. A wrong passcode is `KEYSTORE_AUTH_FAILED`
 (exit 4) and changes nothing. For `init` there is no keystore yet, so the
 passcode creates the keystore's encryption, and the new identity is
 verified with it before the command finishes.
@@ -99,8 +107,9 @@ kli node init --head-dir /srv/mailbox/R --name post --base east --alias box \
   --enrollment-fd 4 4>enroll.json --yes --passcode-fd 3 3<passcode.txt
 ```
 
-`--role` is `witness`, `mailbox` or `watcher`. A witness needs a TCP port
-with `--tcp`; a mailbox or watcher takes `--no-tcp`. Create `enroll.json`
+`--role` is `witness`, `mailbox` or `watcher` (or `registrar` or
+`observer`, described in [kli-node-bulk.md](kli-node-bulk.md)). A witness
+needs a TCP port with `--tcp`; every other role takes `--no-tcp`. Create `enroll.json`
 empty, with mode 0600, before you run the command.
 
 R must be an existing, empty directory that you own. The command creates:
