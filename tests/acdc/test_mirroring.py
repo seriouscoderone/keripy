@@ -1045,3 +1045,54 @@ def test_refusals_with_held_tracebacks_and_failed_close_release_everything(tmp_p
         assert Path(path).is_dir() and not store.opened
         del store
     assert ingest(root, world.pin2, u2.priorCursor, u2).complete               # the mirror is intact
+
+
+# ---------------------------------------------------------------- W-138 (P8-CHO §O): O's startup hooks
+
+def test_o1_validate_prefix_proves_the_committed_prefix_without_a_reader(tmp_path, world, pages):
+    """The same pre-fetch proof syncRound runs, exposed for O's startup: an
+    empty mirror and a complete one pass with their (tip, complete); a corrupt
+    store or a missing issuer KEL refuses; nothing writes."""
+    empty = mirrorRoot(tmp_path, world, label="empty")
+    with mirrored(empty) as (db, store):
+        assert mr.validatePrefix(baser=store, db=db, checkpoint=world.pin1) == (None, None)
+    full = mirrorRoot(tmp_path, world, label="full")
+    loadAll(full, world, pages)
+    before = mirrorRows(full)
+    with mirrored(full) as (db, store):
+        tip, complete = mr.validatePrefix(baser=store, db=db, checkpoint=world.pin2, budget=None)
+    assert complete == world.pin2 and tip == pages.two[-1].nextCursor
+    assert mirrorRows(full) == before
+    bad = mirrorRoot(tmp_path, world, rows={mr.TIP_KEY: mr._encodeCursor(pages.one[0].nextCursor)}, label="bad")
+    with mirrored(bad) as (db, store):
+        assert reason(lambda: mr.validatePrefix(baser=store, db=db, checkpoint=world.pin1)) == "conflict"
+    bare = mirrorRoot(tmp_path, world, replay=world.obsReplay, label="bare")   # no issuer KEL at all
+    with mirrored(bare) as (db, store):
+        assert reason(lambda: mr.validatePrefix(baser=store, db=db, checkpoint=world.pin1)) == "kel-missing"
+    with mirrored(empty) as (db, store):
+        for bad_args in (dict(baser=object(), db=db, checkpoint=world.pin1),
+                         dict(baser=store, db=object(), checkpoint=world.pin1),
+                         dict(baser=store, db=db, checkpoint="pin")):
+            with pytest.raises(mr.MirrorError):
+                mr.validatePrefix(**bad_args)
+
+
+def test_o1_a_readonly_mirror_open_reads_and_refuses_every_write(tmp_path, world, pages):
+    root = mirrorRoot(tmp_path, world, label="ro")
+    loadAll(root, world, pages)
+    before = mirrorRows(root)
+    with obsHabery(root) as oh:
+        store = mr._MirrorStore(name=MIRROR, headDirPath=str(root)).openExisting(readonly=True)
+        try:
+            assert store.readonly and set(store.handles) == set(br.STORE_TABLES) | {br.MIRROR_TABLE}
+            assert mr.validatePrefix(baser=store, db=oh.db, checkpoint=world.pin2)[1] == world.pin2
+            assert mr.openView(baser=store, db=oh.db, checkpoint=world.pin2,
+                               observation=observation(world)).complete == world.pin2
+            assert reason(lambda: mr.ingestPage(baser=store, db=oh.db, checkpoint=world.pin2,
+                                                cursor=pages.two[0].priorCursor, page=pages.two[0],
+                                                budget=None)) == "store-invalid"
+        finally:
+            store.close()
+    assert mirrorRows(root) == before
+    with pytest.raises(mr.MirrorError):
+        mr._MirrorStore(name=MIRROR, headDirPath=str(root)).openExisting(readonly="yes")

@@ -46,7 +46,7 @@ from .regbasing import RegBaser
 
 __all__ = ["MirrorError", "KelObservation", "Ingested", "MirrorView", "LookupResult", "REASONS",
            "STATUSES", "CAPTURE_AGE", "KEL_AGE", "MAX_LAG", "ingestPage", "openView", "lookup",
-           "syncRound"]
+           "syncRound", "validatePrefix"]
 
 
 # ---------------------------------------------------------------- frozen vocabulary
@@ -123,11 +123,14 @@ class _MirrorStore(RegBaser):
         """Refused: RegBaser.reopen would construct Subers that create handles."""
         raise MirrorError("store-invalid")
 
-    def openExisting(self):
-        if self.handles or self.opened:
+    def openExisting(self, readonly=False):
+        """Open the exact existing environment, writable by default. readonly
+        True (W-138, P8-CHO §O) serves admission's readonly probe: the same
+        exact tables, and ingestPage and syncRound refuse the store."""
+        if self.handles or self.opened or type(readonly) is not bool:
             raise MirrorError("store-invalid")
         try:
-            LMDBer.reopen(self, readonly=False, exact="existing", headDirPath=self.headDirPath)
+            LMDBer.reopen(self, readonly=readonly, exact="existing", headDirPath=self.headDirPath)
         except Exception:
             self._abort()
             raise MirrorError("store-invalid") from None
@@ -433,7 +436,7 @@ def ingestPage(*, baser, db, checkpoint, cursor, page, budget):
     """
     budget = _mirrored(br._budget, budget)
     meter = _Meter(budget, budget.page_seconds)
-    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles:
+    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles or baser.readonly:
         raise MirrorError("store-invalid")
     if not isinstance(db, Baser) or not db.opened:
         raise MirrorError("store-invalid")
@@ -540,7 +543,7 @@ def syncRound(*, baser, db, checkpoint, fetch, budget):
         raise MirrorError("page-invalid")
     budget = _mirrored(br._budget, budget)
     meter = _Meter(budget, budget.rebuild_seconds)
-    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles:
+    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles or baser.readonly:
         raise MirrorError("store-invalid")
     if not isinstance(db, Baser) or not db.opened:
         raise MirrorError("store-invalid")
@@ -555,6 +558,30 @@ def syncRound(*, baser, db, checkpoint, fetch, budget):
         result = ingestPage(baser=baser, db=db, checkpoint=checkpoint, cursor=result.cursor,
                             page=fetch(result.cursor), budget=budget)
     return result
+
+
+def validatePrefix(*, baser, db, checkpoint, budget=None):
+    """The pre-fetch proof of syncRound, alone (W-138, P8-CHO §O.1): the
+    issuer KEL is checked through the pin and every committed row is replayed
+    from one, proving tip and complete. Nothing is fetched or written; a
+    readonly store is accepted.
+
+    Returns:
+        tuple: (tip, complete), each None for an empty mirror.
+
+    Raises:
+        MirrorError: the same reasons syncRound raises before its first fetch.
+    """
+    checkpoint = _mirrored(br._checkpoint, checkpoint)
+    budget = _mirrored(br._budget, budget)
+    meter = _Meter(budget, budget.rebuild_seconds)
+    if type(baser) is not _MirrorStore or not baser.opened or not baser.handles:
+        raise MirrorError("store-invalid")
+    if not isinstance(db, Baser) or not db.opened:
+        raise MirrorError("store-invalid")
+    _checkKel(db, checkpoint, budget)
+    _, tip, complete = _rebuild(baser, db, checkpoint, budget, meter)
+    return tip, complete
 
 
 # ---------------------------------------------------------------- the read view
