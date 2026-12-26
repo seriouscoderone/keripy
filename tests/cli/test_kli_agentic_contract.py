@@ -460,6 +460,13 @@ T1_CASES = {
                                                 "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
     ("node", "mailbox", "deny"): (lambda ks: ("node", "mailbox", "deny", *custody_address(ks, "w129-deny"),
                                               "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
+    # P8-CHO C and B join (W-134): each bulk revise leaf refuses for missing consent the same way; the
+    # registrar's names its capture directory descriptor, which no other leaf takes
+    ("node", "registrar", "revise"): (lambda ks: ("node", "registrar", "revise",
+                                                  *custody_address(ks, "w134-registrar"), "--expected-aid", ks.aid,
+                                                  "--manifest-fd", "9", "--capture-fd", "8"), 8),
+    ("node", "observer", "revise"): (lambda ks: ("node", "observer", "revise", *custody_address(ks, "w134-observer"),
+                                                 "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
     ("node", "stop"): (lambda ks: ("node", "stop", "--head-dir", empty_run(ks), "--yes", "--generation",
                                    "0123456789abcdef" * 2), 3),
     ("notifications", "list"): (lambda ks: ("notifications", "list", *K, "--alias", ALIAS), 0),
@@ -1029,15 +1036,19 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
             cases.append((path, field, omit(path, flags, [field]), flags[field][0]))
         if len(required) > 1:
             several.append((path, "+".join(required), omit(path, flags, required), flags[required[0]][0]))
-    # W-129: the five custody leaves add 7 + 7 + 6 + 6 + 6 published requirements to the 22
-    assert len(cases) == 22 + 32 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
+    # W-129: the five custody leaves add 7 + 7 + 6 + 6 + 6 published requirements to the 22;
+    # W-134: the registrar and observer revise leaves add 7 + 6
+    assert len(cases) == 22 + 32 + 13 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
     assert [(p, f, flag) for p, f, _, flag in several] == [
         (("contacts", "replace"), "alias+prefix", "--alias"),
         (("node", "client", "provision"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
         (("node", "init"), "head_dir+name+base+alias+role+http+enrollment_fd", "--head-dir"),
         (("node", "mailbox", "deny"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
         (("node", "mailbox", "revise"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "observer", "revise"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
         (("node", "provision"), "head_dir+name+base+alias+role+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "registrar", "revise"), "head_dir+name+base+alias+expected_aid+manifest_fd+capture_fd",
+         "--head-dir"),
         (("node", "stop"), "head_dir+generation", "--head-dir"),
         (("sign",), "alias+text", "--alias"), (("verify",), "prefix+text+signature", "--prefix")]
     cases += several
@@ -1125,16 +1136,18 @@ def test_t8_library_modules_never_import_keri_cli():
     assert offenders == []
 
 
-def test_t8_held_commands_stay_legacy_and_the_node_commands_are_the_nine_leaves(ks):
+def test_t8_held_commands_stay_legacy_and_the_node_commands_are_the_eleven_leaves(ks):
     caps = capabilities(ks)
     status = {tuple(c["path"]): c["status"] for c in caps["commands"]}
     for held in (("witness", "start"), ("witness", "demo"), ("multisig", "demo")):
         assert status[held] == "legacy"
     node = sorted(p for p in status if p[0] == "node")
-    # Wave D Join (W-92): run, start, status, stop; P8-P Wave 3 (W-129): the five offline custody leaves
+    # Wave D Join (W-92): run, start, status, stop; P8-P Wave 3 (W-129): the five offline custody leaves;
+    # P8-CHO C and B join (W-134): the registrar and observer revise leaves
     assert node == [("node", "client", "provision"), ("node", "init"), ("node", "mailbox", "deny"),
-                    ("node", "mailbox", "revise"), ("node", "provision"), ("node", "run"), ("node", "start"),
-                    ("node", "status"), ("node", "stop")]
+                    ("node", "mailbox", "revise"), ("node", "observer", "revise"), ("node", "provision"),
+                    ("node", "registrar", "revise"), ("node", "run"), ("node", "start"), ("node", "status"),
+                    ("node", "stop")]
     assert {status[p] for p in node} == {"upgraded"}
     res = ks.run("--output", "json", "--head-dir", ks.primary, "version")
     assert res.rc == 2 and res.envelope()["error"]["category"] == "usage"
