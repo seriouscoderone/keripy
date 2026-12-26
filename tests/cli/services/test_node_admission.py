@@ -1151,7 +1151,8 @@ def test_module_holds_no_cross_invocation_state():
              and not isinstance(v, type(os))}
     assert names == {"KINDS", "_STORES", "_INVALID_INPUT", "_MISSING", "_UNSAFE", "_STATE", "_DIR_FLAGS",
                      "_CF_FLAGS", "_GO_WRITE", "_PRIVATE_DIR", "_DATA", "_LOCK",
-                     "_FOREIGN", "_REPLAY", "_CLIENT"}              # W-127, W-135: fixed reservation names
+                     "_FOREIGN", "_REPLAY", "_CLIENT",              # W-127, W-135: fixed reservation names
+                     "_BULK_ROLES"}                                  # W-138: the two bulk role tokens
     assert all(isinstance(vars(na)[n], (tuple, int, str, dict)) for n in names)
 
 
@@ -1240,7 +1241,7 @@ def _mailbox_forgeries(plan, witness):
         "mailbox-three-targets": _plan_with(plan, targets=tuple(t[:3]),
                                             claims=tuple(x for x in c if x.kind != "mbx")),
         "witness-with-four-targets": _plan_with(witness, targets=plan.targets, claims=plan.claims),
-        "unknown-role": _plan_with(plan, role="observer"),
+        "unknown-role": _plan_with(plan, role="backer"),
         "witness-role-on-mailbox-plan": _plan_with(plan, role="witness"),
         "mailbox-role-with-tcp": _plan_with(plan, address=witness.address.__class__(
             head_dir=plan.address.head_dir, name="post", base="east", alias="box", http_port=5631, tcp_port=5632)),

@@ -19,13 +19,21 @@ real-time HIO Doist with explicit enter, recur and exit, publishes the ready
 observation once the driver's predicate holds, runs until the duration ends,
 a signal or cancellation is observed, or the graph fails, and drains.
 
-Drain (R9): stop recurrence, mark draining, invalidate the owned ready file,
-snapshot every reachable owner, retry Doist.exit and each nested DoDoer.exit
+Drain (R9): stop recurrence, mark draining, retire the graph (W-138: the
+observer's challenge and worker first), invalidate the owned ready file and
+any owned sidecar, snapshot every reachable owner, retry Doist.exit and each nested DoDoer.exit
 on the remaining deeds within a fixed bound, then run the independent owner
 closers in reverse. Clean release needs separate resource evidence: every
 snapshotted socket closed and no socket descriptor beyond the pre-graph
-census. Otherwise custody (stores, record, claims and node lock) is retained
-until process teardown and the result is never a clean success.
+census, and a quiescent graph (W-138: the observer's worker joined).
+Otherwise custody (stores, record, claims and node lock) is retained until
+process teardown and the result is never a clean success.
+
+W-138 (P8-CHO §O, §N5): a driver may name SIDECARS, run-directory files a
+start must never find (any entry refuses invalid_state before any store
+opens, and is preserved) and publishes through sidecar(graph, generation)
+after the ready predicate and before ready, with the ready file's 0600
+atomic no-clobber discipline; drain removes only the inode it linked.
 
 Outcomes keep only fixed (kind, code) pairs and observation states: no
 exception text, traceback, secret, configuration or stored URL.
@@ -51,8 +59,8 @@ from types import MappingProxyType
 
 from hio.base import doing
 
-from . import (node_admission, node_control, node_coordination, node_mailbox, node_registrar, node_watcher,
-               node_witness)
+from . import (node_admission, node_control, node_coordination, node_mailbox, node_observer, node_registrar,
+               node_watcher, node_witness)
 from .types import Observation, ServiceFailure, ServiceOutcome
 
 TOCK = 0.03125                       # directing.py:620-625 cadence
@@ -61,9 +69,10 @@ _DIAGNOSTICS_KEPT = 64
 
 # Closed immutable registry: role token -> driver module. Nothing else is loaded.
 _DRIVERS = MappingProxyType({"witness": node_witness, "mailbox": node_mailbox, "watcher": node_watcher,
-                             "registrar": node_registrar})
+                             "registrar": node_registrar, "observer": node_observer})
 # The result documents' schema version follows the admitted role (W-97 P7-M1 S.5, W-118 P7-W1 N.5).
-_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"})
+_RESULT_VERSION = MappingProxyType({"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4",
+                                   "observer": "5"})
 # Role tokens a client might name that this command knows and does not run.
 _KNOWN_ROLES = frozenset({"witness", "watcher", "observer", "mailbox", "backer", "registrar",
                           "registry", "oobi", "query"})
@@ -258,6 +267,8 @@ class _Node:
         self.diagnostics = []
         self.ready_file = None       # (name, dev, ino, bytes) of the published ready file
         self.ready_temp = None       # (name, dev, ino) of its temporary
+        self.sidecar_file = None     # W-138: (name, dev, ino, bytes) of the published sidecar
+        self.sidecar_temp = None
         self.started = False
 
     # -- inputs ---------------------------------------------------------------
@@ -301,6 +312,14 @@ class _Node:
                 pair = _STATE
             if pair is not None:
                 session.refuse(*pair)
+        for name in getattr(self.driver, "SIDECARS", ()):      # W-138: a stale or unsafe sidecar refuses
+            try:
+                os.stat(name, dir_fd=session.run_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            session.refuse(*_STATE)
         if self.daemon is not None:
             self.attach(session)
 
@@ -417,6 +436,17 @@ class _Node:
                 or ready.get("role") != self.role):
             session.refuse(*_INTERNAL)
         self.check(session, startup=True)
+        sidecar = getattr(self.driver, "sidecar", None)
+        if sidecar is not None:
+            pair = None
+            try:
+                name, doc = sidecar(graph, generation=session.generation)
+            except self.driver.Refusal as refusal:
+                pair = refusal.pair
+            if pair is not None:
+                session.refuse(*pair)
+            self.write_sidecar(session, name, doc)
+            self.check(session, startup=True)
         if self.ready_name is not None:
             self.write_ready(session, ready)
             self.check(session, startup=True)
@@ -487,15 +517,25 @@ class _Node:
     def write_ready(self, session, ready):
         """Descriptor-relative 0600 atomic no-clobber publication: a fresh
         exclusive temporary, synced, linked to the name, then removed."""
-        data = (json.dumps(ready, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-        temp = f".{self.ready_name}.{session.generation}.tmp"
+        self.publish_file(session, "ready", self.ready_name, ready, _EXISTS)
+
+    def write_sidecar(self, session, name, doc):
+        """W-138: the driver's sidecar, with the ready file's discipline; a
+        colliding name is invalid_state."""
+        if name not in getattr(self.driver, "SIDECARS", ()):
+            session.refuse(*_INTERNAL)
+        self.publish_file(session, "sidecar", name, doc, _STATE)
+
+    def publish_file(self, session, slot, name, doc, exists):
+        data = (json.dumps(doc, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        temp = f".{name}.{session.generation}.tmp"
         pair = None
         fd = None
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          _FILE_MODE, dir_fd=session.run_fd)
             st = os.fstat(fd)
-            self.ready_temp = (temp, st.st_dev, st.st_ino)
+            setattr(self, slot + "_temp", (temp, st.st_dev, st.st_ino))
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
@@ -504,12 +544,12 @@ class _Node:
                 view = view[written:]
             os.fsync(fd)
             try:
-                os.link(temp, self.ready_name, src_dir_fd=session.run_fd, dst_dir_fd=session.run_fd)
+                os.link(temp, name, src_dir_fd=session.run_fd, dst_dir_fd=session.run_fd)
             except FileExistsError:
-                pair = _EXISTS
+                pair = exists
             else:
-                self.ready_file = (self.ready_name, st.st_dev, st.st_ino, data)
-            self.remove_temp(session)
+                setattr(self, slot + "_file", (name, st.st_dev, st.st_ino, data))
+            self.remove_temp(session, slot)
             os.fsync(session.run_fd)
         except OSError:
             pair = pair or _PUBLICATION
@@ -519,27 +559,35 @@ class _Node:
         if pair is not None:
             session.refuse(*pair)
 
-    def remove_temp(self, session):
-        if self.ready_temp is None:
+    def remove_temp(self, session, slot="ready"):
+        record = getattr(self, slot + "_temp")
+        if record is None:
             return
-        name, dev, ino = self.ready_temp
+        name, dev, ino = record
         try:
             st = os.stat(name, dir_fd=session.run_fd, follow_symlinks=False)
         except FileNotFoundError:
-            self.ready_temp = None
+            setattr(self, slot + "_temp", None)
             return
         if (st.st_dev, st.st_ino) == (dev, ino):
             os.unlink(name, dir_fd=session.run_fd)
-        self.ready_temp = None
+        setattr(self, slot + "_temp", None)
 
     def invalidate_ready(self, session):
         """Remove only the inode this run linked, still holding exactly this
         generation's bytes; anything else is preserved."""
-        self.remove_temp(session)
-        if self.ready_file is None:
+        self.invalidate_file(session, "ready")
+
+    def invalidate_sidecar(self, session):
+        self.invalidate_file(session, "sidecar")
+
+    def invalidate_file(self, session, slot):
+        self.remove_temp(session, slot)
+        record = getattr(self, slot + "_file")
+        if record is None:
             return
-        name, dev, ino, data = self.ready_file
-        self.ready_file = None
+        name, dev, ino, data = record
+        setattr(self, slot + "_file", None)
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=session.run_fd)
         try:
             st = os.fstat(fd)
@@ -572,6 +620,10 @@ class _Node:
 
         if session.published is not None and session.state != "draining":
             attempt(lambda: session.publish("draining"))
+        retire = None if graph is None else getattr(graph, "retire", None)
+        if retire is not None:
+            attempt(retire)                  # W-138: the observer's challenge and worker, first
+        attempt(lambda: self.invalidate_sidecar(session))
         attempt(lambda: self.invalidate_ready(session))
         owners = [] if doist is None else _owners(doist, graph)
         sockets = _owned_sockets(graph, owners)
@@ -595,6 +647,11 @@ class _Node:
             quiet = _remaining(doist, owners) == 0
         for close in reversed(stack):
             attempt(close)
+        quiescent = None if graph is None else getattr(graph, "quiescent", None)
+        if quiescent is not None:
+            settled = []
+            attempt(lambda: settled.append(quiescent() is True))
+            quiet = quiet and settled == [True]          # W-138: a worker not joined retains custody
         extra = _socket_census() - census
         if self.daemon is not None:
             mine = self.daemon.control_fds()             # control clients outlive the graph by design

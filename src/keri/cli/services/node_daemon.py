@@ -260,8 +260,9 @@ class _Start:
         """The closed ready shape for the requested role, independent of any
         renderer validation (W-97 P7-M1 S.6, W-118 P7-W1 N.5): exact keys,
         native types, the role's own schema version (witness 1, mailbox 2,
-        watcher 3, registrar 4), kind, PID, role, AID, ports and the one
-        controller URL (none for the registrar, W-135 P8-CHO §N)."""
+        watcher 3, registrar 4, observer 5), kind, PID, role, AID, ports and
+        the one controller URL (none for the registrar or the observer,
+        W-135 and W-138 P8-CHO §N)."""
         from .node_runtime import _RESULT_VERSION   # the request's role was screened before launch
         addr, aid = self.address, self.expected_aid
         ports = ready.get("ports")
@@ -277,7 +278,7 @@ class _Start:
                 and type(http) is int and http == addr.http_port
                 and (ports["tcp"] is None if addr.tcp_port is None
                      else type(ports["tcp"]) is int and ports["tcp"] == addr.tcp_port)
-                and (type(oobis) is list and oobis == [] if self.role == "registrar"      # v4: no discovery
+                and (type(oobis) is list and oobis == [] if self.role in ("registrar", "observer")  # v4, v5
                      else isinstance(oobis, (list, tuple)) and len(oobis) == 1
                      and oobis[0] == f"http://127.0.0.1:{addr.http_port}/oobi/{aid}/controller"))
 

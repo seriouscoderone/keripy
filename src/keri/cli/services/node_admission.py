@@ -44,6 +44,7 @@ import time
 from ... import kering
 from ...acdc import bulkpolicy as bp
 from ...acdc import bulkreading as br
+from ...acdc import mirroring as mr
 from ...app import mailboxing, watchserving
 from ...app.configing import Configer
 from ...app.keeping import Keeper
@@ -404,6 +405,7 @@ def _distinct(snap):
 _FOREIGN = (b"bulkpolicy.", b"w1client.", b"bulkbind.", b"bulkseen.")  # W-132: every bulk Baser marker
 _REPLAY = (b"m1seen.",)
 _CLIENT = (b"w1client.",)          # W-135: a registrar Baser carries its own bulk tables, never a client's
+_BULK_ROLES = ("registrar", "observer")     # W-138: so does an observer Baser
 
 
 def _reserved(store, names):
@@ -565,16 +567,16 @@ class _Inspection:
         and expected AID. Refuses invalid_state otherwise. Returns None."""
         self._continuous()
         db = self._probes["db"][0]
-        foreign = _CLIENT if role == "registrar" else _FOREIGN       # P's Baser carries its bulk tables
+        foreign = _CLIENT if role in _BULK_ROLES else _FOREIGN       # P's and O's Basers carry their bulk tables
         if _reserved(db, foreign) or (role == "witness" and "mbx" in self._probes
                                       and _reserved(self._probes["mbx"][0], _REPLAY)):
             self._stop(_STATE)       # W-127 · P8-P §B: foreign service or client use, unmatched replay
         ok = False
         try:
-            if role == "registrar":
+            if role in _BULK_ROLES:
                 watchserving.assertNotWatcher(db)
                 mailboxing.assertWitnessEligible(db)              # no mailbox reservation either
-                ok = self._registrar(db, expected_aid)
+                ok = (self._registrar if role == "registrar" else self._observer)(db, expected_aid)
             if role in ("witness", "mailbox"):
                 watchserving.assertNotWatcher(db)
             if role == "witness":
@@ -593,7 +595,7 @@ class _Inspection:
                         mailboxing.checkGrant(db, b.aid, grant)
                     ok = True
         except (mailboxing.MailboxPolicyError, watchserving.WatcherPolicyError, bp.BulkPolicyError,
-                br.BulkReadError):
+                br.BulkReadError, mr.MirrorError):
             ok = False
         if not ok:
             self._stop(_STATE)
@@ -620,6 +622,32 @@ class _Inspection:
         publication = br.openPublication(baser=self._probes["acdc"][0], db=db, checkpoint=pin)
         publication.close()
         return publication.checkpoint == pin
+
+    def _observer(self, db, expected_aid):
+        """W-138 · P8-CHO §O and §N5: O's complete observer service for exactly
+        this head, name, base, alias, HTTP port and expected AID; its policy
+        and binding checked against the retained root, habitat, accepted KELs
+        and pin (bulkpolicy, readObserverPolicy over the readonly mirror
+        probe); the floor not ahead of the clock; and the committed mirror
+        prefix proven (mirroring.validatePrefix) before any network, so a
+        corrupt prefix refuses here with zero fetches."""
+        state = bp.readService(db, role="observer")
+        policy, binding = state.policy, state.binding
+        if not (policy["aid"] == expected_aid and binding["aid"] == expected_aid
+                and policy["root"] == self._head and policy["name"] == self._leaves["name"]
+                and policy["base"] == self._base and policy["alias"] == self._leaves["alias"]
+                and binding["http"] == self._port and binding["epoch"] == policy["epoch"]):
+            return False
+        now = time.time_ns() // 1000
+        if state.floor > now:
+            return False                         # a clock behind the persisted floor never serves
+        bp._against(db, "observer", policy, binding, now, br.Budget())
+        pin = br.decodeCheckpoint(json.dumps(policy["checkpoint"], separators=(",", ":"),
+                                             ensure_ascii=False).encode("utf-8"))
+        store = self._probes["acdc"][0]
+        bp.readObserverPolicy(db, store, pin)
+        mr.validatePrefix(baser=store, db=db, checkpoint=pin, budget=br.Budget())
+        return True
 
     @staticmethod
     def _material(ks, pre):
@@ -729,7 +757,8 @@ class _Inspection:
                 self._stop(failure)
             stores[kind] = store
         if "acdc" in self._kinds:
-            stores["acdc"] = self._publication_store(probe=False)
+            stores["acdc"] = (self._mirror_opener() if self._role == "observer"
+                              else self._publication_store(probe=False))
         self._stores = stores
         return dict(stores)
 
@@ -751,17 +780,24 @@ class _Inspection:
 
     def _publication_store(self, *, probe):
         """The registrar's publication registry store, opened exactly and readonly
-        in every phase (P8-CHO §B1), registered before the open and compared
-        immediately before and after it (H1). Returns the store."""
+        in every phase (P8-CHO §B1), or (W-138) the observer's mirror, opened
+        exactly and readonly as admission's probe only, registered before the
+        open and compared immediately before and after it (H1). Returns the
+        store."""
         path = dict(self._targets)["acdc"]
-        store = br._PublicationStore(name=self._leaves["name"], base=self._base, headDirPath=self._head)
+        observer = self._role == "observer"
+        klas = mr._MirrorStore if observer else br._PublicationStore
+        store = klas(name=self._leaves["name"], base=self._base, headDirPath=self._head)
         closer = _store_closer(store)
         self._register(closer)
         before = self._h1(path)
         failure = None
         try:
-            store.openExisting()
-        except br.BulkReadError:
+            if observer:
+                store.openExisting(readonly=True)
+            else:
+                store.openExisting()
+        except (br.BulkReadError, mr.MirrorError):
             failure = _STATE
         if failure is None and (before is None or self._h1(path) != before or not store.opened
                                 or store.readonly is not True or store.exact != "existing"
@@ -777,6 +813,35 @@ class _Inspection:
 
     def _open_publication(self):
         self._publication_store(probe=True)
+
+    def _mirror_opener(self):
+        """W-138 · P8-CHO §O and W-138/Q1: the observer's mirror is opened
+        writable only by its sync worker, on the worker's own thread, which
+        owns and closes it; main never holds a writable mirror. Returns the
+        one-shot opener: the leaf and data.mdb identities (H1) taken now must
+        match immediately before and after the exact writable open, and the
+        store must be exactly this existing environment, or the open raises
+        MirrorError(store-invalid) with the store closed."""
+        path = dict(self._targets)["acdc"]
+        name, base, head = self._leaves["name"], self._base, self._head
+        expected = self._h1(path)
+        h1 = self._h1
+        used = []
+
+        def open_():
+            if used or expected is None:
+                raise mr.MirrorError("store-invalid")
+            used.append(True)
+            if h1(path) != expected:
+                raise mr.MirrorError("store-invalid")
+            store = mr._MirrorStore(name=name, base=base, headDirPath=head)
+            store.openExisting()
+            if (h1(path) != expected or not store.opened or store.readonly or store.path != path
+                    or store.env is None or store.env.path() != path):
+                store.close()
+                raise mr.MirrorError("store-invalid")
+            return store
+        return open_
 
     def _open_cf(self):
         path = dict(self._targets)["cf"]

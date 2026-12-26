@@ -512,7 +512,7 @@ def test_m1_a_mailbox_plan_requires_tcp_disabled():
     assert SENTINEL not in str(ex.value)
 
 
-@pytest.mark.parametrize("role, exc", [("observer", ValueError), ("Mailbox", ValueError), ("Watcher", ValueError),
+@pytest.mark.parametrize("role, exc", [("backer", ValueError), ("Mailbox", ValueError), ("Watcher", ValueError),
                                        ("", ValueError), (None, TypeError), (b"watcher", TypeError), (1, TypeError)])
 def test_m1_only_the_table_roles_plan(role, exc):
     with pytest.raises(exc):
@@ -542,9 +542,10 @@ def test_m1_role_is_keyword_only_and_the_role_table_is_closed():
     assert dict(np_._ROLE_KINDS) == {"witness": ("ks", "db", "cf", "reg", "mbx"),
                                      "mailbox": ("ks", "db", "cf", "mbx"),
                                      "watcher": ("ks", "db", "cf"),
-                                     "registrar": ("ks", "db", "cf", "acdc")}       # W-135 · P8-CHO §N4
+                                     "registrar": ("ks", "db", "cf", "acdc"),       # W-135 · P8-CHO §N4
+                                     "observer": ("ks", "db", "cf", "acdc")}        # W-138 · P8-CHO §N5
     with pytest.raises(TypeError):
-        np_._ROLE_KINDS["observer"] = ("ks",)
+        np_._ROLE_KINDS["backer"] = ("ks",)
 
 
 def test_m1_the_plan_role_is_immutable():
@@ -664,12 +665,7 @@ def test_b1_bulk_custody_is_exactly_ks_db_cf_and_the_acdc_registry(role, base):
     assert not any(p.endswith("/me") or "/keri/reg/" in p or "/keri/mbx/" in p for _, p in targets)
 
 
-@pytest.mark.parametrize("role", ["observer"])   # W-135 · P8-CHO §N4: the registrar joins; O waits for wave O
-def test_b1_bulk_roles_never_join_the_online_role_table_in_this_wave(role):
-    with pytest.raises(ValueError):
-        np_.role_kinds(role)
-    with pytest.raises(ValueError):
-        np_.plan(addr(tcp_port=None), role=role)
+def test_b1_bulk_kinds_stay_out_of_every_other_online_role():
     for online in ("witness", "mailbox", "watcher"):
         assert all(kind != "acdc" for kind, _ in np_.plan(addr(tcp_port=None), role=online).targets)
 
@@ -684,5 +680,9 @@ def test_the_registrar_node_plan_targets_its_keeper_baser_config_and_bulk_regist
     with pytest.raises(ValueError):
         np_.plan(np_.NodeAddress(head_dir="/srv/p", name="svc", base="", alias="node", http_port=5701,
                                  tcp_port=5702), role="registrar")
+    assert np_.role_kinds("observer") == ("ks", "db", "cf", "acdc")    # W-138 · P8-CHO §N5: O joins in wave O
+    plan = np_.plan(a, role="observer")
+    assert [k for k, _ in plan.targets] == ["ks", "db", "cf", "acdc"] and len(plan.claims) == 4
     with pytest.raises(ValueError):
-        np_.role_kinds("observer")                                     # the observer runs only in wave O
+        np_.plan(np_.NodeAddress(head_dir="/srv/p", name="svc", base="", alias="node", http_port=5701,
+                                 tcp_port=5702), role="observer")

@@ -36,20 +36,28 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 
+import falcon
+from hio.base import doing
+from hio.core import http
+
 from ..acdc import bulkreading as br
 from ..acdc import mirroring as mr
 from ..core import Noncer, Prefixer
 from . import bulkwiring as bw
-from .bulkserving import Reply, _error
+from . import indirecting
+from .bulkserving import RegistrarSink, Reply, _P8Servant, _error
 
 __all__ = ["ObserverError", "Policy", "ViewSlot", "Rendezvous", "ReaderReplay", "ObserverService",
-           "SyncWorker", "ROUND_SECONDS", "SEEN_ROWS", "SWEEP_ROWS", "SKEW_MICROS"]
+           "SyncWorker", "ObserverDoer", "setupObserver", "ROUND_SECONDS", "SEEN_ROWS", "SWEEP_ROWS",
+           "SKEW_MICROS", "STARTUP_SECONDS", "JOIN_SECONDS"]
 
 ROUND_SECONDS = 300                       # one round at the origin and every 300 monotonic seconds
 SKEW_MICROS = br.SKEW_MICROS              # ±30 s inclusive, as P's replay
 SEEN_ROWS = 4096                          # reader replay cap, never evicting
 SWEEP_ROWS = 32                           # rows inspected per sweep step
 PAGE_SECONDS = br.LIMITS["page_seconds"]
+STARTUP_SECONDS = br.LIMITS["rebuild_seconds"] * 2 + 10   # prefix proof and startup view, both bounded
+JOIN_SECONDS = 10.0                       # drain's cooperative poll for the worker's end
 
 _GENERATION = re.compile(r"[0-9a-f]{32}")
 _CHALLENGE = re.compile(r"[0-9a-f]{64}")
@@ -678,3 +686,89 @@ class SyncWorker(threading.Thread):
         self._remaining(end)
         return br.Page(checkpoint=pol.pin, priorCursor=cursor, batch=batch, nextCursor=reply.nextCursor,
                        done=reply.done)
+
+
+# ---------------------------------------------------------------- the node graph
+
+_UNHANDLED = "observer.http.unhandled"
+_WORKER = "observer.worker.ended"
+
+# P8-CHO §H transport bounds, sized for lookups: one request, one reply of at most 16 KiB.
+_O8Limits = indirecting._HttpLimits(
+    clients=16, accepts=2, releases=2, read=16 * 1024, write=16 * 1024,
+    receive=bw.HEAD_MAX + bw.REQUEST_MAX, input=PAGE_SECONDS, output=PAGE_SECONDS,
+    queue=bw.LOOKUP_REPLY_MAX + bw.HEAD_MAX, line=1024, head=bw.HEAD_MAX, headers=bw.HEADERS_MAX,
+    headerBytes=bw.HEAD_MAX, body=bw.REQUEST_MAX, attach=bw.ATTACH_MAX, oneShot=True)
+
+
+def _emit(diagnostic, code):
+    try:
+        diagnostic(code)
+    except Exception:
+        pass
+
+
+def observerApp(service, diagnostic):
+    """A fresh Falcon app, CORS off, every path through the service."""
+    def unhandled(req, rep, ex, params):
+        _emit(diagnostic, _UNHANDLED)
+        rep.status = falcon.HTTP_503
+        rep.content_length = 0
+        rep.data = b""
+    app = falcon.App(cors_enable=False)
+    app.add_error_handler(Exception, unhandled)
+    app.add_sink(RegistrarSink(service), prefix="/")
+    return app
+
+
+class ObserverDoer(doing.Doer):
+    """Main's per-tick duty, ordered before the listener: the one pending
+    signing request first, then liveness of the worker (a worker that ended
+    on its own, through lost custody or failure, ends the graph), then a
+    bounded reader replay sweep. Exit retires the challenge and halts the
+    worker without waiting."""
+
+    def __init__(self, service, worker, tock=0.0, **kwa):
+        super().__init__(tock=tock, **kwa)
+        self.service, self.worker = service, worker
+
+    def recur(self, tyme):
+        service = self.service
+        service.serveRendezvous()
+        if self.worker.done.is_set() and not service.stopped:
+            service.fault = "worker"
+            _emit(service.diagnostic, _WORKER)
+            raise ObserverError("worker")
+        service.maintain()
+        return False
+
+    def exit(self):
+        self.service.stop()
+        self.worker.halt()
+
+
+def setupObserver(*, service, worker, httpHost, httpPort, owner, diagnostic):
+    """Assemble O's owned graph over a constructed service and a begun
+    worker: the observer doer, then the contained HTTP doer of one bounded
+    servant on the literal loopback host and bound port. Every resource is
+    registered with owner before use. The worker's own closer is the
+    caller's.
+
+    Returns:
+        doers (list): [ObserverDoer, contained HTTP doer]"""
+    if not callable(owner) or not callable(diagnostic):
+        raise TypeError("owner and diagnostic must be callable")
+    if type(service) is not ObserverService or type(worker) is not SyncWorker or worker.service is not service:
+        raise TypeError("service and worker must belong together")
+    if type(httpHost) is not str or httpHost != _HOST:
+        raise ValueError("observer listens on 127.0.0.1 only")
+    if type(httpPort) is not int or not 1 <= httpPort <= 65535:
+        raise ValueError("httpPort out of range")
+    app = observerApp(service, diagnostic)
+    servant = _P8Servant(ha=(httpHost, httpPort), eha=None, bs=_O8Limits.read, wl=None, tymeout=0.0,
+                         limits=_O8Limits, monotonic=service.monotonic)
+    indirecting._witnessRegister(owner, servant, servant.close)
+    server = http.Server(host=httpHost, port=httpPort, app=app, servant=servant)
+    indirecting._witnessRegister(owner, server, server.close)
+    servant.reqs, servant.reps = server.reqs, server.reps
+    return [ObserverDoer(service, worker), indirecting._ContainedServerDoer(server=server, diagnostic=diagnostic)]

@@ -246,7 +246,8 @@ def test_the_driver_surface_matches_the_witness_driver():
 
 
 def test_the_registry_maps_exactly_witness_mailbox_and_watcher():
-    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": node_watcher, "registrar": nr.node_registrar}
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": node_watcher, "registrar": nr.node_registrar,
+                                 "observer": nr.node_observer}
 
 
 def test_the_driver_builds_no_witness_tel_tcp_or_postman_component():

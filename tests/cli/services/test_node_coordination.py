@@ -1819,7 +1819,7 @@ def test_run_session_takes_role_keyword_only_after_identity():
     assert params[-1].kind is inspect.Parameter.KEYWORD_ONLY and params[-1].default == "witness"
 
 
-@pytest.mark.parametrize("role", ["observer", "Watcher", "Mailbox", "", None, 1, b"watcher"])
+@pytest.mark.parametrize("role", ["backer", "Observer", "Watcher", "Mailbox", "", None, 1, b"watcher"])
 def test_an_unknown_role_is_invalid_input_before_any_callback_or_io(box, role):
     called = []
     with spying() as events:

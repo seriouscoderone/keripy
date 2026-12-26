@@ -83,12 +83,14 @@ def test_the_run_node_signature_is_frozen():
 
 def test_the_registry_is_closed_immutable_and_maps_witness_mailbox_watcher_and_registrar():
     from keri.cli.services import node_registrar as nrg
+    from keri.cli.services import node_observer as nob
     assert isinstance(nr._DRIVERS, MappingProxyType)
-    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa, "registrar": nrg}
+    assert dict(nr._DRIVERS) == {"witness": nw, "mailbox": nm, "watcher": nwa, "registrar": nrg, "observer": nob}
     assert isinstance(nr._RESULT_VERSION, MappingProxyType)
-    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4"}
+    assert dict(nr._RESULT_VERSION) == {"witness": "1", "mailbox": "2", "watcher": "3", "registrar": "4",
+                                        "observer": "5"}
     with pytest.raises(TypeError):
-        nr._DRIVERS["observer"] = nw
+        nr._DRIVERS["backer"] = nw
     with pytest.raises(TypeError):
         nr._DRIVERS["watcher"] = nw
     with pytest.raises(TypeError):
@@ -103,7 +105,7 @@ def test_no_dynamic_import_by_role_token():
 
 
 @pytest.mark.parametrize("role, expected", [
-    ("observer", ("invalid_input", "UNSUPPORTED_CAPABILITY")), ("Watcher", ("invalid_input", "INVALID_ARGUMENT")),
+    ("Observer", ("invalid_input", "INVALID_ARGUMENT")), ("Watcher", ("invalid_input", "INVALID_ARGUMENT")),
     ("Registrar", ("invalid_input", "INVALID_ARGUMENT")), ("backer", ("invalid_input", "UNSUPPORTED_CAPABILITY")),
     ("Witness", ("invalid_input", "INVALID_ARGUMENT")), ("Mailbox", ("invalid_input", "INVALID_ARGUMENT")),
     ("nope", ("invalid_input", "INVALID_ARGUMENT")),

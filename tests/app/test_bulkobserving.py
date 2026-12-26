@@ -278,6 +278,31 @@ def test_o2_lookups_answer_the_five_statuses_from_the_view_only():
     assert svc.diagnostics == []
 
 
+def test_o2_boundary_ages_300_and_120_seconds_and_absent_evidence_through_the_lookup_plane():
+    """A capture exactly 300 s old and a KEL observation exactly 120 s old
+    still answer observed; one more second of either is stale. Absent or
+    unverified KEL evidence, an observation in the future and no complete
+    checkpoint are unknown. The service's own clock decides, never a reader."""
+    clocks = Clocks()
+    svc = service(clocks)
+    cases = [
+        (dict(complete=replace_capture(NOW - 300_000_000)), "observed"),
+        (dict(complete=replace_capture(NOW - 300_999_999)), "observed"),       # floor: still 300 s
+        (dict(complete=replace_capture(NOW - 301_000_000)), "stale"),
+        (dict(complete=replace_capture(NOW - 10_000_000), observed=NOW - 120_000_000), "observed"),
+        (dict(complete=replace_capture(NOW - 10_000_000), observed=NOW - 120_999_999), "observed"),
+        (dict(complete=replace_capture(NOW - 10_000_000), observed=NOW - 121_000_000), "stale"),
+        (dict(complete=replace_capture(NOW - 10_000_000), observed=NOW + 1_000_000), "unknown"),
+        (dict(complete=replace_capture(NOW - 10_000_000), kel=None), "unknown"),
+        (dict(complete=replace_capture(NOW - 10_000_000), kel="unverified"), "unknown"),
+        (dict(complete=None), "unknown"),
+    ]
+    for kwa, status in cases:
+        svc.slot.publish(GEN, view(**kwa))
+        signed, reply = lookup(svc, dt=NOW + 29_000_000)                      # a skewed reader clock changes nothing
+        assert answer(svc, signed, reply)["status"] == status, (kwa, status)
+
+
 def replace_capture(micros):
     from dataclasses import replace
     return replace(PIN, capturedUtc=stamp(micros))
