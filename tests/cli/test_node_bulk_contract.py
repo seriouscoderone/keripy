@@ -783,13 +783,15 @@ def test_n_detached_registrar_start_status_stop_through_a_v4_profile(box, remote
         if not stopped:
             kli(box, "node", "stop", "--head-dir", p.R, "--yes", "--generation", ready["generation"],
                 "--output", "json")
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
+    deadline, gone = time.monotonic() + 30, False
+    while not gone and time.monotonic() < deadline:
         try:
             os.kill(ready["pid"], 0)
         except ProcessLookupError:
-            break
-        time.sleep(0.1)
+            gone = True
+        else:
+            time.sleep(0.1)
+    assert gone, "the detached registrar is still alive after stop"
     st = kli(box, "node", "status", "--head-dir", p.R, "--output", "json")
     assert st.env["data"]["state"] == "absent"
     assert listenable(p.http)
