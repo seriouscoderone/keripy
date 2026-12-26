@@ -65,6 +65,16 @@ its frozen v3 alternative, embedded as the ordered ``{"anyOf": [v1, v2,
 v3]}`` (board #4928 extends the #4841 erratum: the branches stay exclusive
 through their required, distinct ``schema_version`` and ``role`` consts).
 Witness v1, mailbox v2, status and stop are unchanged.
+
+P8-CHO section N (P8-CHO-hosted-bulk.md at keripy-wt-arch 8b64819a) admits
+a fourth role, ``registrar``, on the same terms: asked for only with
+``--role registrar``, never ``--tcp``, and ``--expected-aid``, ``--yes`` and
+one explicit passcode file or descriptor. Each operation-data schema gains
+its frozen v4 alternative, embedded as the ordered ``{"anyOf": [v1, v2, v3,
+v4]}`` (never ``oneOf``). A registrar publishes no OOBI: its ready report
+carries an empty ``oobis`` list (the v4 schema allows no item), which the
+adapters require exactly. Witness v1, mailbox v2, watcher v3, status and
+stop are unchanged.
 """
 import contextvars
 import hashlib
@@ -91,14 +101,16 @@ STOP_PATH = ("node", "stop")
 SERVICE_PATHS = (RUN_PATH, START_PATH)            # the run inputs: address, role, AID, consent, timings
 CONTROL_PATHS = (STATUS_PATH, STOP_PATH)          # an explicit --head-dir only
 DEFAULT_ROLE = "witness"
-# M1 N and W1 N: the admitted roles, in the order of the packaged alternatives.
-BRANCH_ROLES = ("witness", "mailbox", "watcher")
+# M1 N, W1 N and P8-CHO N: the admitted roles, in the order of the packaged alternatives.
+BRANCH_ROLES = ("witness", "mailbox", "watcher", "registrar")
 ROLES = frozenset(BRANCH_ROLES)
 # Roles with no TCP listener that need one explicit passcode source.
-EXPLICIT_ROLES = frozenset({"mailbox", "watcher"})
-# W-80 C: standalone requests the packet refuses (Registrar and Credentialer
-# are client or library operations). M1 removed mailbox, W1 removed watcher.
-UNSUPPORTED_ROLES = frozenset({"observer", "backer", "registrar", "registry", "oobi", "query"})
+EXPLICIT_ROLES = frozenset({"mailbox", "watcher", "registrar"})
+# P8-CHO N: roles whose ready report publishes no controller OOBI (oobis is []).
+NO_OOBI_ROLES = frozenset({"registrar"})
+# W-80 C: standalone requests the packet refuses. M1 removed mailbox, W1
+# removed watcher, P8-CHO N4 removed registrar (observer waits for N5).
+UNSUPPORTED_ROLES = frozenset({"observer", "backer", "registry", "oobi", "query"})
 DEFAULT_STARTUP_TIMEOUT = 30.0
 
 # Runtime controls the entrypoint strips (common/runtime.py) that each node leaf accepts.
@@ -118,25 +130,30 @@ _SECONDS = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _BASENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 SCHEMA_PACKAGE = __package__ + ".schemas"
-# Each kind is a triple of alternatives in BRANCH_ROLES order: the v1
+# Each kind is a tuple of alternatives in BRANCH_ROLES order: the v1
 # witness copy of keripy-wt-arch 22ba121a docs/decisions/contracts/, the v2
 # mailbox document frozen by P7-M1-mailbox.md "Three versioned resources"
-# (dda20f22) and the v3 watcher document frozen by P7-W1-watcher.md "Frozen
-# schemas and examples" (18328b19). They are operation data for these
-# leaves only, never public catalog URNs.
+# (dda20f22), the v3 watcher document frozen by P7-W1-watcher.md "Frozen
+# schemas and examples" (18328b19) and the v4 registrar document frozen by
+# P8-CHO-hosted-bulk.md section N (8b64819a). They are operation data for
+# these leaves only, never public catalog URNs.
 SCHEMAS = MappingProxyType({
     "ready": (("node-ready-v1.schema.json", "urn:keri:kli:node-ready:1",
                "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267"),
               ("node-ready-v2.schema.json", "urn:keri:kli:node-ready:2",
                "628455e7e6f7438c8cc0fc8baaaf84cd1e3487117bb52ea3116c0c054ed90032"),
               ("node-ready-v3.schema.json", "urn:keri:kli:node-ready:3",
-               "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08")),
+               "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08"),
+              ("node-ready-v4.schema.json", "urn:keri:kli:node-ready:4",
+               "afa4fc6f9d9f3edea01da890221175afcba0d32b90e913f43fd13455b5137ba8")),
     "stopped": (("node-run-result-v1.schema.json", "urn:keri:kli:node-run-result:1",
                  "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
                 ("node-run-result-v2.schema.json", "urn:keri:kli:node-run-result:2",
                  "a0b1744ed91e3c0f7b891704b71bf6779df5db935afe2c64a8f81267221f7f8b"),
                 ("node-run-result-v3.schema.json", "urn:keri:kli:node-run-result:3",
-                 "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651")),
+                 "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651"),
+                ("node-run-result-v4.schema.json", "urn:keri:kli:node-run-result:4",
+                 "d404888ee9fd5cd366b8500d09e39a5edf7017fc33c399186a3e0f208d578422")),
 })
 
 _REFUSED_TEXT = MappingProxyType({path: f"this control is not accepted by kli node {path[1]}"
@@ -180,7 +197,7 @@ def _internal():
 
 
 def passcode_required(path=RUN_PATH, role="mailbox"):
-    """A mailbox or watcher run or start named no explicit passcode source."""
+    """A mailbox, watcher or registrar run or start named no explicit passcode source."""
     return KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
                     f"kli node {path[1]} --role {role} needs the keystore passcode from one explicit source",
                     argument="--passcode-file",
@@ -380,7 +397,7 @@ def admit(prepared, flags, environ):
     # as INVALID_ARGUMENT/2 naming the canonical flag (the W-67 intake rule)
     catalog.validate_input(spec, parsed)
     if role in EXPLICIT_ROLES and "tcp" in parsed:
-        raise _invalid("--tcp")                              # a mailbox or watcher never listens on TCP
+        raise _invalid("--tcp")                              # these roles never listen on TCP
 
     startup = DEFAULT_STARTUP_TIMEOUT
     if "startup_timeout" in parsed:
@@ -684,7 +701,7 @@ def _alternatives(kind):
 
 
 def embedded(kind):
-    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2, v3]}``."""
+    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2, v3, v4]}``."""
     return {"anyOf": list(_alternatives(kind))}
 
 
@@ -717,7 +734,7 @@ def _branch(kind, embedded_schema, role):
 
 
 def packaged_schemas(spec, role=DEFAULT_ROLE):
-    """Verify all six packaged resources by digest, require the
+    """Verify every packaged resource of both kinds by digest, require the
     descriptor's embedded item and result schemas to be exactly their
     ordered ``anyOf`` alternatives, and return the validators of the admitted role's
     branches."""
@@ -920,16 +937,28 @@ def _ports(address):
 def _identity(data, request, address):
     """The fields every ready report of this invocation must carry exactly:
     the admitted role, the expected AID, the address's HTTP port, its TCP
-    port (null for a mailbox) and the single controller OOBI."""
+    port (null except for a witness) and its OOBIs: the single controller
+    OOBI, or none at all for a registrar."""
     return (same(data["role"], request.role) and same(data["aid"], request.expected_aid)
             and type(data["pid"]) is int and same(data["ports"], _ports(address))
-            and same(data["oobis"], [controller_oobi(address.http_port, request.expected_aid)]))
+            and same(data["oobis"], expected_oobis(request, address)))
+
+
+def expected_oobis(request, address):
+    """The exact ``oobis`` list a ready report of this invocation carries."""
+    if request.role in NO_OOBI_ROLES:
+        return []
+    return [controller_oobi(address.http_port, request.expected_aid)]
+
+
+def _human_oobi(data):
+    return data["oobis"][0] if data["oobis"] else "none"
 
 
 def _human_ready(data):
     tcp = data["ports"]["tcp"]
     return (f"{data['role']} ready: aid {data['aid']} http {data['ports']['http']} "
-            f"tcp {'disabled' if tcp is None else tcp} oobi {data['oobis'][0]} generation {data['generation']}\n")
+            f"tcp {'disabled' if tcp is None else tcp} oobi {_human_oobi(data)} generation {data['generation']}\n")
 
 
 class ReadySink:
@@ -1009,7 +1038,7 @@ def render_outcome(renderer, outcome, *, sink, validator, request, public_flags,
 def _human_started(data):
     tcp = data["ports"]["tcp"]
     return (f"{data['role']} started: aid {data['aid']} pid {data['pid']} http {data['ports']['http']} "
-            f"tcp {'disabled' if tcp is None else tcp} oobi {data['oobis'][0]} generation {data['generation']}\n")
+            f"tcp {'disabled' if tcp is None else tcp} oobi {_human_oobi(data)} generation {data['generation']}\n")
 
 
 def _human_status(data):

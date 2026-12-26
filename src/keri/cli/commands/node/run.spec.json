@@ -6,7 +6,7 @@
     "run"
   ],
   "status": "upgraded",
-  "summary": "Run one witness, mailbox or watcher node in the foreground on an existing, externally provisioned node until SIGINT or SIGTERM (both exit 130), a failure, or the optional --duration expiry (the only success, exit 0). Address: --node PROFILE, --head-dir, --name (default witness), --base, --alias, --http (default 5631) and --tcp (default 5632) or --no-tcp; KLI_NODE and KLI_HEAD_DIR apply when not shadowed. --role is witness (the default), mailbox or watcher. A mailbox or watcher takes no address defaults and never TCP: it needs a profile of its own role (v2 mailbox, v3 watcher), or every one of --head-dir, --name, --base (empty allowed), --alias, --http and --no-tcp (KLI_HEAD_DIR alone does not do), plus one explicit --passcode-file or --passcode-fd; --tcp is refused. A v1 profile serves only a witness, a v2 profile only a mailbox and a v3 profile only a watcher. --expected-aid must come from independent custody records and --yes is required in every format. The keystore passcode is read once from --passcode-file or --passcode-fd only. --startup-timeout bounds startup through the ready report (default 30 seconds); --lock-timeout bounds lock waits; --timeout and KLI_TIMEOUT are refused. Effects: a witness holds the node lock and five installation locks for the whole run; opens the existing keystore, database, credential store and mailbox for writing; binds loopback 127.0.0.1 listeners and answers witness KEL/TEL receipts, queries, mailbox and OOBI requests, which writes accepted events and receipts; may resolve names and contact peers. A mailbox holds the node lock and four installation locks instead; opens the existing keystore, database, configuration and mailbox store, and no credential store; binds one loopback 127.0.0.1 HTTP listener and answers authorized mailbox forward and query requests and its controller OOBI, which stores accepted forwarded messages. A watcher holds the node lock and three installation locks instead; opens the existing keystore, database and configuration, and no credential or mailbox store; binds one loopback 127.0.0.1 HTTP listener and answers its controller OOBI and the watch updates and state requests of its one authorized controller, querying the pinned loopback witnesses of at most eight observed identifiers, which stores verified observations; it never receipts. Process: this foreground process only, no detach, child or daemon. IPC: none besides the listeners. Logs: no log file of its own; library diagnostics may reach stderr or the system log. --ready-file NAME additionally writes one 0600 ready file under the node's run directory. Ready and stopped data are v1 for a witness, v2 (role mailbox, tcp null) for a mailbox and v3 (role watcher, tcp null) for a watcher. NDJSON emits one ready item, then the terminal record; JSON is final-only. Protocol: reads KERI 1.0 and 2.0; emits 2.0 by default, and 1.0 only when receipting a received 1.0 event.",
+  "summary": "Run one witness, mailbox, watcher or registrar node in the foreground on an existing, externally provisioned node until SIGINT or SIGTERM (both exit 130), a failure, or the optional --duration expiry (the only success, exit 0). Address: --node PROFILE, --head-dir, --name (default witness), --base, --alias, --http (default 5631) and --tcp (default 5632) or --no-tcp; KLI_NODE and KLI_HEAD_DIR apply when not shadowed. --role is witness (the default), mailbox, watcher or registrar. A mailbox, watcher or registrar takes no address defaults and never TCP: it needs a profile of its own role (v2 mailbox, v3 watcher, v4 registrar), or every one of --head-dir, --name, --base (empty allowed), --alias, --http and --no-tcp (KLI_HEAD_DIR alone does not do), plus one explicit --passcode-file or --passcode-fd; --tcp is refused. A v1 profile serves only a witness, a v2 profile only a mailbox, a v3 profile only a watcher and a v4 profile only a registrar. --expected-aid must come from independent custody records and --yes is required in every format. The keystore passcode is read once from --passcode-file or --passcode-fd only. --startup-timeout bounds startup through the ready report (default 30 seconds); --lock-timeout bounds lock waits; --timeout and KLI_TIMEOUT are refused. Effects: a witness holds the node lock and five installation locks for the whole run; opens the existing keystore, database, credential store and mailbox for writing; binds loopback 127.0.0.1 listeners and answers witness KEL/TEL receipts, queries, mailbox and OOBI requests, which writes accepted events and receipts; may resolve names and contact peers. A mailbox holds the node lock and four installation locks instead; opens the existing keystore, database, configuration and mailbox store, and no credential store; binds one loopback 127.0.0.1 HTTP listener and answers authorized mailbox forward and query requests and its controller OOBI, which stores accepted forwarded messages. A watcher holds the node lock and three installation locks instead; opens the existing keystore, database and configuration, and no credential or mailbox store; binds one loopback 127.0.0.1 HTTP listener and answers its controller OOBI and the watch updates and state requests of its one authorized controller, querying the pinned loopback witnesses of at most eight observed identifiers, which stores verified observations; it never receipts. A registrar holds the node lock and four installation locks instead; opens the existing keystore, database, configuration and credential registry store, its provisioned publication read-only, and no mailbox store; binds one loopback 127.0.0.1 HTTP listener and answers only the signed bulk page requests of its one to eight provisioned observers with pages of the provisioned publication, which stores request replay records only; it never issues, receipts or publishes an OOBI. Process: this foreground process only, no detach, child or daemon. IPC: none besides the listeners. Logs: no log file of its own; library diagnostics may reach stderr or the system log. --ready-file NAME additionally writes one 0600 ready file under the node's run directory. Ready and stopped data are v1 for a witness, v2 (role mailbox, tcp null) for a mailbox, v3 (role watcher, tcp null) for a watcher and v4 (role registrar, tcp null, no OOBIs) for a registrar. NDJSON emits one ready item, then the terminal record; JSON is final-only. Protocol: reads KERI 1.0 and 2.0; emits 2.0 by default, and 1.0 only when receipting a received 1.0 event.",
   "mutability": "network-coord",
   "effects": [
     "read",
@@ -63,7 +63,8 @@
         "enum": [
           "witness",
           "mailbox",
-          "watcher"
+          "watcher",
+          "registrar"
         ],
         "default": "witness"
       },
@@ -343,6 +344,45 @@
         ],
         "title": "Standalone watcher node-run-result v3",
         "type": "object"
+      },
+      {
+        "$id": "urn:keri:kli:node-run-result:4",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "generation": {
+            "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+            "type": "string"
+          },
+          "kind": {
+            "const": "keri.node.stopped"
+          },
+          "reason": {
+            "const": "duration-expired"
+          },
+          "role": {
+            "const": "registrar"
+          },
+          "schema_version": {
+            "const": "4"
+          }
+        },
+        "required": [
+          "schema_version",
+          "kind",
+          "role",
+          "generation",
+          "aid",
+          "reason"
+        ],
+        "title": "Standalone registrar node-run-result v4",
+        "type": "object"
       }
     ]
   },
@@ -581,6 +621,76 @@
           "oobis"
         ],
         "title": "Standalone watcher node-ready v3",
+        "type": "object"
+      },
+      {
+        "$defs": {
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "$id": "urn:keri:kli:node-ready:4",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "generation": {
+            "pattern": "^[0-9a-f]{32}(?![\\s\\S])",
+            "type": "string"
+          },
+          "kind": {
+            "const": "keri.node.ready"
+          },
+          "oobis": {
+            "maxItems": 0,
+            "minItems": 0,
+            "type": "array"
+          },
+          "pid": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "ports": {
+            "additionalProperties": false,
+            "properties": {
+              "http": {
+                "$ref": "#/$defs/port"
+              },
+              "tcp": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "http",
+              "tcp"
+            ],
+            "type": "object"
+          },
+          "role": {
+            "const": "registrar"
+          },
+          "schema_version": {
+            "const": "4"
+          }
+        },
+        "required": [
+          "schema_version",
+          "kind",
+          "role",
+          "pid",
+          "generation",
+          "aid",
+          "ports",
+          "oobis"
+        ],
+        "title": "Standalone registrar node-ready v4",
         "type": "object"
       }
     ]

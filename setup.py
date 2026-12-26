@@ -67,6 +67,11 @@ setup(
             'node-profile-v3.schema.json',
             'node-ready-v3.schema.json',
             'node-run-result-v3.schema.json',
+            # W-136 (P8-CHO section N, P8-CHO-hosted-bulk.md at keripy-wt-arch
+            # 8b64819a): the frozen v4 registrar alternatives of the three node schemas.
+            'node-profile-v4.schema.json',
+            'node-ready-v4.schema.json',
+            'node-run-result-v4.schema.json',
             # W-128 (P8-P section D, keripy-wt-arch 6b7dd218): the frozen
             # private offline custody manifest and result documents.
             'node-custody-manifest-v1.schema.json',

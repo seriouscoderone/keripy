@@ -18,6 +18,11 @@ item, so these tests pin only what crosses the frozen seam.
 W-119 (W1 section N, P7-W1-watcher.md at keripy-wt-arch 18328b19) adds the
 watcher role the same way, with the frozen v3 ready and stopped documents;
 the watcher service is again the parallel Wave 2 item and stays doubled.
+
+W-136 (P8-CHO section N, P8-CHO-hosted-bulk.md at keripy-wt-arch 8b64819a)
+adds the registrar role with the frozen v4 ready and stopped documents; its
+ready report carries no OOBI. The registrar runtime is the parallel Wave 1
+item (W-135) and stays doubled.
 """
 import json
 import os
@@ -824,17 +829,19 @@ def test_a_witness_run_is_unchanged_and_refuses_the_mailbox_and_watcher_shapes(s
     assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
 
 
-def test_the_run_descriptor_offers_three_roles_and_embeds_every_alternative_in_order():
+def test_the_run_descriptor_offers_four_roles_and_embeds_every_alternative_in_order():
     from keri.cli.common import catalog
     d = catalog.describe(("node", "run"))
     role = d["input_schema"]["properties"]["role"]
-    assert role == {"type": "string", "enum": ["witness", "mailbox", "watcher"], "default": "witness"}
+    assert role == {"type": "string", "enum": ["witness", "mailbox", "watcher", "registrar"], "default": "witness"}
     assert d["item_schema"] == node_options.embedded("ready") and d["result_schema"] == node_options.embedded("stopped")
-    assert [b["$id"] for b in d["item_schema"]["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
-                                                             "urn:keri:kli:node-ready:3"]
-    assert [b["$id"] for b in d["result_schema"]["anyOf"]] == [f"urn:keri:kli:node-run-result:{v}" for v in (1, 2, 3)]
-    for word in ("witness (the default), mailbox or watcher", "--no-tcp", "four installation locks",
-                 "three installation locks", "v2", "v3 (role watcher, tcp null)", "it never receipts"):
+    assert [b["$id"] for b in d["item_schema"]["anyOf"]] == [f"urn:keri:kli:node-ready:{v}" for v in (1, 2, 3, 4)]
+    assert [b["$id"] for b in d["result_schema"]["anyOf"]] == [f"urn:keri:kli:node-run-result:{v}"
+                                                               for v in (1, 2, 3, 4)]
+    for word in ("witness (the default), mailbox, watcher or registrar", "--no-tcp", "four installation locks",
+                 "three installation locks", "v2", "v3 (role watcher, tcp null)", "it never receipts",
+                 "v4 profile only a registrar", "v4 (role registrar, tcp null, no OOBIs)",
+                 "it never issues, receipts or publishes an OOBI"):
         assert word in d["summary"], word
 
 
@@ -1013,3 +1020,231 @@ def test_a_mailbox_run_refuses_the_v3_watcher_ready_and_stopped(seam, clean_env,
     code, out, err = _mbx(capsys, "--output", "ndjson")
     recs = records(out)
     assert code == 1 and recs[-1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+# ---------------------------------------------------------------------------
+# W-136 (P8-CHO N): --role registrar through the real entrypoint, service doubled
+# ---------------------------------------------------------------------------
+
+REG_ADDR = ("--head-dir", "/srv/nodes/pub", "--name", "pub", "--base", "east", "--alias", "reg",
+            "--http", "5661", "--no-tcp")
+REG_RUN = ("node", "run", "--role", "registrar", *REG_ADDR, "--expected-aid", AID, "--yes")
+PROFILE_V4 = {"schema_version": "4", "kind": "keri.node.profile", "role": "registrar", "head_dir": "/srv/nodes/pub",
+              "name": "pub", "base": "east", "alias": "reg", "http_port": 5661, "tcp_port": None}
+
+
+def ready4_for(address, aid=AID, pid=None, oobis=()):
+    return MappingProxyType({"schema_version": "4", "kind": "keri.node.ready", "role": "registrar",
+                             "pid": os.getpid() if pid is None else pid, "generation": GEN, "aid": aid,
+                             "ports": MappingProxyType({"http": address.http_port, "tcp": address.tcp_port}),
+                             "oobis": tuple(oobis)})
+
+
+STOPPED4 = MappingProxyType({"schema_version": "4", "kind": "keri.node.stopped", "role": "registrar",
+                             "generation": GEN, "aid": AID, "reason": "duration-expired"})
+
+
+def registrar_success(address, kw):
+    kw["publish"](ready4_for(address))
+    return ServiceOutcome(value=STOPPED4, failure=None, observation=_obs())
+
+
+def test_registrar_reaches_the_seam_with_the_explicit_address_role_and_capability(seam, clean_env, capsys):
+    from keri.cli.services.node_planning import NodeAddress
+    got = []
+
+    def consume(address, kw):
+        got.append(kw["passcode"]())
+        return registrar_success(address, kw)
+    seam.behaviour = consume
+    code, out, err = _mbx(capsys, "--output", "ndjson", "--duration", "30", argv=REG_RUN)
+    assert code == 0 and err == "", err
+    address, kw, _ = seam.calls[0]
+    assert set(kw) == KEYWORDS and type(address) is NodeAddress
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/pub", "pub", "east", "reg", 5661, None)
+    assert kw["role"] == "registrar" and kw["expected_aid"] == AID and kw["duration_s"] == 30.0 and got == [SECRET]
+    recs = records(out)
+    assert [(r["meta"]["record_type"], r["meta"]["sequence"]) for r in recs] == [("item", 0), ("result", 1)]
+    assert recs[0]["data"] == {**ready4_for(address), "ports": {"http": 5661, "tcp": None}, "oobis": []}
+    assert recs[1]["data"] == dict(STOPPED4) and SECRET not in out + err
+
+
+@pytest.mark.parametrize("mode", ["json", "human"])
+def test_registrar_json_is_final_only_and_human_names_the_role_without_an_oobi(seam, clean_env, capsys, mode):
+    seam.behaviour = registrar_success
+    code, out, err = _mbx(capsys, "--output", mode, argv=REG_RUN)
+    assert code == 0 and err == ""
+    if mode == "json":
+        recs = records(out)
+        assert len(recs) == 1 and recs[0]["data"] == dict(STOPPED4)
+    else:
+        first, last = out.splitlines()
+        assert first == f"registrar ready: aid {AID} http 5661 tcp disabled oobi none generation {GEN}"
+        assert last == f"registrar stopped: duration expired, generation {GEN}"
+
+
+def test_a_registrar_interrupt_after_ready_keeps_the_signal_exit(seam, clean_env, capsys):
+    def interrupted(address, kw):
+        kw["publish"](ready4_for(address))
+        return ServiceOutcome(value=None, failure=ServiceFailure(kind="interrupted", code="INTERRUPTED"),
+                              observation=_obs())
+    seam.behaviour = interrupted
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=REG_RUN)
+    recs = records(out)
+    assert code == 130 and [r["meta"]["record_type"] for r in recs] == ["item", "result"]
+    assert recs[1]["data"] is None and recs[1]["error"]["code"] == "INTERRUPTED"
+
+
+REG_REFUSALS = [
+    (("node", "run", "--role", "registrar", *REG_ADDR, "--expected-aid", AID, "--yes"), "INPUT_REQUIRED", 8),
+    ((*REG_RUN[:-1], "--passcode-fd", "9"), "CONFIRMATION_REQUIRED", 8),
+    (("node", "run", "--role", "registrar", *REG_ADDR, "--yes", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    (("node", "run", "--role", "registrar", "--head-dir", "/srv/nodes/pub", "--alias", "reg", "--tcp", "5642",
+      "--expected-aid", AID, "--yes", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--tcp", "5662"), "INVALID_ARGUMENT", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--role", "registrar"), "INVALID_ARGUMENT", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--timeout", "5"), "UNSUPPORTED_CAPABILITY", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--dry-run"), "UNRECOGNIZED_ARGUMENT", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--once"), "UNSUPPORTED_CAPABILITY", 2),
+    ((*REG_RUN, "--passcode-fd", "9", "--capture-fd", "3"), "UNRECOGNIZED_ARGUMENT", 2),
+    (("node", "run", "--role", "Registrar", *REG_ADDR, "--expected-aid", AID, "--yes", "--passcode-fd", "9"),
+     "INVALID_ARGUMENT", 2),
+    (("node", "run", "--role", "observer", *REG_ADDR, "--expected-aid", AID, "--yes", "--passcode-fd", "9"),
+     "UNSUPPORTED_CAPABILITY", 2),
+]
+
+
+@pytest.mark.parametrize("argv,code,exit_code", REG_REFUSALS, ids=[str(i) for i in range(len(REG_REFUSALS))])
+@pytest.mark.parametrize("mode", ["json", "ndjson", "human"])
+def test_registrar_refusals_happen_before_profile_secret_import_or_service(seam, clean_env, spies, monkeypatch,
+                                                                           capsys, argv, code, exit_code, mode):
+    monkeypatch.delitem(sys.modules, "keri.cli.commands.node.run", raising=False)
+    got, out, err = main(capsys, "--output", mode, *argv)
+    assert got == exit_code and seam.calls == [] and spies == []
+    assert "keri.cli.commands.node.run" not in sys.modules
+    if mode == "human":
+        assert out == "" and f"[{code}]" in err
+    else:
+        recs = records(out)
+        assert err == "" and len(recs) == 1 and recs[0]["error"]["code"] == code
+
+
+@pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
+def test_a_registrar_address_missing_an_explicit_field_stops_before_secrets(seam, clean_env, spies, monkeypatch,
+                                                                           capsys, missing):
+    monkeypatch.setenv("KLI_HEAD_DIR", "/srv/nodes/pub")
+    address = list(REG_ADDR)
+    i = address.index(missing)
+    del address[i:i + (1 if missing == "--no-tcp" else 2)]
+    code, out, err = main(capsys, "node", "run", "--role", "registrar", *address, "--expected-aid", AID, "--yes",
+                          "--passcode-fd", "9", "--output", "json")
+    assert code == 2 and spies == ["resolve"] and seam.calls == []
+    assert records(out)[0]["error"]["code"] == "INVALID_ARGUMENT"
+
+
+def test_a_registrar_profile_is_read_once_and_selects_the_address(seam, clean_env, profile_dir, monkeypatch, capsys):
+    from keri.cli.common import node_addressing
+    prof = _write_profile(profile_dir, PROFILE_V4)
+    reads = []
+    real = node_addressing._read_profile
+    monkeypatch.setattr(node_addressing, "_read_profile", lambda path: reads.append(1) or real(path))
+    monkeypatch.setenv("KLI_NODE", "/virtual/" + SECRET + "/ignored.json")      # shadowed by --node
+    seam.behaviour = registrar_success
+    code, out, err = _mbx(capsys, "--output", "json", argv=("node", "run", "--role", "registrar", "--node", prof,
+                                                            "--expected-aid", AID, "--yes"))
+    assert code == 0 and reads == [1], (out, err)
+    address = seam.calls[0][0]
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/pub", "pub", "east", "reg", 5661, None)
+    assert prof not in out and SECRET not in out + err
+
+
+@pytest.mark.parametrize("doc,role", [(PROFILE_V4, "witness"), (PROFILE_V4, "mailbox"), (PROFILE_V4, "watcher"),
+                                      (PROFILE_V3, "registrar"), (PROFILE_V2, "registrar"), (PROFILE_V1, "registrar"),
+                                      ({**PROFILE_V4, "tcp_port": 5642}, "registrar"),
+                                      ({**PROFILE_V4, "role": "watcher"}, "registrar"),
+                                      ({**PROFILE_V4, "schema_version": "5", "role": "observer"}, "registrar")])
+def test_the_wrong_profile_for_a_registrar_stops_before_secrets(seam, clean_env, spies, profile_dir, capsys, doc,
+                                                                role):
+    prof = _write_profile(profile_dir, doc)
+    argv = ["node", "run", "--node", prof, "--expected-aid", AID, "--yes", "--output", "json"]
+    if role != "witness":
+        argv[2:2] = ["--role", role]
+        argv += ["--passcode-fd", "9"]
+    code, out, err = main(capsys, *argv)
+    assert code == 2 and spies == ["resolve"] and seam.calls == []
+    assert records(out)[0]["error"]["code"] == "INVALID_ARGUMENT" and prof not in out
+
+
+@pytest.mark.parametrize("bad", ["v1-ready", "v2-ready", "v3-ready", "tcp", "float-pid", "other-pid", "aid",
+                                 "watcher-role", "controller-oobi", "two-oobis", "version-5"])
+def test_a_registrar_ready_of_the_wrong_branch_or_with_an_oobi_is_refused_before_any_item(seam, clean_env, capsys,
+                                                                                          bad):
+    refused = []
+
+    def publish_bad(address, kw):
+        url = f"http://127.0.0.1:{address.http_port}/oobi/{AID}/controller"
+        data = {"v1-ready": ready_for(address), "v2-ready": ready2_for(address), "v3-ready": ready3_for(address),
+                "tcp": {**ready4_for(address), "ports": {"http": 5661, "tcp": 5642}},
+                "float-pid": {**ready4_for(address), "pid": float(os.getpid())},
+                "other-pid": ready4_for(address, pid=os.getpid() + 1), "aid": ready4_for(address, aid="Bother"),
+                "watcher-role": {**ready4_for(address), "role": "watcher"},
+                "controller-oobi": ready4_for(address, oobis=(url,)),
+                "two-oobis": ready4_for(address, oobis=(url, url)),
+                "version-5": {**ready4_for(address), "schema_version": "5"}}[bad]
+        try:
+            kw["publish"](data)
+        except Exception as error:                      # noqa: BLE001 - the service sees the refusal
+            refused.append(type(error).__name__)
+        return ServiceOutcome(value=STOPPED4, failure=None, observation=_obs())
+    seam.behaviour = publish_bad
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=REG_RUN)
+    recs = records(out)
+    assert refused == ["KliError"] and code == 1
+    assert len(recs) == 1 and recs[0]["meta"]["record_type"] == "result" and recs[0]["data"] is None
+    assert recs[0]["error"]["code"] == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("value", [STOPPED, STOPPED2, STOPPED3, {**STOPPED4, "role": "watcher"},
+                                   {**STOPPED4, "schema_version": "3"}, {**STOPPED4, "generation": "f" * 32},
+                                   {**STOPPED4, "reason": "signal"}, {**STOPPED4, "extra": 1}])
+def test_a_registrar_success_of_the_wrong_branch_is_internal(seam, clean_env, capsys, value):
+    def wrong(address, kw):
+        kw["publish"](ready4_for(address))
+        return ServiceOutcome(value=value, failure=None, observation=_obs())
+    seam.behaviour = wrong
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=REG_RUN)
+    recs = records(out)
+    assert code == 1 and [r["meta"]["record_type"] for r in recs] == ["item", "result"]
+    assert recs[1]["data"] is None and recs[1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("argv,ready_of,stopped", [
+    (MBX_RUN, ready2_for, STOPPED2), (WATCH_RUN, ready3_for, STOPPED3)])
+def test_mailbox_and_watcher_runs_refuse_the_v4_registrar_ready_and_stopped(seam, clean_env, capsys, argv,
+                                                                            ready_of, stopped):
+    def publish_v4(address, kw):
+        with pytest.raises(Exception):
+            kw["publish"](ready4_for(address))
+        return ServiceOutcome(value=stopped, failure=None, observation=_obs())
+    seam.behaviour = publish_v4
+    code, out, err = _mbx(capsys, "--output", "json", argv=argv)
+    assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
+
+    def stopped_v4(address, kw):
+        kw["publish"](ready_of(address))
+        return ServiceOutcome(value=STOPPED4, failure=None, observation=_obs())
+    seam.behaviour = stopped_v4
+    code, out, err = _mbx(capsys, "--output", "ndjson", argv=argv)
+    assert code == 1 and records(out)[-1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_a_witness_run_refuses_the_v4_registrar_shape(seam, clean_env, capsys):
+    def publish_v4(address, kw):
+        with pytest.raises(Exception):
+            kw["publish"](ready4_for(address))
+        return ServiceOutcome(value=STOPPED, failure=None, observation=_obs())
+    seam.behaviour = publish_v4
+    code, out, err = main(capsys, *RUN, "--output", "json")
+    assert code == 1 and records(out)[0]["error"]["code"] == "INTERNAL_ERROR"
