@@ -72,6 +72,11 @@ setup(
             'node-profile-v4.schema.json',
             'node-ready-v4.schema.json',
             'node-run-result-v4.schema.json',
+            # W-139 (P8-CHO section N5, the same packet at 8b64819a): the
+            # frozen v5 observer alternatives of the three node schemas.
+            'node-profile-v5.schema.json',
+            'node-ready-v5.schema.json',
+            'node-run-result-v5.schema.json',
             # W-128 (P8-P section D, keripy-wt-arch 6b7dd218): the frozen
             # private offline custody manifest and result documents.
             'node-custody-manifest-v1.schema.json',

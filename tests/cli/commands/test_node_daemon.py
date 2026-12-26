@@ -21,6 +21,12 @@ role-free.
 W-119 (W1 section N, P7-W1-watcher.md at keripy-wt-arch 18328b19): the
 same for ``--role watcher`` with the frozen v3 ready document; the watcher
 services stay doubled (parallel Wave 2), status and stop stay role-free.
+
+W-136 (P8-CHO section N4) and W-139 (section N5, P8-CHO-hosted-bulk.md at
+keripy-wt-arch 8b64819a): the same for ``--role registrar`` with the frozen
+v4 ready document and ``--role observer`` with the frozen v5 one, neither
+carrying an OOBI; their runtimes stay doubled, status and stop stay
+role-free.
 """
 import errno
 import json
@@ -199,11 +205,14 @@ def test_start_takes_exactly_the_run_inputs_with_the_same_effects():
     assert start["protocol_versions"] == run["protocol_versions"]
     assert start["exit_codes"] == run["exit_codes"]
     schemas = os.path.join(os.path.dirname(node_options.__file__), "schemas")
-    v1, v2, v3, v4 = (json.loads(open(os.path.join(schemas, f"node-ready-v{n}.schema.json"), "rb").read())
-                      for n in (1, 2, 3, 4))
-    assert start["result_schema"] == {"anyOf": [v1, v2, v3, v4]}   # exactly the packaged ready documents, in order
-    assert start["input_schema"]["properties"]["role"]["enum"] == ["witness", "mailbox", "watcher", "registrar"]
+    v1, v2, v3, v4, v5 = (json.loads(open(os.path.join(schemas, f"node-ready-v{n}.schema.json"), "rb").read())
+                          for n in (1, 2, 3, 4, 5))
+    assert start["result_schema"] == {"anyOf": [v1, v2, v3, v4, v5]}   # exactly the packaged ready documents, in order
+    assert start["input_schema"]["properties"]["role"]["enum"] == ["witness", "mailbox", "watcher", "registrar",
+                                                                   "observer"]
     for word in ("v4 profile only a registrar", "v4 (role registrar, tcp null, no OOBIs)",
+                 "v5 profile only an observer", "v5 (role observer, tcp null, no OOBIs)",
+                 "authenticated status lookups of its provisioned readers",
                  "it never issues, receipts or publishes an OOBI"):
         assert word in start["summary"], word
     for word in ("Process:", "IPC:", "Logs:", "detached", "new session", "0600", "node.log", "1 MiB",
@@ -1136,10 +1145,10 @@ def test_a_witness_start_refuses_a_v2_or_v3_report(daemon, clean_env, capsys, sh
     assert code == 0 and daemon.calls[-1][2]["role"] == "witness"
 
 
-@pytest.mark.parametrize("role", ["mailbox", "watcher", "registrar"])
+@pytest.mark.parametrize("role", ["mailbox", "watcher", "registrar", "observer"])
 @pytest.mark.parametrize("argv", [STATUS, STOP])
-def test_status_and_stop_stay_role_free_for_a_mailbox_watcher_or_registrar_node(daemon, clean_env, capsys, argv,
-                                                                                role):
+def test_status_and_stop_stay_role_free_for_a_mailbox_watcher_registrar_or_observer_node(daemon, clean_env, capsys,
+                                                                                         argv, role):
     code, out, err = main(capsys, *argv, "--role", role, "--output", "json")
     assert code == 2 and one_error(out, "UNRECOGNIZED_ARGUMENT") and daemon.calls == []
     code, out, err = main(capsys, *argv, "--output", "json")
@@ -1504,6 +1513,191 @@ def test_a_registrar_child_with_tcp_injected_or_a_field_missing_is_refused_befor
     argv = {"tcp": [a for a in REG_RUN_ARGV if a != "--no-tcp"] + ["--tcp", "5662"],
             "tcp-and-no-tcp": REG_RUN_ARGV + ["--tcp", "5662"],
             "no-explicit-field": [a for a in REG_RUN_ARGV if a not in ("--name", "pub")]}[inject]
+    assert run_module.child_main(["101", "102", "103", "--", *argv]) == 2
+    out, err = capsys.readouterr()
+    assert is_closed(child_env.secret_fd) and child_env.runtime.calls == [] and child_env.daemon.published == []
+    assert records(out)[-1]["error"]["code"] == "INVALID_ARGUMENT" and SECRET not in out + err
+
+
+# ---------------------------------------------------------------------------
+# W-139 (P8-CHO N5): start and the child dispatch for --role observer
+# ---------------------------------------------------------------------------
+
+OBS_ADDR = ("--head-dir", "/srv/nodes/obs", "--name", "obs", "--base", "east", "--alias", "seer",
+            "--http", "5671", "--no-tcp")
+OBS_START = ("node", "start", "--role", "observer", *OBS_ADDR, "--expected-aid", AID, "--yes")
+
+
+def ready5_for(address, *, pid=CHILD_PID, aid=AID, generation=GEN, oobis=()):
+    return MappingProxyType({"schema_version": "5", "kind": "keri.node.ready", "role": "observer", "pid": pid,
+                             "generation": generation, "aid": aid,
+                             "ports": MappingProxyType({"http": address.http_port, "tcp": address.tcp_port}),
+                             "oobis": tuple(oobis)})
+
+
+STOPPED5 = {"schema_version": "5", "kind": "keri.node.stopped", "role": "observer", "generation": GEN, "aid": AID,
+            "reason": "duration-expired"}
+
+
+def test_observer_start_calls_the_seam_with_the_role_and_returns_the_v5_report(daemon, clean_env, capsys):
+    from keri.cli.services.node_planning import NodeAddress
+    daemon.start = lambda address, kw: ok(ready5_for(address))
+    code, out, err = _start_mbx(capsys, "--output", "json", "--duration", "30", argv=OBS_START)
+    assert code == 0 and err == "", (out, err)
+    [(kind, address, kw, _)] = daemon.calls
+    assert kind == "start" and type(address) is NodeAddress and set(kw) == START_KEYWORDS | {"secret_seen"}
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/obs", "obs", "east", "seer", 5671, None)
+    assert kw["role"] == "observer" and kw["duration_s"] == 30.0 and kw["secret_seen"] == SECRET
+    [rec] = records(out)
+    assert rec["ok"] is True and rec["data"] == {**ready5_for(address), "ports": {"http": 5671, "tcp": None},
+                                                 "oobis": []}
+    assert SECRET not in out
+
+
+def test_observer_start_human_output_is_one_started_line_without_an_oobi(daemon, clean_env, capsys):
+    daemon.start = lambda address, kw: ok(ready5_for(address))
+    code, out, err = _start_mbx(capsys, argv=OBS_START)
+    assert code == 0 and err == ""
+    assert out == f"observer started: aid {AID} pid {CHILD_PID} http 5671 tcp disabled oobi none generation {GEN}\n"
+
+
+@pytest.mark.parametrize("extra,code,exit_code", [
+    ((), "INPUT_REQUIRED", 8),                                                   # no explicit passcode source
+    (("--tcp", "5642", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    (("--tcp=5642", "--passcode-fd", "9"), "INVALID_ARGUMENT", 2),
+    (("--passcode-fd", "9", "--timeout", "5"), "UNSUPPORTED_CAPABILITY", 2),
+    (("--passcode-fd", "9", "--once"), "UNSUPPORTED_CAPABILITY", 2),
+    (("--passcode-fd", "9", "--dry-run"), "UNRECOGNIZED_ARGUMENT", 2),
+    (("--passcode-fd", "9", "--manifest-fd", "3"), "UNRECOGNIZED_ARGUMENT", 2),
+])
+def test_observer_start_refusals_happen_before_any_input_or_effect(daemon, clean_env, spies, capsys, extra, code,
+                                                                   exit_code):
+    argv = OBS_START if not (extra and extra[0].startswith("--tcp")) else \
+        ("node", "start", "--role", "observer", "--head-dir", "/srv/nodes/obs", "--alias", "seer", "--expected-aid",
+         AID, "--yes")
+    got, out, err = main(capsys, *argv, *extra, "--output", "json")
+    assert got == exit_code and one_error(out, code) and daemon.calls == [] and spies == []
+
+
+@pytest.mark.parametrize("role", ["backer", "Observer", "observer "])
+def test_a_start_role_other_than_the_five_is_refused_before_any_input(daemon, clean_env, spies, capsys, role):
+    argv = ("node", "start", "--role", role, *OBS_ADDR, "--expected-aid", AID, "--yes", "--passcode-fd", "9")
+    got, out, err = main(capsys, *argv, "--output", "json")
+    assert got == 2 and daemon.calls == [] and spies == []
+    assert one_error(out, "UNSUPPORTED_CAPABILITY" if role == "backer" else "INVALID_ARGUMENT")
+
+
+def test_observer_start_without_consent_needs_confirmation_before_the_secret(daemon, clean_env, spies, capsys):
+    argv = tuple(a for a in OBS_START if a != "--yes")
+    got, out, err = main(capsys, *argv, "--output", "json")
+    assert got == 8 and one_error(out, "CONFIRMATION_REQUIRED") and daemon.calls == [] and spies == []
+
+
+@pytest.mark.parametrize("missing", ["--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp"])
+def test_observer_start_with_a_missing_explicit_field_stops_before_secrets(daemon, clean_env, spies, capsys,
+                                                                           missing):
+    argv = list(OBS_START)
+    i = argv.index(missing)
+    del argv[i:i + (1 if missing == "--no-tcp" else 2)]
+    got, out, err = main(capsys, *argv, "--passcode-fd", "9", "--output", "json")
+    assert got == 2 and one_error(out, "INVALID_ARGUMENT") and daemon.calls == [] and spies == ["resolve"]
+
+
+@pytest.mark.parametrize("damage", ["v1", "v2", "v3", "v4", "tcp", "own-pid", "float-pid", "bool-http", "aid",
+                                    "role", "controller-oobi", "two-oobis", "empty-string-oobi", "version",
+                                    "version-6"])
+def test_observer_start_success_that_is_not_this_requests_v5_report_is_internal(daemon, clean_env, capsys, damage):
+    def value(address):
+        good = ready5_for(address)
+        url = f"http://127.0.0.1:5671/oobi/{AID}/controller"
+        return {"v1": ready_for(address), "v2": ready2_for(address), "v3": ready3_for(address),
+                "v4": ready4_for(address), "tcp": {**good, "ports": {"http": 5671, "tcp": 5642}},
+                "own-pid": {**good, "pid": os.getpid()}, "float-pid": {**good, "pid": float(CHILD_PID)},
+                "bool-http": {**good, "ports": {"http": True, "tcp": None}},
+                "aid": ready5_for(address, aid="Bother"), "role": {**good, "role": "registrar"},
+                "controller-oobi": ready5_for(address, oobis=(url,)),
+                "two-oobis": ready5_for(address, oobis=(url, url)),
+                "empty-string-oobi": ready5_for(address, oobis=("",)),
+                "version": {**good, "schema_version": "4"}, "version-6": {**good, "schema_version": "6"}}[damage]
+    daemon.start = lambda address, kw: ok(value(address))
+    code, out, err = _start_mbx(capsys, "--output", "json", argv=OBS_START)
+    assert code == 1 and one_error(out, "INTERNAL_ERROR")
+
+
+@pytest.mark.parametrize("argv", [MBX_START, WATCH_START, REG_START])
+def test_mailbox_watcher_and_registrar_starts_refuse_a_v5_report(daemon, clean_env, capsys, argv):
+    daemon.start = lambda address, kw: ok(ready5_for(address))
+    code, out, err = _start_mbx(capsys, "--output", "json", argv=argv)
+    assert code == 1 and one_error(out, "INTERNAL_ERROR")
+
+
+# The ordinary node run argv S's node_daemon._run_argv builds for an observer:
+# the resolved explicit fields, --no-tcp and the explicit role; no profile.
+OBS_RUN_ARGV = ["node", "run", "--head-dir", "/srv/nodes/obs", "--name", "obs", "--base", "east", "--alias",
+                "seer", "--http", "5671", "--no-tcp", "--role", "observer", "--expected-aid", AID, "--yes",
+                "--startup-timeout", "9.5", "--non-interactive", "--output", "ndjson"]
+
+
+def test_the_child_dispatches_an_observer_run_and_forwards_only_the_v5_report(child_env, capsys):
+    d, rt = child_env.daemon, child_env.runtime
+
+    def behaviour(address, kw):
+        kw["secret_seen"] = kw["passcode"]()
+        kw["publish"](ready5_for(address, pid=os.getpid()))
+        return ServiceOutcome(value=dict(STOPPED5), failure=None, observation=_obs(stage="drain"))
+    rt.behaviour = behaviour
+    code = run_module.child_main(["101", "102", "103", "--", *OBS_RUN_ARGV])
+    out, err = capsys.readouterr()
+    assert code == 0, (out, err)
+    [(address, kw)] = rt.calls
+    assert kw["role"] == "observer" and kw["secret_seen"] == SECRET and is_closed(child_env.secret_fd)
+    assert (address.head_dir, address.name, address.base, address.alias, address.http_port, address.tcp_port) == \
+        ("/srv/nodes/obs", "obs", "east", "seer", 5671, None)
+    assert len(d.published) == 1 and d.published[0]["schema_version"] == "5" and d.published[0]["oobis"] == []
+    assert d.published[0]["role"] == "observer"
+    assert d.published[0]["ports"] == {"http": 5671, "tcp": None} and d.published[0]["pid"] == os.getpid()
+    recs = records(out)
+    assert len(recs) == 1 and recs[0]["data"] == STOPPED5 and SECRET not in out + err
+
+
+@pytest.mark.parametrize("damage", ["v1", "v2", "v3", "v4", "tcp", "controller-oobi", "version-6"])
+def test_the_child_never_forwards_an_observer_report_of_the_wrong_branch(child_env, capsys, damage):
+    d, rt = child_env.daemon, child_env.runtime
+
+    def behaviour(address, kw):
+        kw["passcode"]()
+        good = ready5_for(address, pid=os.getpid())
+        url = f"http://127.0.0.1:5671/oobi/{AID}/controller"
+        bad = {"v1": ready_for(address, pid=os.getpid()), "v2": ready2_for(address, pid=os.getpid()),
+               "v3": ready3_for(address, pid=os.getpid()), "v4": ready4_for(address, pid=os.getpid()),
+               "tcp": {**good, "ports": {"http": 5671, "tcp": 5642}},
+               "controller-oobi": ready5_for(address, pid=os.getpid(), oobis=(url,)),
+               "version-6": {**good, "schema_version": "6"}}[damage]
+        with pytest.raises(Exception):
+            kw["publish"](bad)
+        return ServiceOutcome(value=dict(STOPPED5), failure=None, observation=_obs(stage="drain"))
+    rt.behaviour = behaviour
+    code = run_module.child_main(["101", "102", "103", "--", *OBS_RUN_ARGV])
+    out, err = capsys.readouterr()
+    assert code == 1 and d.published == [] and records(out)[-1]["error"]["code"] == "INTERNAL_ERROR"
+
+
+def test_an_observer_child_launch_with_a_profile_is_refused(launcher, capsys):
+    assert launcher.child_main(["7", "8", "9", "--", *OBS_RUN_ARGV, "--node", "/srv/p.json"]) == 2
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("inject", ["tcp", "tcp-equals", "tcp-and-no-tcp", "no-explicit-field"])
+def test_an_observer_child_with_tcp_injected_or_a_field_missing_is_refused_before_the_read(child_env, capsys,
+                                                                                          inject):
+    """The child re-admits the ordinary run: TCP injection or a missing
+    explicit field is usage 2 before the passcode is read, the runtime is
+    never reached, nothing is forwarded and the secret pipe is closed."""
+    argv = {"tcp": [a for a in OBS_RUN_ARGV if a != "--no-tcp"] + ["--tcp", "5672"],
+            "tcp-equals": [a for a in OBS_RUN_ARGV if a != "--no-tcp"] + ["--tcp=5672"],
+            "tcp-and-no-tcp": OBS_RUN_ARGV + ["--tcp", "5672"],
+            "no-explicit-field": [a for a in OBS_RUN_ARGV if a not in ("--name", "obs")]}[inject]
     assert run_module.child_main(["101", "102", "103", "--", *argv]) == 2
     out, err = capsys.readouterr()
     assert is_closed(child_env.secret_fd) and child_env.runtime.calls == [] and child_env.daemon.published == []
