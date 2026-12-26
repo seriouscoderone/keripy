@@ -1150,7 +1150,8 @@ def test_module_holds_no_cross_invocation_state():
     names = {k for k, v in vars(na).items() if not k.startswith("__") and not callable(v)
              and not isinstance(v, type(os))}
     assert names == {"KINDS", "_STORES", "_INVALID_INPUT", "_MISSING", "_UNSAFE", "_STATE", "_DIR_FLAGS",
-                     "_CF_FLAGS", "_GO_WRITE", "_PRIVATE_DIR", "_DATA", "_LOCK"}
+                     "_CF_FLAGS", "_GO_WRITE", "_PRIVATE_DIR", "_DATA", "_LOCK",
+                     "_FOREIGN", "_REPLAY"}                         # W-127: fixed reservation names
     assert all(isinstance(vars(na)[n], (tuple, int, str, dict)) for n in names)
 
 
@@ -1534,3 +1535,50 @@ def test_n4_only_the_watcher_view_carries_the_admitted_configuration_path(sandbo
     view = _continuous(mplan, monkeypatch, kinds=MBX_KINDS, steps=plain)
     with pytest.raises(AttributeError):
         view.path
+
+
+# ---------------------------------------------------------------------------
+# W-127 · P8-P §B: foreign service and client reservations, and mailbox
+# replay state without a mailbox reservation, refuse readonly
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("table", [b"bulkpolicy.", b"w1client."])
+@pytest.mark.parametrize("rows", [(), ((b"k", b"v"),)], ids=["empty", "rows"])
+def test_p8_a_witness_store_carrying_a_foreign_reservation_is_refused_readonly(sandbox, monkeypatch, table, rows):
+    plan = build(sandbox)
+    add_named(target(plan, "db"), table, rows)
+    stop, events, writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop == STATE and writable is False and writes(events) == []
+
+
+def test_p8_a_witness_mailboxer_with_replay_state_but_no_mailbox_reservation_is_refused(sandbox, monkeypatch):
+    plan = build(sandbox)
+    stop, _events, _writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop is None                                                  # control
+    add_named(target(plan, "mbx"), b"m1seen.")
+    stop, events, writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop == STATE and writable is False and writes(events) == []
+
+
+@pytest.mark.parametrize("table", [b"bulkpolicy.", b"w1client."])
+def test_p8_a_mailbox_store_carrying_a_foreign_reservation_is_refused_before_the_policy_read(
+        sandbox, monkeypatch, table):
+    from keri.app import mailboxing
+    plan = build_mailbox(sandbox)
+    add_named(target(plan, "db"), table)
+    reads = []
+    monkeypatch.setattr(mailboxing, "checkMailboxProvisioned", lambda **kw: reads.append(1))
+    stop, events, writable = _binding_refused(plan, monkeypatch, "mailbox", MBX_KINDS)
+    assert stop == STATE and writable is False and reads == []
+
+
+@pytest.mark.parametrize("table", [b"bulkpolicy.", b"w1client."])
+def test_p8_a_watcher_store_carrying_a_foreign_reservation_is_refused_before_the_policy_read(
+        sandbox, monkeypatch, table):
+    from keri.app import watchserving
+    plan = build_watcher(sandbox)
+    add_named(target(plan, "db"), table)
+    reads = []
+    monkeypatch.setattr(watchserving, "checkWatcherProvisioned", lambda **kw: reads.append(1))
+    stop, events, writable = _binding_refused(plan, monkeypatch, "watcher", W_KINDS)
+    assert stop == STATE and writable is False and reads == []

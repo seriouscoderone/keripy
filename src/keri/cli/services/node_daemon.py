@@ -38,7 +38,7 @@ import sys
 import threading
 import time
 
-from . import node_control, node_coordination
+from . import node_control, node_coordination, node_custody
 from .node_control import ControlError
 from .types import ExecutionBudget, Observation, ServiceFailure, ServiceOutcome
 
@@ -133,9 +133,26 @@ def start_node(address, *, role, expected_aid, authorized, budget, lock_timeout_
     remaining = budget.deadline - time.monotonic()
     if remaining <= 0:
         return _refused(_DEADLINE)
+    if _fenced_root(address.head_dir):
+        return _refused(_STATE)                # P8-P §B: no process for a fenced installation
     start = _Start(address, role, expected_aid, budget, observe)
     return start.run(passcode, _run_argv(address, role, expected_aid, lock_timeout_s, duration_s, ready_name,
                                          remaining))
+
+
+def _fenced_root(head_dir):
+    """W-127 · P8-P §B preliminary check, before any passcode read or
+    process: True when R/run holds a custody fence (either name, any kind).
+    A missing or unsafe R/run is left to the child's own locked refusal.
+    The child checks again under rank zero; this check alone never admits."""
+    try:
+        view = node_coordination.inspect_run(head_dir)
+    except node_coordination.RunRefused:
+        return False
+    try:
+        return node_custody.fenced(view.run_fd)
+    finally:
+        view.close()
 
 
 class _Start:
@@ -272,6 +289,8 @@ class _Start:
         generation = ready["generation"]
         view = node_coordination.inspect_run(addr.head_dir)
         try:
+            if node_custody.fenced(view.run_fd):
+                raise ControlError(_STATE)          # P8-P §B: never commit a fenced installation
             record = _v2(view)
             if record is None or record["pid"] != self.proc.pid or record["generation"] != generation \
                     or record["state"] != "ready":

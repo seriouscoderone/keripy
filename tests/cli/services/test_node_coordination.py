@@ -1709,7 +1709,8 @@ def test_module_imports_stay_inside_the_boundary():
         elif isinstance(node, ast.ImportFrom):
             imported.add("." * node.level + (node.module or ""))
     allowed = {"errno", "fcntl", "json", "math", "os", "re", "secrets", "stat", "time",
-               "...kering", ".locking", ".node_planning", ".types"}
+               "...kering", ".locking", ".node_planning", ".types",
+               ".node_custody"}                     # W-127: the fence predicate only
     assert imported <= allowed, imported - allowed
 
 
@@ -1956,3 +1957,50 @@ def test_a_mailbox_plan_forged_for_a_watcher_request_is_internal_before_prefligh
                                 select_root=lambda: box.root, preflight=rec.preflight, role="watcher")
     assert failure(outcome) == ("internal", "INTERNAL_ERROR")
     assert rec.calls == [] and not os.path.exists(box.root)
+
+
+# ---------------------------------------------------------------------------
+# W-127 · P8-P §B: the durable custody fence blocks every session, checked
+# under rank zero before PID publication and again at every checkpoint
+# ---------------------------------------------------------------------------
+
+def _fence(box, name=".custody-v1", data=b""):
+    fd = os.open(os.path.join(box.run, name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.write(fd, data)
+    os.close(fd)
+
+
+@pytest.mark.parametrize("name", [".custody-v1", ".custody-v1.tmp"])
+def test_p8_a_fence_refuses_before_publication_and_any_store(box, name):
+    _fence(box, name)
+    outcome, rec = probe(box)
+    assert failure(outcome) == ("invalid_state", "INVALID_STATE")
+    assert rec.opens == []
+    assert not os.path.lexists(box.meta)
+    assert sorted(os.listdir(box.run)) == sorted([name, "node.lock"])     # the fence is never removed
+    assert can_flock(box.lock) and claims_free(box)
+
+
+def test_p8_a_fence_is_checked_under_rank_zero_not_before(box):
+    seen = {}
+
+    def at_preflight(rec):
+        _fence(box)                                  # appears after the pre-lock walk, before the locks
+        seen["preflight"] = True
+
+    outcome, rec = probe(box, Rec({"preflight": at_preflight}))
+    assert seen == {"preflight": True}
+    assert failure(outcome) == ("invalid_state", "INVALID_STATE")
+    assert rec.opens == [] and not os.path.lexists(box.meta)
+
+
+def test_p8_a_fence_appearing_mid_session_is_refused_at_the_next_checkpoint(box):
+    outcome, rec = probe(box, Rec({"open:db": lambda r: _fence(box, ".custody-v1.tmp")}))
+    assert failure(outcome) == ("invalid_state", "INVALID_STATE")
+    assert rec.opens == ["ks", "db"]
+    assert os.path.lexists(os.path.join(box.run, ".custody-v1.tmp"))
+
+
+def test_p8_marker_free_roots_are_unchanged(box):
+    outcome, rec = probe(box)
+    assert outcome.failure is None and rec.opens == list(KINDS)

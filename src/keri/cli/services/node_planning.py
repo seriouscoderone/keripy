@@ -152,6 +152,36 @@ def _targets(a, kinds):
                  for kind, tail, leaf, suffix in _LAYOUT if kind in kinds)
 
 
+# W-127 · P8-P §B.1: custody also covers a controller's existing private
+# root (Keeper, Baser, Configer only). "client" is a custody target set,
+# never a node role: it stays out of _ROLE_KINDS and role_kinds.
+_CUSTODY_KINDS = dict(_ROLE_KINDS + (("client", ("ks", "db", "cf")),))
+
+
+def custody_targets(*, head_dir, name, base, alias, role):
+    """(targets, claims) for one offline custody request: the role's (kind,
+    path) targets in table order and one WRITE claim per target in ascending
+    identity-byte order. Portless: the same checks as NodeAddress for the
+    head and components, the closed custody role set (the three service
+    roles plus client). Pure: no I/O or effects."""
+    for field, value in (("head_dir", head_dir), ("name", name), ("base", base), ("alias", alias)):
+        if type(value) is not str:
+            raise TypeError(f"{field} must be a str")
+    if type(role) is not str:
+        raise TypeError("role must be a str")
+    _check_head(head_dir)
+    _check_component("name", name)
+    _check_component("base", base, empty_ok=True)
+    _check_component("alias", alias)
+    kinds = _CUSTODY_KINDS.get(role)
+    if kinds is None:
+        raise ValueError("role is not a custody role")
+    leaves = {"name": name, "alias": alias}
+    targets = tuple((kind, _join(head_dir, *tail, base, leaves[leaf] + suffix))
+                    for kind, tail, leaf, suffix in _LAYOUT if kind in kinds)
+    return targets, _claims(targets)
+
+
 def role_kinds(role):
     """The closed table's kinds for role. TypeError for a non-str role,
     ValueError for one outside the table."""

@@ -329,6 +329,7 @@ class _Node:
         view = insp.config_view()
         insp.close_probes()
         self.check(session, startup=True)
+        session.check_fence()                # W-127 · P8-P §B: again before writable access
         session.uncertain = True             # writable opens and the graph may change stores
         stores = insp.open_writable()
         self.check(session, startup=True)
@@ -408,6 +409,7 @@ class _Node:
         self.ready(session, graph)           # post-entry listeners before any recurrence
         self.tick(session, graph, doist)     # every component survives one recurrence
         ready = self.ready(session, graph)
+        session.check_fence()                # W-127 · P8-P §B: and before readiness
         origin = _now()                      # the duration starts at the first complete predicate
         if (ready.get("aid") != self.expected_aid or ready.get("generation") != session.generation
                 or ready.get("role") != self.role):
@@ -456,6 +458,7 @@ class _Node:
                 session.refuse(*_STATE)
             self.alive(session, graph, doist)
             self.check(session, startup=True)
+            session.check_fence()            # W-127: the detached child, before confirming readiness
             if self.duration_s is not None and _now() - origin >= self.duration_s:
                 session.refuse(*_DEADLINE)
             failed = False

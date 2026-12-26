@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -1181,3 +1182,64 @@ def test_verify_accepts_the_exact_witness_v1_shape_up_to_the_live_checks(monkeyp
     for bad in (dict(schema_version="2"), dict(ports={"http": 5631, "tcp": None})):
         with pytest.raises(node_control.ControlError):
             _starter("witness", address, "BAid").verify(_ready("witness", address, "BAid", **bad))
+
+
+# ---------------------------------------------------------------------------
+# W-127 · P8-P §B: a custody fence refuses start before any process exists,
+# and the parent's verification refuses a fence that appears after ready
+# ---------------------------------------------------------------------------
+
+def _fence_in(fx, name=".custody-v1"):
+    fd = os.open(os.path.join(run_dir(fx), name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+
+
+@pytest.mark.parametrize("name", [".custody-v1", ".custody-v1.tmp"])
+def test_p8_start_on_a_fenced_root_spawns_nothing_and_reads_no_passcode(sandbox, templates, monkeypatch,
+                                                                       detached, name):
+    fx = make(sandbox, templates)
+    _fence_in(fx, name)
+    before = list(node_daemon._DETACHED)
+    once = Once()
+    out = start(fx, sandbox, monkeypatch, passcode=once)
+    assert failure(out) == ("invalid_state", "INVALID_STATE")
+    assert node_daemon._DETACHED == before and once.calls == 0
+    assert entries(fx) == [name]                                  # nothing created, fence kept
+
+
+def test_p8_a_fence_seen_while_verifying_ready_is_never_committed(sandbox, templates, monkeypatch, detached):
+    fx = make(sandbox, templates)
+    real = node_daemon._Start.verify
+
+    def verify(self, ready):
+        _fence_in(fx)
+        return real(self, ready)
+    monkeypatch.setattr(node_daemon._Start, "verify", verify)
+    out = start(fx, sandbox, monkeypatch)
+    assert failure(out) == ("invalid_state", "INVALID_STATE") and out.value is None
+    assert ".custody-v1" in entries(fx)
+
+
+def test_p8_a_custody_init_root_refuses_start_until_provision_then_starts_and_stops(sandbox, monkeypatch,
+                                                                                    detached):
+    from tests.cli.services import test_node_custody as tc
+    R = tc.head(sandbox)
+    req = tc.request(R, role="witness", http=tc.free_port(), tcp=tc.free_port())
+    res = tc.execute(req)
+    assert tc.pair(res) is None, res.outcome
+    aid = res.outcome.value["aid"]
+    fx = SimpleNamespace(address=tc.address(R, req), aid=aid, head=R, http=req.http, tcp=req.tcp)
+    once = Once(tc.PASS)
+    out = start(fx, sandbox, monkeypatch, passcode=once)
+    assert failure(out) == ("invalid_state", "INVALID_STATE") and once.calls == 0
+    doc = dict(schema_version="1", operation="provision", role="witness", aid=aid)
+    prov = tc.execute(tc.request(R, "provision", expected_aid=aid, manifest=tc.canonical(doc)))
+    assert tc.pair(prov) is None, prov.outcome
+    out = start(fx, sandbox, monkeypatch, passcode=Once(tc.PASS))
+    assert failure(out) is None, out
+    gen = out.value["generation"]
+    assert out.value["aid"] == aid and status(fx).value["state"] == "ready"
+    res = stop(fx, gen)
+    assert failure(res) is None, res
+    assert child(out).wait(timeout=20) == 130
+    assert ".custody-v1" not in entries(fx)

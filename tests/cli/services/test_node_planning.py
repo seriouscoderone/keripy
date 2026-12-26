@@ -596,3 +596,50 @@ def test_n2_the_witness_and_mailbox_plans_are_unchanged():
     a = addr(head_dir="/srv/w", name="watch", base="east", alias="eye", tcp_port=None)
     assert [k for k, _ in np_.plan(a).targets] == ["ks", "db", "cf", "reg", "mbx"]
     assert [k for k, _ in np_.plan(a, role="mailbox").targets] == ["ks", "db", "cf", "mbx"]
+
+
+# ---------------------------------------------------------------------------
+# W-127 · P8-P §B.1: the custody-only target builder (portless, client too)
+# ---------------------------------------------------------------------------
+
+def custody(**over):
+    fields = dict(head_dir=ROOT, name="witness", base="", alias="east", role="witness")
+    fields.update(over)
+    return np_.custody_targets(**fields)
+
+
+@pytest.mark.parametrize("role", ["witness", "mailbox", "watcher"])
+def test_p8_custody_targets_equal_the_role_plan_targets_without_ports(role):
+    online = np_.plan(addr(tcp_port=None), role=role)
+    targets, claims = custody(role=role)
+    assert targets == online.targets
+    assert claims == online.claims
+
+
+def test_p8_client_custody_is_exactly_ks_db_cf_of_the_controller_root():
+    targets, claims = custody(role="client", name="ctl", alias="me", base="b")
+    assert targets == (("ks", ROOT + "/keri/ks/b/ctl"), ("db", ROOT + "/keri/db/b/ctl"),
+                       ("cf", ROOT + "/keri/cf/b/ctl.json"))
+    assert [c.kind for c in sorted(claims, key=lambda c: c.kind)] == ["cf", "db", "ks"]
+    assert all(c.mode is AccessMode.WRITE for c in claims)
+    assert [c.identity for c in claims] == sorted((c.identity for c in claims), key=lambda i: i.encode("ascii"))
+
+
+def test_p8_client_never_joins_the_online_role_table():
+    with pytest.raises(ValueError):
+        np_.role_kinds("client")
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=None), role="client")
+
+
+@pytest.mark.parametrize("over, exc", [
+    (dict(role="backer"), ValueError), (dict(role=None), TypeError),
+    (dict(head_dir="rel"), ValueError), (dict(head_dir=b"/x"), TypeError),
+    (dict(name="a/b"), ValueError), (dict(alias=""), ValueError),
+    (dict(base="../x"), ValueError), (dict(name=1), TypeError),
+])
+def test_p8_custody_targets_reject_bad_inputs_with_fixed_messages(over, exc):
+    with pytest.raises(exc) as info:
+        custody(**over)
+    assert SENTINEL not in str(info.value)
+    assert not any(v in str(info.value) for v in over.values() if isinstance(v, str) and len(v) > 3)

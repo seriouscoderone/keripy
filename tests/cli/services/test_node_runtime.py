@@ -867,3 +867,51 @@ def test_a_watcher_address_with_tcp_is_invalid_before_any_effect():
     assert out.observation.local == "unchanged" and out.observation.network == "not-started"
     assert nr.compatible(tcp, "watcher") is False and nr.compatible(http, "watcher") is True
 
+
+# ---------------------------------------------------------------------------
+# W-127 · P8-P §B: the custody fence is checked explicitly before writable
+# access and before readiness; the fence itself is never removed
+# ---------------------------------------------------------------------------
+
+def _fence_at(fx, name=".custody-v1"):
+    fd = os.open(os.path.join(fx.head, "run", name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+
+
+def test_p8_a_fenced_root_never_opens_a_store_or_consumes_the_passcode(sandbox, templates, monkeypatch):
+    fx = make(sandbox, templates)
+    _fence_at(fx)
+    spies = Spies(monkeypatch)
+    res = run(fx)
+    assert failure(res) == STATE and spies.reopens == [] and res.uses["passcode"] == 0
+    assert sorted(os.listdir(os.path.join(fx.head, "run"))) == [".custody-v1", "node.lock"]
+
+
+def test_p8_a_fence_after_the_probes_close_refuses_before_writable_access(sandbox, templates, monkeypatch):
+    from keri.cli.services import node_admission as na
+    fx = make(sandbox, templates)
+    real_close, writable = na._Inspection.close_probes, []
+
+    def close_probes(insp):
+        real_close(insp)
+        _fence_at(fx, ".custody-v1.tmp")
+    monkeypatch.setattr(na._Inspection, "close_probes", close_probes)
+    monkeypatch.setattr(nr._Node, "check", lambda node, session, *, startup: None)   # only the explicit hook
+    real_open = na._Inspection.open_writable
+    monkeypatch.setattr(na._Inspection, "open_writable", lambda insp: writable.append(1) or real_open(insp))
+    res = run(fx)
+    assert failure(res) == STATE and writable == [] and res.uses["passcode"] == 0 and res.published == []
+
+
+def test_p8_a_fence_before_readiness_refuses_and_never_publishes(sandbox, templates, monkeypatch):
+    fx = make(sandbox, templates)
+    real_ready = nr._Node.ready
+
+    def ready(node, session, graph):
+        if not os.path.lexists(os.path.join(fx.head, "run", ".custody-v1")):
+            _fence_at(fx)
+        return real_ready(node, session, graph)
+    monkeypatch.setattr(nr._Node, "ready", ready)
+    monkeypatch.setattr(nr._Node, "check", lambda node, session, *, startup: None)   # only the explicit hook
+    res = run(fx)
+    assert failure(res) == STATE and res.published == []

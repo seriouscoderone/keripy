@@ -390,6 +390,31 @@ def _distinct(snap):
     return True                                  # the role's targets are distinct paths, hence distinct objects
 
 
+# W-127 · P8-P §B: named databases whose presence, even empty, excludes every
+# service role here: the hosted bulk publication policy and a controller's
+# watcher-client reservation. A witness Mailboxer carrying mailbox replay
+# state belongs to a mailbox installation.
+_FOREIGN = (b"bulkpolicy.", b"w1client.")
+_REPLAY = (b"m1seen.",)
+
+
+def _reserved(store, names):
+    """True when any named database exists in store's readonly environment,
+    or when presence cannot be decided (fail closed). Read transaction,
+    create=False, never another role's store."""
+    try:
+        with store.env.begin() as txn:
+            for name in names:
+                try:
+                    store.env.open_db(name, txn=txn, create=False)
+                except lmdb.NotFoundError:
+                    continue
+                return True
+    except lmdb.Error:
+        return True
+    return False
+
+
 # ---------------------------------------------------------------- closers
 
 
@@ -509,6 +534,12 @@ class _Inspection:
         if not self._profile(ks, db, expected_aid, alias):
             self._stop(_STATE)
 
+    def probe_stores(self):
+        """W-127: the admitted read-only probes, {kind: store}, while every
+        store is still readonly. The stores stay owned by this inspection."""
+        self._continuous()
+        return {kind: probe[0] for kind, probe in self._probes.items()}
+
     def check_binding(self, role, expected_aid):
         """While every store is still readonly and under both locks (W-97
         P7-M1 S.3-4, W-118 P7-W1 N.3): a witness or mailbox Baser must carry
@@ -524,6 +555,9 @@ class _Inspection:
         and expected AID. Refuses invalid_state otherwise. Returns None."""
         self._continuous()
         db = self._probes["db"][0]
+        if _reserved(db, _FOREIGN) or (role == "witness" and "mbx" in self._probes
+                                       and _reserved(self._probes["mbx"][0], _REPLAY)):
+            self._stop(_STATE)       # W-127 · P8-P §B: foreign service or client use, unmatched replay
         ok = False
         try:
             if role in ("witness", "mailbox"):
@@ -765,6 +799,40 @@ def preflight(plan, *, register, refuse):
     if not callable(register) or not callable(refuse):
         raise TypeError("register and refuse must be callable")
     head, base, leaves, targets, rels, kinds = _check_plan(plan)
+    return _inspect(head, base, leaves, targets, rels, kinds, register, refuse,
+                    port=plan.address.http_port, role=plan.role)
+
+
+def custody_preflight(*, head, name, base, alias, role, targets, register, refuse, port=None):
+    """W-127 · P8-P §B.4: the same survey and inspection as preflight for an
+    offline custody request, whose targets come from the custody-only
+    builder (portless; client included, never a node role). The targets
+    must equal the recomputed custody targets and every store target the
+    library exact path. Returns the inspection; refuses like preflight."""
+    from .node_planning import custody_targets
+    if not callable(register) or not callable(refuse):
+        raise TypeError("register and refuse must be callable")
+    expected, _claims = custody_targets(head_dir=head, name=name, base=base, alias=alias, role=role)
+    if targets != expected:
+        raise ValueError("custody targets differ from the recomputed targets")
+    kinds = tuple(kind for kind, _ in targets)
+    paths = dict(targets)
+    leaves = {"name": name, "alias": alias}
+    for kind, (klas, leaf, _, _) in _STORES.items():
+        if kind in kinds and paths[kind] != klas.exactPath(head, base, leaves[leaf]):
+            raise ValueError("custody target differs from the library exact path")
+    if paths["cf"] != os.path.join(head, Configer.TailDirPath, base, name + ".json"):
+        raise ValueError("custody CF target differs from the literal CF path")
+    rels = {}
+    for kind, path in targets:
+        parts = path[len(head) + 1:].split("/")
+        if not path.startswith(head + "/") or any(p in ("", ".", "..") for p in parts):
+            raise ValueError("custody target is not below the head")
+        rels[kind] = tuple(parts)
+    return _inspect(head, base, leaves, targets, rels, kinds, register, refuse, port=port, role=role)
+
+
+def _inspect(head, base, leaves, targets, rels, kinds, register, refuse, *, port, role):
     survey = _Survey(head, rels, kinds)
     refusal = None
     try:
@@ -778,4 +846,4 @@ def preflight(plan, *, register, refuse):
         refuse(*refusal)
         raise _CallbackContract("refuse returned")
     return _Inspection(head, base, leaves, targets, kinds, survey, snap, register, refuse,
-                       port=plan.address.http_port, role=plan.role)
+                       port=port, role=role)

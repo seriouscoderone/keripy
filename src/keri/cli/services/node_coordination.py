@@ -394,6 +394,7 @@ class _Run:
         self.check()
         self.lock()
         self.pin_root()
+        self.check_fence()            # under rank zero, before PID publication (P8-P §B)
         self.checkpoint()
         self.check()
         self.publish("starting")
@@ -553,13 +554,25 @@ class _Run:
 
     # -- checkpoints ----------------------------------------------------------
 
+    def check_fence(self):
+        """W-127 · P8-P §B: any presence of R/run/.custody-v1 or its staging
+        name, whatever its kind or content, refuses invalid_state. Only ever
+        read under the held node lock through the retained run descriptor;
+        never removed, repaired or retried."""
+        from .node_custody import fenced          # lazy: node_custody builds on this module
+        if fenced(self.run_fd):
+            raise _Stop(_CHANGED)
+
     def checkpoint(self):
         """Under all locks: retained descriptors, fresh walks, root selection,
-        lock identities and our record, then the inspection's own recheck."""
+        lock identities and our record, the custody fence, then the
+        inspection's own recheck."""
         try:
             self.verify_retained()
         except OSError as ex:
             raise _Stop(_CHANGED if ex.errno in (errno.ENOENT,) + _NOT_DIR else _INTERNAL) from None
+        if self.node_locked:
+            self.check_fence()
         if self.select_root() != self.root:
             raise _Stop(_CHANGED)
         if self.inspection.recheck() is not None:
