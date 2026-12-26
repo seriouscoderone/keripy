@@ -219,7 +219,7 @@ def inputs(tmp_path):
     made.close()
 
 
-def argv_for(path, head, *, fd, role=None, **over):
+def argv_for(path, head, *, fd, role=None, capture=10, **over):
     values = {"head_dir": str(head), "name": NAME, "base": "", "alias": ALIAS}
     if path == nco.INIT_PATH:
         role = role or "witness"
@@ -230,6 +230,8 @@ def argv_for(path, head, *, fd, role=None, **over):
         values.update(role=role or "witness", expected_aid=AID, manifest_fd=str(fd))
     else:
         values.update(expected_aid=AID, manifest_fd=str(fd))
+    if path == nco.REGISTRAR_REVISE_PATH or (path == nco.PROVISION_PATH and role == "registrar"):
+        values.update(capture_fd=str(capture))       # W-133: a registrar's provision and revise take D
     values.update(over)
     argv = list(path)
     for name, value in values.items():
@@ -883,9 +885,12 @@ def _drifted(monkeypatch, path, change):
     (lambda s: s["input_schema"]["required"].remove("manifest_fd"), "CATALOG_INVALID"),
     (lambda s: s.update(effects=["read", "local-write"], mutability="local-write"), "CATALOG_INVALID"),
     (lambda s: s.update(exit_codes=[0, 1, 2]), "CATALOG_INVALID"),
-    (lambda s: s["result_schema"]["anyOf"].reverse(), "INTERNAL_ERROR"),
-    (lambda s: s.update(result_schema=s["result_schema"]["anyOf"][3]), "INTERNAL_ERROR"),
-    (lambda s: s["result_schema"]["anyOf"][3]["properties"]["state"].update(const="applied"), "INTERNAL_ERROR")])
+    (lambda s: s["result_schema"]["anyOf"].reverse(), "INTERNAL_ERROR"),               # bulk before P8-P
+    (lambda s: s["result_schema"]["anyOf"][0]["anyOf"].reverse(), "INTERNAL_ERROR"),
+    (lambda s: s.update(result_schema=s["result_schema"]["anyOf"][0]), "INTERNAL_ERROR"),  # P8-P alone (W-128)
+    (lambda s: s["result_schema"]["anyOf"].pop(), "INTERNAL_ERROR"),
+    (lambda s: s["result_schema"]["anyOf"][0]["anyOf"][3]["properties"]["state"].update(const="applied"),
+     "INTERNAL_ERROR")])
 def test_a_substituted_descriptor_fails_closed_before_any_input(capsys, fake, inputs, monkeypatch, change, code_):
     argv, _ = setup_case(inputs, nco.PROVISION_PATH, "witness")
     passcode_fd = int(argv[argv.index("--passcode-fd") + 1])
@@ -932,9 +937,11 @@ before = set(sys.modules)
 sys.meta_path.insert(0, Blocker())
 results = []
 argvs = [["capabilities", "--output", "json"], ["schema", "node", "--output", "json"],
-         ["schema", "node", "client", "--output", "json"], ["schema", "node", "mailbox", "--output", "json"]]
+         ["schema", "node", "client", "--output", "json"], ["schema", "node", "mailbox", "--output", "json"],
+         ["schema", "node", "registrar", "--output", "json"], ["schema", "node", "observer", "--output", "json"]]
 for leaf in (["node", "init"], ["node", "provision"], ["node", "client", "provision"],
-             ["node", "mailbox", "revise"], ["node", "mailbox", "deny"]):
+             ["node", "mailbox", "revise"], ["node", "mailbox", "deny"], ["node", "registrar", "revise"],
+             ["node", "observer", "revise"]):
     argvs += [leaf + ["--describe", "--output", "json"], leaf + ["--help"], ["schema"] + leaf + ["--output", "json"]]
 out = sys.stdout
 for argv in argvs:
@@ -1031,7 +1038,7 @@ S1_EXTRAS = [
     (["--new-file", "/" + SECRET_TOKEN], {}), (["--passcode-file", "/" + SECRET_TOKEN], {}),
     (["--name", SECRET_TOKEN], {}), (["--bogus", SECRET_TOKEN], {}), ([SECRET_TOKEN], {}),
     (["--yes=" + SECRET_TOKEN], {}), (["--preview"], {}), (["--profile", SECRET_TOKEN], {}),
-    (["--startup-timeout", "5"], {}), (["--expected-aid", AID], {}),
+    (["--startup-timeout", "5"], {}), (["--expected-aid", AID], {}), (["--role", "observer"], {}),
     ([], {"KLI_TIMEOUT": "5"}), ([], {"KLI_NODE": "/srv/" + SECRET_TOKEN}), ([], {"KLI_HEAD_DIR": "/srv/x"}),
     ([], {"KLI_KEYSTORE_PASSCODE": SECRET_TOKEN}), ([], {"KLI_SALT": SECRET_TOKEN}), ([], {"KLI_SEED": ""}),
     ([], {"KLI_KEYSTORE_NEW_PASSCODE": SECRET_TOKEN}),
@@ -1040,9 +1047,17 @@ S1_SYNTAX = [
     (nco.INIT_PATH, {"http": "0"}), (nco.INIT_PATH, {"tcp": "5631"}), (nco.INIT_PATH, {"no_tcp": True}),
     (nco.INIT_PATH, {"role": "mailbox", "tcp": "5632", "no_tcp": None}), (nco.INIT_PATH, {"role": "client"}),
     (nco.INIT_PATH, {"tcp": None, "no_tcp": None}), (nco.INIT_PATH, {"enrollment_fd": "2"}),
-    (nco.INIT_PATH, {"enrollment_fd": "009"}), (nco.PROVISION_PATH, {"role": "observer"}),
+    (nco.INIT_PATH, {"enrollment_fd": "009"}), (nco.PROVISION_PATH, {"role": "client"}),
     (nco.PROVISION_PATH, {"expected_aid": SECRET_TOKEN}), (nco.CLIENT_PROVISION_PATH, {"head_dir": "rel/" + SECRET_TOKEN}),
     (nco.MAILBOX_REVISE_PATH, {"head_dir": "/srv/../" + SECRET_TOKEN}), (nco.MAILBOX_DENY_PATH, {"alias": None}),
+    # W-133 (P8-CHO section B): --capture-fd exactly on a registrar's provision and revise; no TCP for bulk roles
+    (nco.PROVISION_PATH, {"role": "registrar", "capture_fd": None}),
+    (nco.PROVISION_PATH, {"role": "observer", "capture_fd": "10"}),
+    (nco.PROVISION_PATH, {"capture_fd": "10"}), (nco.REGISTRAR_REVISE_PATH, {"capture_fd": None}),
+    (nco.REGISTRAR_REVISE_PATH, {"capture_fd": "2"}), (nco.REGISTRAR_REVISE_PATH, {"capture_fd": "010"}),
+    (nco.OBSERVER_REVISE_PATH, {"capture_fd": "10"}),
+    (nco.INIT_PATH, {"role": "registrar", "tcp": "5632", "no_tcp": None}),
+    (nco.INIT_PATH, {"role": "observer", "capture_fd": "10"}),
 ]
 
 

@@ -1,0 +1,363 @@
+{
+  "contract_version": "1",
+  "command": "kli node registrar revise",
+  "path": [
+    "node",
+    "registrar",
+    "revise"
+  ],
+  "status": "upgraded",
+  "summary": "Replace a stopped registrar's observer peers, policy epoch and pinned checkpoint with the full set in the read-only private 0600 --manifest-fd at the expected prior epoch, importing the captured publication through the new pin from the read-only private 0700 directory --capture-fd, after comparing the independent --expected-aid (state revised). Offline writes: imported KEL and TEL rows, the new bulk policy, bindings and replay floor and a transient custody marker; imported events are irreversible. Effects happen only after every check passes. Before that, a refused request (usage 2, missing consent or passcode source 8, unsafe input 4) reads no input and changes nothing. Afterwards, any uncertain write is reported as possible local effects, never as success. Network: never started; no listener, OOBI resolution, HTTP, DNS, daemon or background process. --yes and exactly one --passcode-file or --passcode-fd are required; --dry-run, --confirm-token, --once, --timeout, --lock-timeout, profiles, the node selection, timeout and secret environment variables and literal secret options are refused (usage 2). One 120 second bound; SIGINT or SIGTERM stops it between steps (130), never inside a commit. JSON is final-only; human output names only the operation, role, AID and state.",
+  "mutability": "kel-irreversible",
+  "effects": [
+    "read",
+    "local-write",
+    "kel-irreversible",
+    "tel-irreversible"
+  ],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "head_dir",
+      "name",
+      "base",
+      "alias",
+      "expected_aid",
+      "manifest_fd",
+      "capture_fd"
+    ],
+    "properties": {
+      "head_dir": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 4096,
+        "pattern": "^/[^\\u0000-\\u001f\\u007f]+(?![\\s\\S])"
+      },
+      "name": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+      },
+      "base": {
+        "type": "string",
+        "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?(?![\\s\\S])"
+      },
+      "alias": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+      },
+      "expected_aid": {
+        "type": "string",
+        "minLength": 44,
+        "maxLength": 44,
+        "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"
+      },
+      "manifest_fd": {
+        "type": "integer",
+        "minimum": 3,
+        "maximum": 2147483647
+      },
+      "capture_fd": {
+        "type": "integer",
+        "minimum": 3,
+        "maximum": 2147483647
+      },
+      "yes": {
+        "type": "boolean"
+      }
+    }
+  },
+  "parameters": [
+    {
+      "name": "head_dir",
+      "flags": [
+        "--head-dir"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "name",
+      "flags": [
+        "--name"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "base",
+      "flags": [
+        "--base"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "alias",
+      "flags": [
+        "--alias"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "expected_aid",
+      "flags": [
+        "--expected-aid"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "manifest_fd",
+      "flags": [
+        "--manifest-fd"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "capture_fd",
+      "flags": [
+        "--capture-fd"
+      ],
+      "arity": "1",
+      "secret": false,
+      "env": []
+    },
+    {
+      "name": "yes",
+      "flags": [
+        "--yes"
+      ],
+      "arity": "0",
+      "secret": false,
+      "env": []
+    }
+  ],
+  "result_schema": {
+    "$id": "urn:keri:kli:node-bulk-result:1",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "init"
+          },
+          "role": {
+            "const": "registrar"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "pending"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "init"
+          },
+          "role": {
+            "const": "observer"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "pending"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "provision"
+          },
+          "role": {
+            "const": "registrar"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "provisioned"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "provision"
+          },
+          "role": {
+            "const": "observer"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "provisioned"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "registrar-revise"
+          },
+          "role": {
+            "const": "registrar"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "revised"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "aid": {
+            "maxLength": 44,
+            "minLength": 44,
+            "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "operation": {
+            "const": "observer-revise"
+          },
+          "role": {
+            "const": "observer"
+          },
+          "schema_version": {
+            "const": "1"
+          },
+          "state": {
+            "const": "revised"
+          }
+        },
+        "required": [
+          "aid",
+          "operation",
+          "role",
+          "schema_version",
+          "state"
+        ],
+        "type": "object"
+      }
+    ]
+  },
+  "item_schema": null,
+  "formats": [
+    "human",
+    "json"
+  ],
+  "features": [
+    "--yes"
+  ],
+  "exit_codes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    130
+  ],
+  "protocol_versions": {
+    "reads": [
+      "2.0"
+    ],
+    "emits": []
+  }
+}

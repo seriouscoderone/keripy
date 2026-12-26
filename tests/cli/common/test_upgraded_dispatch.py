@@ -606,14 +606,16 @@ def test_i_installed_scratch_leaf_runs_cold_with_the_same_routing(scratch, tmp_p
 # ---------------------------------------------------------------------------
 # W-128 (P8-P section F): the five offline custody paths have their own
 # predicate and branch, tested before the online node branch, and their
-# argparse failures print nothing (no usage text, no echoed value).
+# argparse failures print nothing (no usage text, no echoed value). W-133
+# (P8-CHO section B) adds the registrar and observer revise paths.
 # ---------------------------------------------------------------------------
 
 CUSTODY = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
-           ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+           ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+           ("node", "registrar", "revise"), ("node", "observer", "revise"))
 
 
-def test_custody_predicate_names_exactly_the_five_offline_paths():
+def test_custody_predicate_names_exactly_the_seven_offline_paths():
     from keri.cli.common import catalog, dispatching
     assert tuple(catalog.NODE_CUSTODY_PATHS) == CUSTODY
     assert dispatching.NODE_CUSTODY_PATHS == frozenset(CUSTODY)
@@ -623,12 +625,15 @@ def test_custody_predicate_names_exactly_the_five_offline_paths():
     for path in catalog.NODE_SERVICE_PATHS:
         assert not dispatching.is_node_custody(path)
     for path in [("node",), ("node", "client"), ("node", "mailbox"), ("node", "client", "provision", "x"),
+                 ("node", "registrar"), ("node", "observer"), ("node", "registrar", "provision"),
+                 ("node", "observer", "deny"),
                  ("node", "mailbox", "clear"), ("init",), ("provision",), ("vc", "issue")]:
         assert not dispatching.is_node_custody(path)
     assert [dispatching.module_name(p) for p in CUSTODY] == [
         "keri.cli.commands.node.init", "keri.cli.commands.node.provision",
         "keri.cli.commands.node.client.provision", "keri.cli.commands.node.mailbox.revise",
-        "keri.cli.commands.node.mailbox.deny"]
+        "keri.cli.commands.node.mailbox.deny", "keri.cli.commands.node.registrar.revise",
+        "keri.cli.commands.node.observer.revise"]
 
 
 @pytest.mark.parametrize("path", CUSTODY)

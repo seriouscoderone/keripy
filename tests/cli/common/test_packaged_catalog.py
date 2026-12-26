@@ -48,12 +48,19 @@ FROZEN_SCHEMA_SHA256 = {
     # never public catalog URNs.
     "node-custody-manifest-v1.schema.json": "caca043497e4f5b7b3fbc3118a10cdbb0e6f3283877794c96b08edbcb5457c22",
     "node-custody-result-v1.schema.json": "1654e062de664c65f68a2c041944218e48af4ec4a0988e3776452c13a96ed02e",
+    # W-133 (P8-CHO section B at keripy-wt-arch 8b64819a): the separate frozen
+    # private hosted bulk manifest and result documents (the result embedded
+    # whole after the P8-P one on init and provision, alone on the two bulk
+    # revise leaves), never public catalog URNs.
+    "node-bulk-manifest-v1.schema.json": "3760ba06b76571b2f9162972e861b65f9c798fedaeba005884269b9afbd2ea3d",
+    "node-bulk-result-v1.schema.json": "3af5ecee2a1f8de1f41673ff0ca6f9e4b4f58a0bfc861550598f469f403fb88b",
 }
 FROZEN_V2_BYTES = {"node-profile-v2.schema.json": 1322, "node-ready-v2.schema.json": 1564,
                    "node-run-result-v2.schema.json": 785}
 FROZEN_V3_BYTES = {"node-profile-v3.schema.json": 1322, "node-ready-v3.schema.json": 1564,
                    "node-run-result-v3.schema.json": 785}
-FROZEN_CUSTODY_BYTES = {"node-custody-manifest-v1.schema.json": 5935, "node-custody-result-v1.schema.json": 3078}
+FROZEN_CUSTODY_BYTES = {"node-custody-manifest-v1.schema.json": 5935, "node-custody-result-v1.schema.json": 3078,
+                        "node-bulk-manifest-v1.schema.json": 12578, "node-bulk-result-v1.schema.json": 2163}
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +141,11 @@ DECOYS = {
     # W-128: the next unshipped version of each custody document.
     "keri/cli/common/schemas/node-custody-manifest-v2.schema.json": b'{"exclude":true}\n',
     "keri/cli/common/schemas/node-custody-result-v2.schema.json": b'{"exclude":true}\n',
+    # W-133: the next unshipped version of each bulk document, and stray files beside the bulk leaves.
+    "keri/cli/common/schemas/node-bulk-manifest-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/common/schemas/node-bulk-result-v2.schema.json": b'{"exclude":true}\n',
+    "keri/cli/commands/node/registrar/w133-unrelated.json": b'{"exclude":true}\n',
+    "keri/cli/commands/node/observer/w133-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/node/mailbox/w128-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/commands/node/w87-unrelated.json": b'{"exclude":true}\n',
     "keri/cli/common/w7-unrelated.json": b'{"exclude":true}\n',
@@ -543,7 +555,10 @@ NODE_PACKAGE = ("__init__.py", "run.py", "run.spec.json", "start.py", "start.spe
                 "init.py", "init.spec.json", "provision.py", "provision.spec.json",
                 "client/__init__.py", "client/provision.py", "client/provision.spec.json",
                 "mailbox/__init__.py", "mailbox/revise.py", "mailbox/revise.spec.json",
-                "mailbox/deny.py", "mailbox/deny.spec.json")
+                "mailbox/deny.py", "mailbox/deny.spec.json",
+                # W-133 (P8-CHO section B): the registrar and observer revise leaves and their subpackages.
+                "registrar/__init__.py", "registrar/revise.py", "registrar/revise.spec.json",
+                "observer/__init__.py", "observer/revise.py", "observer/revise.spec.json")
 
 _NODE_D_CHILD = ("import importlib, json, sys\n"
                  "from keri.cli.common import catalog, node_options\n"
@@ -614,10 +629,10 @@ def _node_package_members(kind, path):
 
 
 @pytest.mark.parametrize("artifact", ["wheel", "sdist", "rebuilt"])
-def test_b_artifact_node_package_is_exactly_the_nine_leaves(installs, artifact):
+def test_b_artifact_node_package_is_exactly_the_eleven_leaves(installs, artifact):
     """The exact-source wheel, sdist and rebuilt wheel carry the node package's
-    four online and five offline custody leaf modules and descriptors, and the
-    two custody subpackage initializers, byte-identical, and nothing else."""
+    four online and seven offline custody leaf modules and descriptors, and the
+    four custody subpackage initializers, byte-identical, and nothing else."""
     members = _node_package_members(artifact, installs["paths"][artifact])
     assert sorted(members) == sorted(NODE_PACKAGE), (artifact, sorted(members))
     for name, digest in members.items():
@@ -633,7 +648,8 @@ def test_b_artifact_node_package_is_exactly_the_nine_leaves(installs, artifact):
 # ---------------------------------------------------------------------------
 
 CUSTODY_LEAVES = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
-                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+                  ("node", "registrar", "revise"), ("node", "observer", "revise"))      # W-133
 
 _CUSTODY_CHILD = ("import importlib, json, sys\n"
                   "from importlib import resources\n"
@@ -644,11 +660,13 @@ _CUSTODY_CHILD = ("import importlib, json, sys\n"
                   "    schemas = nco.load_schemas(spec)\n"
                   "    key = ' '.join(path)\n"
                   "    specs[key] = spec\n"
-                  "    branches[key] = [len(schemas.manifest_branches), len(schemas.result_branches)]\n"
+                  "    branches[key] = [len(schemas.manifest_branches), len(schemas.result_branches),\n"
+                  "                     len(schemas.bulk_manifest_branches), len(schemas.bulk_result_branches)]\n"
                   "    modules[key] = importlib.import_module(catalog.__name__.rsplit('.', 2)[0] + '.commands.'\n"
                   "                                           + '.'.join(path)).__file__\n"
                   "files = {n: str(resources.files('keri.cli.common.schemas').joinpath(n))\n"
-                  "         for n in ('node-custody-manifest-v1.schema.json', 'node-custody-result-v1.schema.json')}\n"
+                  "         for n in ('node-custody-manifest-v1.schema.json', 'node-custody-result-v1.schema.json',\n"
+                  "                   'node-bulk-manifest-v1.schema.json', 'node-bulk-result-v1.schema.json')}\n"
                   "heavy = sorted(m for m in sys.modules if m.startswith(('keri.cli.services.node', 'keri.app',\n"
                   "               'keri.db', 'hio.base', 'lmdb')))\n"
                   "print(json.dumps({'specs': specs, 'branches': branches, 'modules': modules, 'files': files,\n"
@@ -668,7 +686,7 @@ def test_i_installed_wheel_carries_the_custody_leaves_and_verified_private_docum
     assert out["heavy"] == [] and out["urns"] == sorted(cat.SCHEMA_URNS)
     for path in CUSTODY_LEAVES:
         key = " ".join(path)
-        assert out["specs"][key] == cat.describe(path) and out["branches"][key] == [6, 9]
+        assert out["specs"][key] == cat.describe(path) and out["branches"][key] == [6, 9, 4, 6]
         described, _ = _cold_kli(venv, list(path) + ["--describe", "--output", "json"], cwd)
         assert described["data"] == cat.describe(path)
     for path in [*out["modules"].values(), *out["files"].values()]:
@@ -677,8 +695,15 @@ def test_i_installed_wheel_carries_the_custody_leaves_and_verified_private_docum
     for name, path in out["files"].items():
         assert _sha(pathlib.Path(path).read_bytes()) == FROZEN_SCHEMA_SHA256[name], name
     result = json.loads(pathlib.Path(out["files"]["node-custody-result-v1.schema.json"]).read_bytes())
-    assert all(spec["result_schema"] == result for spec in out["specs"].values())
-    for group in (("node",), ("node", "client"), ("node", "mailbox")):
+    bulk = json.loads(pathlib.Path(out["files"]["node-bulk-result-v1.schema.json"]).read_bytes())
+    for key, spec in out["specs"].items():           # W-133: each leaf pins the installed documents themselves
+        if key in ("node init", "node provision"):
+            assert spec["result_schema"] == {"anyOf": [result, bulk]}, key
+        elif key in ("node registrar revise", "node observer revise"):
+            assert spec["result_schema"] == bulk, key
+        else:
+            assert spec["result_schema"] == result, key
+    for group in (("node",), ("node", "client"), ("node", "mailbox"), ("node", "registrar"), ("node", "observer")):
         listed, _ = _cold_kli(venv, ["schema", *group, "--output", "json"], cwd)
         assert listed["data"] == cat.schema_data(group)
 
@@ -690,7 +715,12 @@ def test_b_artifact_carries_the_custody_descriptors_and_both_custody_documents(a
                 "keri/cli/commands/node/client/provision.spec.json",
                 "keri/cli/commands/node/mailbox/revise.spec.json", "keri/cli/commands/node/mailbox/deny.spec.json",
                 "keri/cli/common/schemas/node-custody-manifest-v1.schema.json",
-                "keri/cli/common/schemas/node-custody-result-v1.schema.json"):
+                "keri/cli/common/schemas/node-custody-result-v1.schema.json",
+                "keri/cli/commands/node/registrar/revise.spec.json",
+                "keri/cli/commands/node/observer/revise.spec.json",
+                "keri/cli/common/schemas/node-bulk-manifest-v1.schema.json",
+                "keri/cli/common/schemas/node-bulk-result-v1.schema.json"):
         assert got.get(rel) == _sha(SRC / rel), (artifact, rel)
-    for name in ("node-custody-manifest-v1.schema.json", "node-custody-result-v1.schema.json"):
+    for name in ("node-custody-manifest-v1.schema.json", "node-custody-result-v1.schema.json",
+                 "node-bulk-manifest-v1.schema.json", "node-bulk-result-v1.schema.json"):
         assert got["keri/cli/common/schemas/" + name] == FROZEN_SCHEMA_SHA256[name]

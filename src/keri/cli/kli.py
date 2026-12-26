@@ -973,10 +973,11 @@ def _dispatch_node(renderer, prepared, flags):
 
 
 def _dispatch_custody(renderer, prepared, flags):
-    """W-128 / P8-P sections A and E: the offline custody branch, after
+    """W-128 / P8-P sections A and E (and W-133 / P8-CHO section B for the
+    registrar and observer roles): the offline custody branch, after
     metadata admission and before the online node branch. Every input-free
     decision comes first (S1 refusals and syntax, usage 2, even with --yes;
-    then consent and the passcode source, exit 8). Then both frozen private
+    then consent and the passcode source, exit 8). Then the frozen private
     schemas and the descriptor's result schema are verified, before any
     input. The one 120 s budget starts from main's own monotonic start, and
     the flag-only SIGINT/SIGTERM observers span adapter loading, input,

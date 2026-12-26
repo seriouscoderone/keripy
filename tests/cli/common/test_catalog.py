@@ -89,11 +89,12 @@ def test_d_installed_catalog_is_the_97_baseline_leaves_plus_installed_sidecars()
     assert len(seed_paths) == 97
     assert {("capabilities",), ("schema",)} <= set(sidecar) and len(sidecar) == len(set(sidecar))
     # W-87/Q3 (#4104), W-91 (#4222): discovery plus the four ADR-011 node leaves (C run; D start, status,
-    # stop) and, W-128 (P8-P section A), the five offline custody leaves are the only upgraded leaves
-    # outside the seed.
+    # stop) and, W-128 (P8-P section A), the five offline custody leaves, with W-133 (P8-CHO section B)
+    # the registrar and observer revise leaves, are the only upgraded leaves outside the seed.
     node = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop"),
             ("node", "init"), ("node", "provision"), ("node", "client", "provision"),
-            ("node", "mailbox", "revise"), ("node", "mailbox", "deny")}
+            ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+            ("node", "registrar", "revise"), ("node", "observer", "revise")}
     assert node <= set(sidecar) and not node & seed_paths
     assert set(sidecar) - seed_paths <= {("capabilities",), ("schema",)} | node
     paths = [tuple(d["path"]) for d in descriptors]

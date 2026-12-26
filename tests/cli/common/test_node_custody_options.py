@@ -11,6 +11,12 @@ digest is mutated. F1 at this layer covers strict manifest JSON, the closed
 input checks, descriptor drift, the enrollment export capability, the
 terminal record and redacted reprs. Entry-point, descriptor and subprocess
 vectors are in tests/cli/commands/test_node_custody.py.
+
+W-133 (P8-CHO at keripy-wt-arch 8b64819a, section B) keeps every P8-P vector
+here and adds only what the shared layer changed: init and provision pin the
+ordered anyOf of both whole result documents, provision declares the TEL
+effect, and init now accepts the registrar and observer roles. The bulk
+documents and branches are in tests/cli/commands/test_node_bulk_custody.py.
 """
 import base64
 import copy
@@ -295,7 +301,7 @@ def test_f0_swapped_branches_fail_closed_even_when_the_descriptor_agrees(monkeyp
         return doc
 
     monkeypatch.setattr(nco, "schema_document", swapped)
-    spec = {**_spec(nco.INIT_PATH), "result_schema": swapped("result")}
+    spec = {**_spec(nco.INIT_PATH), "result_schema": nco.result_document(nco.INIT_PATH)}    # it agrees
     with pytest.raises(KliError) as info:
         nco.load_schemas(spec)
     assert info.value.code == "INTERNAL_ERROR"
@@ -303,8 +309,15 @@ def test_f0_swapped_branches_fail_closed_even_when_the_descriptor_agrees(monkeyp
 
 def test_f0_the_descriptor_result_schema_must_be_the_whole_document():
     result_doc = nco.schema_document("result")
+    deny = nco.MAILBOX_DENY_PATH
+    assert nco.load_schemas({**_spec(deny), "result_schema": result_doc})
     for drift in ({**result_doc, "anyOf": result_doc["anyOf"][:-1]}, result_doc["anyOf"][0],
-                  {"$ref": result_doc["$id"]}, None):
+                  {"$ref": result_doc["$id"]}, None, {"anyOf": [result_doc, nco.schema_document("bulk-result")]}):
+        with pytest.raises(KliError):
+            nco.load_schemas({**_spec(deny), "result_schema": drift})
+    # W-133: init and provision pin exactly the ordered anyOf of both whole documents
+    for drift in (result_doc, {**result_doc, "anyOf": result_doc["anyOf"][:-1]}, None,
+                  {"anyOf": [nco.schema_document("bulk-result"), result_doc]}):
         with pytest.raises(KliError):
             nco.load_schemas({**_spec(nco.INIT_PATH), "result_schema": drift})
     with pytest.raises(KliError):
@@ -327,7 +340,14 @@ def test_e_installed_descriptor_is_the_adapter_contract(path):
     expected = nco.contract(path)
     assert {k: v for k, v in spec.items() if k not in ("summary", "result_schema")} == \
            {k: v for k, v in expected.items() if k != "result_schema"}
-    assert spec["result_schema"] == nco.schema_document("result")
+    assert spec["result_schema"] == nco.result_document(path)
+    if path in nco.ROLE_PATHS:                       # W-133: the ordered anyOf of both whole documents
+        assert spec["result_schema"] == {"anyOf": [nco.schema_document("result"),
+                                                   nco.schema_document("bulk-result")]}
+    elif path in nco.BULK_PATHS:
+        assert spec["result_schema"] == nco.schema_document("bulk-result")
+    else:
+        assert spec["result_schema"] == nco.schema_document("result")
     assert [p["name"] for p in spec["parameters"]] == list(nco.parameter_names(path))
     assert all(p["env"] == [] and p["secret"] is False and len(p["flags"]) == 1 for p in spec["parameters"])
     assert spec["formats"] == ["human", "json"] and spec["features"] == ["--yes"]
@@ -338,10 +358,12 @@ def test_e_installed_descriptor_is_the_adapter_contract(path):
 
 def test_e_effect_classes_follow_the_packet_table():
     kel = ("kel-irreversible", ["read", "local-write", "kel-irreversible"])
+    tel = ("kel-irreversible", ["read", "local-write", "kel-irreversible", "tel-irreversible"])     # W-133
     local = ("local-write", ["read", "local-write"])
     assert {p: (_spec(p)["mutability"], _spec(p)["effects"]) for p in nco.CUSTODY_PATHS} == {
-        nco.INIT_PATH: kel, nco.PROVISION_PATH: kel, nco.CLIENT_PROVISION_PATH: local,
-        nco.MAILBOX_REVISE_PATH: kel, nco.MAILBOX_DENY_PATH: local}
+        nco.INIT_PATH: kel, nco.PROVISION_PATH: tel, nco.CLIENT_PROVISION_PATH: local,
+        nco.MAILBOX_REVISE_PATH: kel, nco.MAILBOX_DENY_PATH: local,
+        nco.REGISTRAR_REVISE_PATH: tel, nco.OBSERVER_REVISE_PATH: kel}
 
 
 def test_e_input_schemas_require_every_applicable_field():
@@ -409,6 +431,8 @@ def argv_for(path, **over):
         values.update(role="witness", expected_aid=AID, manifest_fd="9")
     else:
         values.update(expected_aid=AID, manifest_fd="9")
+    if path == nco.REGISTRAR_REVISE_PATH:
+        values.update(capture_fd="10")
     values.update(over)
     argv = list(path)
     for name, value in values.items():
@@ -440,6 +464,7 @@ def test_a_admission_types_the_request_and_holds_no_secret(path):
         assert (request.http, request.tcp, request.enrollment_fd, request.expected_aid) == (5631, 5632, 9, None)
     else:
         assert (request.http, request.tcp, request.manifest_fd, request.expected_aid) == (None, None, 9, AID)
+    assert request.capture_fd == (10 if path == nco.REGISTRAR_REVISE_PATH else None)
     assert repr(request) == "CustodyInvocation(<redacted>)" and str(request) == repr(request)
 
 
@@ -487,8 +512,9 @@ def test_a_ambient_names_come_from_their_single_sources():
     (nco.INIT_PATH, {"http": "0563"}, "--http"), (nco.INIT_PATH, {"http": "+5631"}, "--http"),
     (nco.INIT_PATH, {"tcp": "5631"}, "--tcp"), (nco.INIT_PATH, {"tcp": None}, "--tcp"),
     (nco.INIT_PATH, {"no_tcp": True}, "--no-tcp"), (nco.INIT_PATH, {"role": "mailbox"}, "--tcp"),
-    (nco.INIT_PATH, {"role": "watcher"}, "--tcp"), (nco.INIT_PATH, {"role": "observer", "tcp": None, "no_tcp": True},
-                                                      "--role"),
+    (nco.INIT_PATH, {"role": "watcher"}, "--tcp"), (nco.INIT_PATH, {"role": "client", "tcp": None, "no_tcp": True},
+                                                     "--role"),
+    (nco.INIT_PATH, {"role": "registrar"}, "--tcp"), (nco.INIT_PATH, {"role": "observer"}, "--tcp"),
     (nco.INIT_PATH, {"enrollment_fd": "2"}, "--enrollment-fd"), (nco.INIT_PATH, {"enrollment_fd": "09"},
                                                                  "--enrollment-fd"),
     (nco.INIT_PATH, {"enrollment_fd": "2147483648"}, "--enrollment-fd"), (nco.INIT_PATH, {"enrollment_fd": " 9"},
@@ -602,8 +628,8 @@ def request_for(path, **over):
                   base="", alias="box", expected_aid=None if path == nco.INIT_PATH else AID,
                   http=5631 if path == nco.INIT_PATH else None, tcp=None,
                   manifest_fd=None if path == nco.INIT_PATH else 9,
-                  enrollment_fd=9 if path == nco.INIT_PATH else None, passcode_source="passcode-fd",
-                  passcode_value=7)
+                  enrollment_fd=9 if path == nco.INIT_PATH else None, capture_fd=None,
+                  passcode_source="passcode-fd", passcode_value=7)
     fields.update(over)
     return nco.CustodyInvocation(**fields)
 
