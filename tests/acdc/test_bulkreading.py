@@ -1317,3 +1317,196 @@ def test_mirror_round_refuses_a_short_stream_page_and_retries_cleanly(tmp_path, 
                     store.close()
 
         assert inChild(attempt) == ("ok", ("batch-invalid", 0, False, True)), label
+
+
+# ---------------------------------------------------------------- W-135 · P8-CHO §H live authority
+
+EPOCH = "0123456789abcdef0123456789abcdef"
+NOW = 1_798_000_000_000_000                 # integer UTC microseconds
+SKEW = 30_000_000
+
+
+class Clocks:
+    """Injected UTC microseconds and monotonic seconds."""
+
+    def __init__(self, utc=NOW, mono=100.0):
+        self.utc, self.mono = utc, mono
+
+    def clock(self):
+        return self.utc
+
+    def monotonic(self):
+        return self.mono
+
+
+class Admissions:
+    """In-memory double of the servant's durable admission: one row per
+    (epoch, observer, request), expiry dt+30 s; refusal is a fixed reason."""
+
+    def __init__(self):
+        self.rows, self.refuse = {}, None
+
+    def __call__(self, *, epoch, observer, request, dt):
+        if self.refuse is not None:
+            raise br.BulkReadError(self.refuse)
+        if (epoch, observer, request) in self.rows:
+            raise br.BulkReadError("unauthorized")
+        self.rows[(epoch, observer, request)] = dt + SKEW
+        return dt + SKEW
+
+
+@contextlib.contextmanager
+def live(tmp_path, world, *, clocks=None, peers=None, replay=None, admit=None):
+    """A verified publication with a live authority."""
+    kwa = {} if peers is None else dict(peers=peers, replay=replay)
+    root = provisioned(tmp_path, world, **kwa)
+    clocks = clocks or Clocks()
+    admit = admit or Admissions()
+    with opened(root) as (db, store):
+        pub = br.openPublication(baser=store, db=db, checkpoint=world.pin2)
+        auth = br._LiveAuthority(pub, admit=admit, clock=clocks.clock, monotonic=clocks.monotonic)
+        yield SimpleNamespace(db=db, pub=pub, auth=auth, admit=admit, pin=world.pin2, clocks=clocks, root=root)
+
+
+def said(n):
+    """A distinct well-formed request SAID."""
+    from keri.core import Diger
+    return Diger(ser=b"w135-request-%d" % n).qb64
+
+
+def commit(env, observer, request, dt=None, cursor=None, deadline=None):
+    return env.auth.commit(observer=observer, request=request, epoch=EPOCH,
+                           cursor=cursor or br.startCursor(env.pin),
+                           dt=env.clocks.utc if dt is None else dt,
+                           deadline=env.clocks.mono + 5.0 if deadline is None else deadline)
+
+
+def test_h2_a_committed_request_mints_one_grant_that_serves_one_page(tmp_path, world):
+    with live(tmp_path, world) as env:
+        start = br.startCursor(env.pin)
+        assert env.auth._issued == {}                               # zero grants before commit
+        grant = commit(env, world.observer, said(1))
+        assert env.admit.rows == {(EPOCH, world.observer, said(1)): NOW + SKEW}
+        assert grant.expires == NOW + SKEW + 1                      # exclusive upper bound
+        result = br.page(publication=env.pub, grant=grant, cursor=start, budget=None)
+        assert same(result.batch, world.pub1) and not result.done
+        assert reason(lambda: br.page(publication=env.pub, grant=grant, cursor=start, budget=None)) \
+            == "unauthorized"                                           # consumed
+        env.auth.release(grant)
+        assert env.auth._issued == {} and env.auth._active == {} and env.auth._consumed == set()
+        assert reason(lambda: br.page(publication=env.pub, grant=grant, cursor=start, budget=None)) \
+            == "unauthorized"                                           # retired
+
+
+def test_h2_a_refused_or_inexact_admission_never_mints(tmp_path, world):
+    with live(tmp_path, world) as env:
+        commit(env, world.observer, said(2))
+        assert reason(lambda: commit(env, world.observer, said(2))) == "unauthorized"   # duplicate
+        for code in ("busy", "store-invalid", "unauthorized"):
+            env.admit.refuse = code
+            assert reason(lambda: commit(env, world.observer, said(3))) == code
+        assert len(env.auth._issued) == 1
+    with live(tmp_path / "inexact", world, admit=lambda **kwa: kwa["dt"] + SKEW + 1) as env:
+        assert reason(lambda: commit(env, world.observer, said(4))) == "store-invalid"
+        assert env.auth._issued == {}
+
+
+def test_h2_grant_expiry_page_deadline_and_backward_clock_are_enforced(tmp_path, world):
+    with live(tmp_path, world) as env:
+        start = br.startCursor(env.pin)
+        grant = commit(env, world.observer, said(5), dt=NOW)
+        env.clocks.utc = NOW + SKEW                                     # dt + 30 s still valid
+        assert br.page(publication=env.pub, grant=grant, cursor=start, budget=None).batch is not None
+        env.auth._still(grant, None)
+        env.clocks.utc = NOW + SKEW + 1
+        assert reason(lambda: env.auth._still(grant, None)) == "unauthorized"
+        env.auth.release(grant)
+        expired = commit(env, world.observer, said(6), dt=NOW + 1)
+        env.clocks.utc = NOW + SKEW + 2
+        assert reason(lambda: br.page(publication=env.pub, grant=expired, cursor=start, budget=None)) \
+            == "unauthorized"
+        env.auth.release(expired)
+        late = commit(env, world.observer, said(7), dt=NOW + SKEW + 2, deadline=env.clocks.mono + 5.0)
+        env.clocks.mono += 5.0
+        assert br.page(publication=env.pub, grant=late, cursor=start, budget=None).batch is not None
+        env.auth._still(late, None)                                     # at the deadline
+        env.clocks.mono += 0.001
+        assert reason(lambda: env.auth._still(late, None)) == "unauthorized"
+        env.auth.release(late)
+        back = commit(env, world.observer, said(8), dt=NOW + SKEW + 2)
+        env.clocks.utc = NOW + SKEW + 1                                 # UTC went backward
+        assert reason(lambda: br.page(publication=env.pub, grant=back, cursor=start, budget=None)) \
+            == "unauthorized"
+
+
+def test_h2_one_outstanding_per_peer_and_four_in_total_through_release(tmp_path, world, extraPeers):
+    peers = sorted([world.observer, *extraPeers.aids])
+    with live(tmp_path, world, peers=peers, replay=world.replay2 + extraPeers.replay) as env:
+        start = br.startCursor(env.pin)
+        first = commit(env, peers[0], said(10))
+        br.page(publication=env.pub, grant=first, cursor=start, budget=None)
+        second = commit(env, peers[0], said(11))
+        assert reason(lambda: br.page(publication=env.pub, grant=second, cursor=start, budget=None)) == "busy"
+        assert reason(lambda: br.page(publication=env.pub, grant=second, cursor=start, budget=None)) \
+            == "unauthorized"                                           # consumed even when busy
+        env.auth.release(second)
+        held = [first]
+        for n, peer in enumerate(peers[1:4], 1):
+            grant = commit(env, peer, said(20 + n))
+            br.page(publication=env.pub, grant=grant, cursor=start, budget=None)
+            held.append(grant)
+        assert len(env.auth._active) == br.LIVE_TOTAL == 4
+        fifth = commit(env, peers[4], said(30))
+        assert reason(lambda: br.page(publication=env.pub, grant=fifth, cursor=start, budget=None)) == "busy"
+        env.auth.release(fifth)
+        env.auth.release(held[0])
+        again = commit(env, peers[4], said(31))
+        assert br.page(publication=env.pub, grant=again, cursor=start, budget=None).batch is not None
+
+
+def test_h2_copied_foreign_stopped_and_revoked_grants_refuse(tmp_path, world):
+    with live(tmp_path, world) as env:
+        start = br.startCursor(env.pin)
+        grant = commit(env, world.observer, said(40))
+        assert reason(lambda: br.page(publication=env.pub, grant=replace(grant), cursor=start, budget=None)) \
+            == "unauthorized"
+        assert reason(lambda: commit(env, world.outsider, said(41))) == "unauthorized"   # not a peer
+        assert reason(lambda: env.auth.commit(observer=world.observer, request=said(42), epoch="f" * 32,
+                                              cursor=start, dt=NOW, deadline=200.0)) == "unauthorized"
+        assert reason(lambda: br.FixtureAuthority(env.pub)) == "unauthorized"   # one authority
+        assert reason(lambda: br._LiveAuthority(env.pub, admit=Admissions(), clock=env.clocks.clock,
+                                                monotonic=env.clocks.monotonic)) == "unauthorized"
+        br.page(publication=env.pub, grant=grant, cursor=start, budget=None)
+        env.auth.revoke(world.observer)                                 # mid-write: no further output
+        assert reason(lambda: env.auth._still(grant, None)) == "unauthorized"
+        env.auth.release(grant)
+        env.auth.stop()
+        assert reason(lambda: commit(env, world.observer, said(43))) == "closed"
+    pub, auth, pin = opener(tmp_path / "f2", world)
+    assert reason(lambda: br._LiveAuthority(pub, admit=Admissions(), clock=Clocks().clock,
+                                            monotonic=Clocks().monotonic)) == "unauthorized"
+    released = []
+    with live(tmp_path / "stop", world) as env:
+        start = br.startCursor(env.pin)
+        grant = commit(env, world.observer, said(44))
+        br.page(publication=env.pub, grant=grant, cursor=start, budget=None)
+        env.auth.stop()                                                 # drain between two writes
+        assert reason(lambda: env.auth._still(grant, None)) == "unauthorized"
+        env.auth.release(grant)
+        released.append(env.auth._issued == {} and env.auth._active == {})
+    assert released == [True]
+
+
+@pytest.fixture(scope="module")
+def extraPeers(tmp_path_factory):
+    """Four more enrolled observer KELs, for the total live grant bound."""
+    base = tmp_path_factory.mktemp("w135-peers")
+    aids, replay = [], b""
+    with pytest.MonkeyPatch.context() as mp:
+        redirect(mp, base)
+        for n in range(4):
+            with openHby(name=f"peer{n}", version=Vrsn_2_0) as h:
+                hab = h.makeHab(name=f"peer{n}")
+                aids.append(hab.pre)
+                replay += bytes(hab.replay())
+    return SimpleNamespace(aids=aids, replay=replay)

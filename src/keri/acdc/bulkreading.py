@@ -992,3 +992,137 @@ def page(*, publication, grant, cursor, budget):
     finally:
         with publication._lock:
             publication._reading.discard(observer)
+
+
+# ---------------------------------------------------------------- the live authority (P8-CHO §H)
+
+SKEW_MICROS = 30_000_000              # ±30 s inclusive, integer UTC microseconds
+LIVE_PER_PEER = 1                     # active grants per peer
+LIVE_TOTAL = 4                        # active grants per publication
+
+
+@dataclass(frozen=True, eq=False)
+class _LiveGrant:
+    """Private one-use context minted only after a durable admission."""
+    observer: str
+    service: str
+    epoch: str
+    master: str
+    cursor: Cursor
+    request: str
+    expires: int                      # exclusive UTC microseconds: dt + 30 s + 1 µs
+    deadline: float                   # monotonic page deadline
+    generation: int
+
+
+class _LiveAuthority:
+    """The private live grant authority of one verified Publication
+    (P8-CHO §H "Grant lifetime"). FixtureAuthority stays test-only and the
+    two are mutually exclusive.
+
+    Only ``commit`` installs a grant, after the injected ``admit`` (the
+    servant's durable replay admission, keri.app.bulkserving) returned the
+    expiry dt+30 s of its committed row; this module itself never writes. ``page`` validates it under the publication lock and marks it
+    consumed before any work, including a busy refusal. At most one grant
+    per peer and four in total are active from that admission until
+    ``release``, which the transport calls under lock after completion or
+    abort. ``_still`` rechecks identity, generation, epoch, stop, revocation
+    and both clocks before each output unit. Grants are checked by object
+    identity, so copies and released grants refuse; durable replay never
+    relies on object identity.
+    """
+
+    def __init__(self, publication, *, admit, clock, monotonic):
+        if (type(publication) is not Publication or publication._authority is not None
+                or not callable(admit) or not callable(clock) or not callable(monotonic)):
+            raise BulkReadError("unauthorized")
+        self._publication, self._admitDurably = publication, admit
+        self._clock, self._monotonic = clock, monotonic
+        self._high = 0                # highest UTC microseconds observed: no backward clock
+        self._issued = {}             # id(grant) -> grant, until release
+        self._consumed = set()
+        self._active = {}             # observer -> grant, from page admission until release
+        self._revoked = set()
+        self._generation = 0
+        self._stopped = False
+        publication._authority = self
+
+    def commit(self, *, observer, request, epoch, cursor, dt, deadline):
+        """Durably admit an authenticated request, then mint its grant."""
+        pub = self._publication
+        with pub._lock:
+            if self._stopped or pub.closed:
+                raise BulkReadError("closed")
+            if (observer not in pub._policy["peers"] or observer in self._revoked
+                    or epoch != pub._policy["epoch"] or type(cursor) is not Cursor
+                    or type(deadline) not in (int, float)):
+                raise BulkReadError("unauthorized")
+            expiry = self._admitDurably(epoch=epoch, observer=observer, request=request, dt=dt)
+            if type(expiry) is not int or expiry != dt + SKEW_MICROS:
+                raise BulkReadError("store-invalid")
+            grant = _LiveGrant(observer=observer, service=pub._policy["aid"], epoch=epoch,
+                               master=pub.checkpoint.masterRipSaid, cursor=cursor, request=request,
+                               expires=expiry + 1, deadline=float(deadline), generation=self._generation)
+            self._issued[id(grant)] = grant
+            return grant
+
+    def _current(self, grant):
+        """grant is this authority's live, unrevoked, unexpired grant now."""
+        pub = self._publication
+        if type(grant) is not _LiveGrant or self._issued.get(id(grant)) is not grant:
+            raise BulkReadError("unauthorized")
+        try:
+            now, mono = self._clock(), self._monotonic()
+        except Exception:
+            raise BulkReadError("unauthorized") from None
+        if type(now) is not int or now < self._high:
+            raise BulkReadError("unauthorized")
+        self._high = now
+        if (self._stopped or pub.closed or grant.generation != self._generation
+                or grant.observer in self._revoked or grant.observer not in pub._policy["peers"]
+                or grant.service != pub._policy["aid"] or grant.epoch != pub._policy["epoch"]
+                or grant.master != pub.checkpoint.masterRipSaid
+                or not now < grant.expires or not mono <= grant.deadline):
+            raise BulkReadError("unauthorized")
+
+    def _admit(self, grant, cursor, now):
+        """page's admission, under the publication lock. now is ignored: the
+        authority's own integer clock decides."""
+        if type(grant) is not _LiveGrant or self._issued.get(id(grant)) is not grant:
+            raise BulkReadError("unauthorized")
+        if id(grant) in self._consumed:
+            raise BulkReadError("unauthorized")
+        self._consumed.add(id(grant))             # consumed before any further check or work
+        self._current(grant)
+        if grant.cursor != cursor:
+            raise BulkReadError("unauthorized")
+        if grant.observer in self._active or len(self._active) >= LIVE_TOTAL:
+            raise BulkReadError("busy")
+        self._active[grant.observer] = grant
+        return grant.observer
+
+    def _still(self, grant, now):
+        """Recheck before each output unit."""
+        self._current(grant)
+        if self._active.get(grant.observer) is not grant:
+            raise BulkReadError("unauthorized")
+
+    def release(self, grant):
+        """Drop every reference to grant, after transport completion or abort."""
+        with self._publication._lock:
+            if self._issued.get(id(grant)) is grant:
+                del self._issued[id(grant)]
+                self._consumed.discard(id(grant))
+                if self._active.get(grant.observer) is grant:
+                    del self._active[grant.observer]
+
+    def revoke(self, observer):
+        """Withdraw every current and future grant for observer."""
+        with self._publication._lock:
+            self._revoked.add(observer)
+
+    def stop(self):
+        """Retire every grant: nothing further is minted or written."""
+        with self._publication._lock:
+            self._stopped = True
+            self._generation += 1
