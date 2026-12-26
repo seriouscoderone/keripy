@@ -394,7 +394,12 @@ def listing(base):
 @pytest.mark.parametrize("role", ["registrar", "registry", "observer", "backer"])
 def test_gate_a_hosting_roles_are_refused_before_any_open(tmp_path, world, role):
     """No transport, role token or listener exists for a publication service:
-    kli node run refuses the role before touching the provisioned root."""
+    kli node run refuses the role before touching the provisioned root. After
+    the N4 join the registrar is a run role, refused here for its missing
+    arguments rather than as an unknown role, still before any open."""
+    # P8-CHO N4 (W-137/Q1): registrar is a run role after the join, so this bare
+    # argv (no address, AID or --yes) is refused as usage, still before any open
+    code = {"registrar": "INVALID_ARGUMENT"}.get(role, "UNSUPPORTED_CAPABILITY")
     root = provisioned(tmp_path, world, stage=2)
     before = treeHash(root)
     env = dict(os.environ, PYTHONPATH=str(LIBRARY.parents[2]), HOME=str(tmp_path / "home"),
@@ -406,7 +411,7 @@ def test_gate_a_hosting_roles_are_refused_before_any_open(tmp_path, world, role)
                           stdin=subprocess.DEVNULL, capture_output=True, env=env, cwd=tmp_path, timeout=120)
     assert done.returncode == 2 and done.stderr == b""
     envelope = json.loads(done.stdout)
-    assert envelope["ok"] is False and envelope["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+    assert envelope["ok"] is False and envelope["error"]["code"] == code
     assert envelope["error"]["partial_state"]["local"] == "unchanged"
     assert treeHash(root) == before
     assert listing(tmp_path / "home") == [] and listing(tmp_path / "tmp") == []
