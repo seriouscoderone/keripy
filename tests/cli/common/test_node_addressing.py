@@ -78,9 +78,14 @@ WATCH = ("--head-dir", "/virtual/watch", "--name", "watch", "--base", "", "--ali
 # 0b0e34a870144a57aedcd52257e079d1047911a579cc8f1d1f2f46933b0d8b4b, the W-87
 # revision with `node run` alone b57482098ce2dcddbbb424ecac02685ce856bce71682b59a40be2d1d93fce01f and
 # the b2 parent revision 1181ceda9080cbb297b690abdae9408018de88725b0c7c7d354b553aa93f0888.
-PARENT_CATALOG_REVISION = "ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46"
+# W-128 (P8-P sections A and E, W-128/Q2 ruling #5668): the five offline
+# custody descriptors give 800c165d...; W-119's revision was
+# ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46.
+PARENT_CATALOG_REVISION = "800c165dd06899f6dcab72e5feb0acaf430cdb1ba003c2d6550dc41435f00a66"
 NODE_RUN = ["node", "run"]
 NODE_LEAVES = [["node", "run"], ["node", "start"], ["node", "status"], ["node", "stop"]]
+CUSTODY_LEAVES = [["node", "client", "provision"], ["node", "init"], ["node", "mailbox", "deny"],
+                  ["node", "mailbox", "revise"], ["node", "provision"]]
 PUBLIC_SCHEMA_URNS = {
     "urn:keri:kli:envelope:1": "envelope-v1.schema.json",
     "urn:keri:kli:command:1": "command-v1.schema.json",
@@ -852,7 +857,18 @@ def test_t5_public_catalog_urns_flags_and_revision_are_unchanged():
     # appear on the four upgraded node descriptors only. Only run and start
     # accept a profile, the environment and ports; status and stop take an
     # explicit --head-dir and nothing else for selection.
-    assert carriers == NODE_LEAVES
+    # W-128 (W-128/Q2 ruling #5668): the five offline custody descriptors carry
+    # an explicit --head-dir too (init also --no-tcp), never --node and never
+    # an environment name; the catalog order interleaves them by path.
+    assert carriers == sorted(NODE_LEAVES + CUSTODY_LEAVES)
+    for path in CUSTODY_LEAVES:
+        d = next(d for d in caps["commands"] if d["path"] == path)
+        assert d["status"] == "upgraded"
+        flags = {f for p in d["parameters"] for f in p["flags"]}
+        assert all(p["env"] == [] for p in d["parameters"])
+        selection = flags & {"--node", "--head-dir", "--no-tcp", "--http", "--tcp"}
+        assert selection == ({"--head-dir", "--no-tcp", "--http", "--tcp"} if path == ["node", "init"]
+                             else {"--head-dir"})
     for path in NODE_LEAVES:
         d = next(d for d in caps["commands"] if d["path"] == path)
         assert d["status"] == "upgraded"
