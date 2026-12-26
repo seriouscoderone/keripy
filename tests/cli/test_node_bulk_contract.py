@@ -521,3 +521,289 @@ def test_b1_init_refuses_a_bulk_role_with_tcp(box):
         os.close(fd)
     assert failed(res, "invalid_input")
     assert listing(R) == []
+
+
+# ---------------------------------------------------------------------------
+# P8-H and N4 join (W-137): the live registrar runtime through kli
+# ---------------------------------------------------------------------------
+#
+# W-135 (the registrar servant, replay and driver) joined with W-136 (the run
+# and start adapters and the frozen v4 schemas). P is initialized and
+# provisioned through kli from a three-update export, then served by kli
+# node run (explicit flags, NDJSON) and by kli node start / status / stop (a
+# v4 profile). An enrolled observer O signs real /bulk/page requests over
+# loopback and verifies P's signed replies against P's key.
+
+import select  # noqa: E402
+import signal  # noqa: E402
+import socket  # noqa: E402
+
+from keri.acdc import bulkcapture as bc  # noqa: E402
+from keri.app import bulkwiring as bw  # noqa: E402
+from keri.core import Diger, Noncer  # noqa: E402
+from keri.cli.services import node_enrollment as ne  # noqa: E402
+from tests.cli.test_node_run_contract import VALID  # noqa: E402
+
+RUN, START = ("node", "run"), ("node", "start")
+
+
+def stage3(w):
+    """U3: one issuance in C, anchored but not finalized (a third update, so
+    a page sequence has a middle)."""
+    acdc = tbc.acdcmap(israid=w.hab.pre, regid=w.C.regk, attribute=dict(d="", role="c"), iseaid=w.hab.pre)
+    _, event = w.reg.issue(w.C, acdc)
+    u3 = w.reg.stageBulk(w.master, [event])
+    w.hab.interact(data=[u3.seal])
+    return u3
+
+
+@pytest.fixture(scope="module")
+def bulk3(tmp_path_factory):
+    """A genuine issuer's three anchored updates finalized into D3 (height 3)."""
+    base = tmp_path_factory.mktemp("w137-bulk")
+    with pytest.MonkeyPatch.context() as mp:
+        tbc.redirect(mp, base)
+        d3, fd3 = tbc.exportDir(base, "d3")
+        try:
+            with tbc.issuerWorld(base / "issuer") as w:
+                updates = [tbc.build(w)]
+                bc.finalizeCaptured(registrar=w.reg, batch=updates[0], directory=fd3)
+                updates.append(tbc.stage2(w))
+                bc.finalizeCaptured(registrar=w.reg, batch=updates[1], directory=fd3)
+                updates.append(stage3(w))
+                _, _, m3 = bc.finalizeCaptured(registrar=w.reg, batch=updates[2], directory=fd3)
+                kel = [ne.b64(m) for m in w.hby.db.clonePreIter(pre=w.hab.pre)]
+                issuer, published = w.hab.pre, w.reg.publishedBatches(w.master)
+        finally:
+            os.close(fd3)
+    last = ne.verify_frame(kel[-1])[1].serder
+
+    def pin(n):
+        u = updates[n]
+        return br.Checkpoint(issuer=issuer, masterRipSaid=published[n].rip.said, tuid=u.tuid,
+                             lastMasterSn=u.event.sn, lastUpdateSaid=u.event.said, mainRoot=u.mainRoot,
+                             kelSn=last.sn, kelSaid=last.said, capturedUtc="2026-12-20T00:00:00.000000+00:00")
+    assert len(published) == 3
+    return SimpleNamespace(issuer=issuer, d3=d3, m3=m3, kel=kel, pin3=pin(2), pin1=pin(0), published=published)
+
+
+def served(box, remotes, bulk3, label="P"):
+    """P initialized and provisioned at pin 3 through kli, with one enrolled
+    nontransferable observer O whose signing habitat stays in this process."""
+    P = head(box, label)
+    http = free_port()
+    aid, _doc = init_ok(box, P, "registrar", http, None)
+    o = tc.remote_entry(remotes, "lo-" + label, free_port())
+    doc = dict(schema_version="1", operation="provision", role="registrar", aid=aid, prior=None, epoch=E1,
+               checkpoint=json.loads(br.encodeCheckpoint(bulk3.pin3)), capture=bulk3.m3, peers=[o], readers=[],
+               kel=bulk3.kel, observation=None)
+    ok(bulk_kli(box, PROVISION, P, doc, role="registrar", capture=bulk3.d3), PROVISION, "provision", "registrar",
+       aid, "provisioned")
+    return SimpleNamespace(R=P, aid=aid, http=http, o=remotes.habByName("lo-" + label), pin=bulk3.pin3)
+
+
+def page_request(p, cursor, *, signer=None, dt=None, dst=None, checkpoint=None):
+    signer = signer or p.o
+    signed = bw.pageRequest(sender=signer.pre, sign=lambda raw: signer.sign(raw, indexed=False)[0],
+                            dst=dst or p.aid, epoch=E1, checkpoint=checkpoint or p.pin, cursor=cursor,
+                            dt=time.time_ns() // 1000 if dt is None else dt, nonce=Noncer().qb64)
+    return signed, bw.encodeRequest(signed, port=p.http, path=bw.PAGE_PATH, dst=dst or p.aid)
+
+
+def exchange(port, raw):
+    """One request on a fresh loopback connection; every byte until close."""
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as sock:
+        sock.sendall(raw)
+        out = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return out
+            out += chunk
+
+
+def status_of(raw):
+    return raw[:12].decode("ascii", "replace")
+
+
+def fetch(p, cursor, **kw):
+    signed, raw = page_request(p, cursor, **kw)
+    got = bw.decodeResponse(exchange(p.http, raw), limit=bw.PAGE_REPLY_MAX)
+    return signed, raw, bw.verifyPageReply(got.body, got.attachment, sender=p.aid, dst=p.o.pre)
+
+
+class Foreground:
+    """kli node run --output ndjson in a child: the ready item, then the rest."""
+
+    def __init__(self, box, p, duration, *, extra=()):
+        self.proc = kli(box, *RUN, *run_argv(p.R, "registrar", p.aid, p.http, None, "--duration", str(duration)),
+                        *passcode(box), "--output", "ndjson", *extra, popen=True)
+
+    def ready(self, timeout=90.0):
+        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
+        assert ready, "no ready item"
+        return json.loads(self.proc.stdout.readline())
+
+    def finish(self, timeout=90.0):
+        out, err = self.proc.communicate(timeout=timeout)
+        return self.proc.returncode, [json.loads(line) for line in out.decode().splitlines() if line], err.decode()
+
+    def kill(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGKILL)
+            self.proc.wait(30)
+
+
+def check_ready4(data, p):
+    VALID["ready-v4"].validate(data)
+    assert data == {"schema_version": "4", "kind": "keri.node.ready", "role": "registrar", "pid": data["pid"],
+                    "generation": data["generation"], "aid": p.aid, "ports": {"http": p.http, "tcp": None},
+                    "oobis": []}
+    return data
+
+
+def check_stopped4(data, ready):
+    VALID["stopped-v4"].validate(data)
+    assert data == {"schema_version": "4", "kind": "keri.node.stopped", "role": "registrar",
+                    "generation": ready["generation"], "aid": ready["aid"], "reason": "duration-expired"}
+
+
+def listenable(port):
+    """No listener holds port: a fresh socket binds and listens on it (server-closed
+    connections may linger in TIME_WAIT, which SO_REUSEADDR admits, as in the daemon contract)."""
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+        s.listen(1)
+    return True
+
+
+def released(p):
+    """R3 and R9 after the node: the port is free again and only the stable lock remains."""
+    assert listenable(p.http)
+    assert listing(os.path.join(p.R, "run")) == ["node.lock"]
+
+
+def test_n_h1_h2_live_registrar_run_serves_signed_pages_and_refuses_through_kli(box, remotes, bulk3):
+    p = served(box, remotes, bulk3)
+    outsider = remotes.habByName("x") or remotes.makeHab(name="x", transferable=False)
+    child = Foreground(box, p, 12)
+    try:
+        first = child.ready()
+        assert first["ok"] is True and first["command"] == "kli node run"
+        assert (first["meta"]["record_type"], first["meta"]["sequence"]) == ("item", 0)
+        ready = check_ready4(first["data"], p)
+        assert ready["pid"] == child.proc.pid and child.proc.poll() is None
+
+        # H1: independent signed transcripts, first, middle, final and terminal
+        cursor, pages, signed = br.startCursor(p.pin), [], []
+        for _ in range(4):
+            request, raw, got = fetch(p, cursor)
+            assert (got.request, got.epoch, got.checkpoint, got.priorCursor) == (request.said, E1, p.pin, cursor)
+            pages.append(got)
+            signed.append(raw)
+            cursor = got.nextCursor
+        assert [g.done for g in pages] == [False, False, True, True]
+        assert [g.batch for g in pages[:3]] == [br.encodeRecord(b) for b in bulk3.published]
+        assert pages[3].batch is None and pages[3].nextCursor == pages[3].priorCursor
+
+        # H2: an identical request is a replay, inside the run
+        replayed = exchange(p.http, signed[0])
+        assert status_of(replayed) == "HTTP/1.1 403" and replayed.endswith(b"\r\n\r\n")
+        now = time.time_ns() // 1000
+        refusals = {
+            "stale": page_request(p, br.startCursor(p.pin), dt=now - 31_000_000)[1],
+            "future": page_request(p, br.startCursor(p.pin), dt=now + 31_000_000)[1],
+            "unenrolled": page_request(p, br.startCursor(p.pin), signer=outsider)[1],
+            "destination": page_request(p, br.startCursor(p.pin), dst=outsider.pre)[1],
+            "pin": page_request(p, br.startCursor(bulk3.pin1), checkpoint=bulk3.pin1)[1],
+            "cursor": page_request(p, br.Cursor(p.pin.masterRipSaid, p.pin.tuid, 1,
+                                                 Diger(ser=b"w137-forged-cursor").qb64))[1],
+            "oversize": b"POST /bulk/page HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 16385\r\n\r\n"
+                        + b"{" * 16385,
+            "malformed": b"POST /bulk/page HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        }
+        got = {label: status_of(exchange(p.http, raw)) for label, raw in refusals.items()}
+        assert got == {"stale": "HTTP/1.1 403", "future": "HTTP/1.1 403", "unenrolled": "HTTP/1.1 403",
+                       "destination": "HTTP/1.1 403", "pin": "HTTP/1.1 409", "cursor": "HTTP/1.1 409",
+                       "oversize": "HTTP/1.1 413", "malformed": "HTTP/1.1 400"}, got
+        # ambiguous framing closes with no response at all
+        assert exchange(p.http, b"POST /bulk/page HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") == b""
+        assert exchange(p.http, b"POST /bulk/page HTTP/1.1\r\nContent-Length: 01\r\n\r\n{") == b""
+        assert child.proc.poll() is None                                # nothing above ended the node
+
+        code, rest, err = child.finish()
+    finally:
+        child.kill()
+    assert code == 0 and err == "" and len(rest) == 1, (code, err[-600:])
+    final = rest[0]
+    assert (final["meta"]["record_type"], final["meta"]["sequence"], final["meta"]["exit_code"]) == ("result", 1, 0)
+    check_stopped4(final["data"], ready)
+    released(p)
+    clean(SimpleNamespace(out=json.dumps(first) + json.dumps(final), err=err), PASS)
+
+    # H2 across a restart: the durable row still replays; a fresh request still serves
+    child = Foreground(box, p, 3)
+    try:
+        again = check_ready4(child.ready()["data"], p)
+        assert again["generation"] != ready["generation"]
+        assert status_of(exchange(p.http, signed[0])) == "HTTP/1.1 403"
+        _, _, fresh = fetch(p, br.startCursor(p.pin))
+        assert fresh.batch == br.encodeRecord(bulk3.published[0])
+        code, rest, err = child.finish()
+    finally:
+        child.kill()
+    assert code == 0 and rest[-1]["data"]["kind"] == "keri.node.stopped", (code, err[-600:])
+    released(p)
+
+
+def test_n_detached_registrar_start_status_stop_through_a_v4_profile(box, remotes, bulk3):
+    p = served(box, remotes, bulk3, label="Q")
+    profile = private(box, json.dumps({"schema_version": "4", "kind": "keri.node.profile", "role": "registrar",
+                                       "head_dir": p.R, "name": "svc", "base": "", "alias": "node",
+                                       "http_port": p.http, "tcp_port": None}).encode())
+    res = kli(box, *START, "--role", "registrar", "--node", profile, "--expected-aid", p.aid, "--yes",
+              *passcode(box), "--output", "json")
+    assert res.rc == 0 and res.err == "", (res.out, res.err[-800:])
+    ready = check_ready4(res.env["data"], p)
+    stopped = False
+    try:
+        assert ready["pid"] != os.getpid()
+        st = kli(box, "node", "status", "--head-dir", p.R, "--output", "json")
+        assert st.env["data"] == {"schema_version": "1", "kind": "keri.node.status", "state": "ready",
+                                  "pid": ready["pid"], "generation": ready["generation"]}
+        _, _, got = fetch(p, br.startCursor(p.pin))                    # the detached node serves
+        assert got.batch == br.encodeRecord(bulk3.published[0]) and not got.done
+        res = kli(box, "node", "stop", "--head-dir", p.R, "--yes", "--generation", ready["generation"],
+                  "--output", "json")
+        assert res.rc == 0 and res.env["data"] == {"schema_version": "1", "kind": "keri.node.stop",
+                                                   "generation": ready["generation"], "state": "stopped"}
+        stopped = True
+    finally:
+        if not stopped:
+            kli(box, "node", "stop", "--head-dir", p.R, "--yes", "--generation", ready["generation"],
+                "--output", "json")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            os.kill(ready["pid"], 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    st = kli(box, "node", "status", "--head-dir", p.R, "--output", "json")
+    assert st.env["data"]["state"] == "absent"
+    assert listenable(p.http)
+
+
+def test_n_registrar_run_refuses_tcp_a_wrong_aid_and_another_role_on_p(box, remotes, bulk3):
+    p = served(box, remotes, bulk3, label="W")
+    res = kli(box, *RUN, *run_argv(p.R, "registrar", p.aid, p.http, free_port(), "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_input")["code"] == "INVALID_ARGUMENT"
+    res = kli(box, *RUN, *run_argv(p.R, "registrar", p.o.pre, p.http, None, "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
+    res = kli(box, *RUN, *run_argv(p.R, "watcher", p.aid, p.http, None, "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
+    assert listing(os.path.join(p.R, "run")) == ["node.lock"]

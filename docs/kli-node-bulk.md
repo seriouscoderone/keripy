@@ -1,4 +1,4 @@
-# Setting up a hosted bulk registrar and observer offline
+# Setting up and running a hosted bulk registrar and observer
 
 A bulk registrar (P) holds a read-only copy of one issuer's bulk
 credential publication, which P imports from an export the issuer wrote.
@@ -14,9 +14,10 @@ and safeguards as a witness, mailbox or watcher
 | `kli node registrar revise` | yes, with `--capture-fd` | no | `revised` |
 | `kli node observer revise` | no | yes | `revised` |
 
-This release covers setup and revision only. `kli node run` and
-`kli node start` do not accept `--role registrar` or `--role observer`
-yet, so neither role serves anything.
+Once provisioned, P serves its publication to its enrolled observers
+with `kli node run` or `kli node start` and `--role registrar` (see
+"Running the registrar" below). The observer cannot run yet:
+`--role observer` is refused by run and start, so no mirror syncs.
 
 ## The issuer's export
 
@@ -167,8 +168,84 @@ stopped. A revise does the following:
     it was.
 
 The ports never change. Stop P and all of its observers before a revise.
-Then revise every one of them with the same new epoch. Once these roles
-can run, a node will refuse traffic from any peer on a different epoch.
+Then revise every one of them with the same new epoch. A running P
+refuses requests from any observer on a different epoch.
+
+## Running the registrar
+
+Write a version 4 profile, for example `pub.json`:
+
+```json
+{"schema_version": "4", "kind": "keri.node.profile", "role": "registrar",
+ "head_dir": "/srv/bulk/P", "name": "pub", "base": "", "alias": "reg",
+ "http_port": 5661, "tcp_port": null}
+```
+
+Then run in the foreground, passing the passcode on a private descriptor:
+
+```sh
+kli node run --role registrar --node pub.json --expected-aid <P> --yes --passcode-fd 3 3<passcode.txt
+```
+
+The six address options (`--head-dir`, `--name`, `--base`, `--alias`,
+`--http` and `--no-tcp`) can replace `--node`. `--role registrar` is
+always required, because a profile never selects the role by itself. A
+profile of another version or role, and a registrar address with a TCP
+port, are refused before any secret or store is read (`INVALID_ARGUMENT`,
+exit 2).
+`kli node start` takes the same options and leaves P running detached.
+`kli node status` and `kli node stop` stay role-free.
+
+Before P reports ready, the run checks, under the node's locks:
+
+- the custody fence is absent;
+- the service binding names exactly this head, name, base, alias, HTTP
+  port and AID;
+- the replay table is intact and its floor is not ahead of the clock;
+- the publication, opened read-only, still verifies against its pin;
+- the listener is bound to the configured port.
+
+Any other outcome is `INVALID_STATE` (exit 5), and nothing is served.
+
+P publishes no OOBI and takes part in no discovery, so its ready
+document carries an empty `oobis` list. With `--output ndjson`:
+
+```json
+{"schema_version": "4", "kind": "keri.node.ready", "role": "registrar", "pid": 41,
+ "generation": "0123456789abcdef0123456789abcdef", "aid": "<P>",
+ "ports": {"http": 5661, "tcp": null}, "oobis": []}
+```
+
+`--output json` prints only the final record. Human output prints
+`oobi none` in the ready line. The schemas are `node-ready-v4`,
+`node-run-result-v4` and `node-profile-v4`.
+
+### What P serves
+
+P listens on `127.0.0.1` only, on one route, `POST /bulk/page`, one
+request per connection. Each request is a signed KERI query from one of
+the observers in P's peer list, naming P, the current epoch, P's exact
+pin and a cursor. P answers with one signed reply holding the next page
+of the publication, until a terminal reply marks the end. Every refusal
+has an empty body:
+
+| Status | Meaning |
+| --- | --- |
+| 400 | malformed request, wrong method, path or query, keep-alive |
+| 403 | unknown sender, bad signature, wrong destination or epoch, a request time more than 30 seconds off, or a replay |
+| 409 | an authenticated request with a different pin or an unknown cursor |
+| 413 | a request, header block or attachment over its limit |
+| 503 | P is busy, draining or no longer trusts its own state |
+
+A request whose framing is ambiguous, for example a transfer coding or
+conflicting lengths, gets no response: P closes the connection.
+
+P accepts a request only within 30 seconds of its own timestamp, and
+records it durably before it reads the publication. The record covers
+that whole window and survives a restart, so no request is served twice.
+P serves at most one page at a time per observer and four in total. If P's replay
+store or clock cannot be trusted, P stops serving and the node drains.
+Revise P while it is stopped.
 
 ## Exit codes and the fence
 
