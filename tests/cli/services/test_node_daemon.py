@@ -802,7 +802,8 @@ def test_start_refuses_before_any_process_or_secret_read(sandbox, templates, mon
         raise AssertionError("no process may start")
     monkeypatch.setattr(subprocess, "Popen", poisoned)
     cases = [
-        (dict(role="observer"), ("invalid_input", "UNSUPPORTED_CAPABILITY")),
+        (dict(role="backer"), ("invalid_input", "UNSUPPORTED_CAPABILITY")),
+        (dict(role="observer"), ("invalid_input", "INVALID_ARGUMENT")),          # this address has TCP
         (dict(role="mailbox"), ("invalid_input", "INVALID_ARGUMENT")),           # this address has TCP
         (dict(role="watcher"), ("invalid_input", "INVALID_ARGUMENT")),           # this address has TCP
         (dict(role="bogus"), ("invalid_input", "INVALID_ARGUMENT")),

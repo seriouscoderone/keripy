@@ -530,9 +530,11 @@ def test_m1_the_role_is_checked_before_any_target_is_built(monkeypatch):
     calls = []
     monkeypatch.setattr(np_, "_targets", lambda *pa: calls.append(1))
     with pytest.raises(ValueError):
-        np_.plan(addr(tcp_port=None), role="observer")
+        np_.plan(addr(tcp_port=None), role="backer")
     with pytest.raises(ValueError):
         np_.plan(addr(tcp_port=5632), role="mailbox")
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=5632), role="observer")
     assert calls == []
 
 
