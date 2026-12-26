@@ -809,3 +809,355 @@ def test_n_registrar_run_refuses_tcp_a_wrong_aid_and_another_role_on_p(box, remo
               *passcode(box), "--output", "json")
     assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
     assert listing(os.path.join(p.R, "run")) == ["node.lock"]
+
+
+# ---------------------------------------------------------------------------
+# P8-O and N5 join (W-140): the live observer runtime through kli
+# ---------------------------------------------------------------------------
+#
+# W-138 (the observer worker, lookup plane and driver) joined with W-139 (the
+# run and start adapters and the frozen v5 schemas). P and O are initialized
+# and provisioned through kli, each enrolled as the other's one peer, at a
+# fresh pin of the three-update export. P serves through kli node run; O runs
+# through kli node run (explicit flags, NDJSON) or kli node start / status /
+# stop (a v5 profile). Its sync worker mirrors P over loopback, and an enrolled
+# reader asks signed /bulk/lookup questions with the per-start challenge it
+# reads from R/run/bulk-reader.json.
+
+import threading  # noqa: E402
+from dataclasses import replace  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+READER = "bulk-reader.json"
+UNKNOWN_REGISTRY = "E" + "A" * 43
+
+
+def utc(delta=0.0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=delta)).isoformat(timespec="microseconds")
+
+
+def observing(box, remotes, bulk3, label, *, provision_p=True, captured=-5.0, observed=-1.0):
+    """P and O through kli at bulk3's third update, the pin captured and the
+    issuer KEL observed the given seconds ago; one enrolled reader on O."""
+    pin = replace(bulk3.pin3, capturedUtc=utc(captured))
+    P, O = head(box, "P" + label), head(box, "O" + label)
+    phttp, ohttp = free_port(), free_port()
+    paid, pdoc = init_ok(box, P, "registrar", phttp, None)
+    oaid, odoc = init_ok(box, O, "observer", ohttp, None)
+    pentry, oentry = tc.entry(pdoc, phttp), tc.entry(odoc, ohttp)
+    reader = tc.reader_entry(remotes, "rd-" + label)
+    if provision_p:
+        doc = dict(schema_version="1", operation="provision", role="registrar", aid=paid, prior=None, epoch=E1,
+                   checkpoint=json.loads(br.encodeCheckpoint(pin)), capture=bulk3.m3, peers=[oentry], readers=[],
+                   kel=bulk3.kel, observation=None)
+        ok(bulk_kli(box, PROVISION, P, doc, role="registrar", capture=bulk3.d3), PROVISION, "provision",
+           "registrar", paid, "provisioned")
+    doc = dict(schema_version="1", operation="provision", role="observer", aid=oaid, prior=None, epoch=E1,
+               checkpoint=json.loads(br.encodeCheckpoint(pin)), capture=None, peers=[pentry], readers=[reader],
+               kel=bulk3.kel, observation=[bulk3.issuer, pin.kelSn, pin.kelSaid, utc(observed)])
+    ok(bulk_kli(box, PROVISION, O, doc, role="observer"), PROVISION, "provision", "observer", oaid, "provisioned")
+    child = bulk3.published[0].children[0]
+    return SimpleNamespace(P=P, paid=paid, phttp=phttp, O=O, oaid=oaid, ohttp=ohttp, pin=pin,
+                           reader=remotes.habByName("rd-" + label),
+                           registry=child.sad.get("rd") or child.said, sn=child.sn, said=child.said)
+
+
+class Running:
+    """kli node run --role <role> --output ndjson in a child."""
+
+    def __init__(self, box, R, role, aid, http, duration):
+        self.proc = kli(box, *RUN, *run_argv(R, role, aid, http, None, "--duration", str(duration)),
+                        *passcode(box), "--output", "ndjson", popen=True)
+
+    ready = Foreground.ready
+    finish = Foreground.finish
+    kill = Foreground.kill
+
+
+def check_ready5(data, x):
+    VALID["ready-v5"].validate(data)
+    assert data == {"schema_version": "5", "kind": "keri.node.ready", "role": "observer", "pid": data["pid"],
+                    "generation": data["generation"], "aid": x.oaid, "ports": {"http": x.ohttp, "tcp": None},
+                    "oobis": []}
+    for other in ("ready", "ready-v2", "ready-v3", "ready-v4"):
+        assert not VALID[other].is_valid(data)                       # one role, one version
+    return data
+
+
+def check_stopped5(data, ready):
+    VALID["stopped-v5"].validate(data)
+    assert data == {"schema_version": "5", "kind": "keri.node.stopped", "role": "observer",
+                    "generation": ready["generation"], "aid": ready["aid"], "reason": "duration-expired"}
+
+
+def challenge_file(x, ready):
+    """The per-start challenge: 0600, canonical, this start's generation."""
+    path = os.path.join(x.O, "run", READER)
+    st = os.lstat(path)
+    with open(path, "rb") as f:
+        raw = f.read()
+    doc = json.loads(raw)
+    assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+    assert raw == (json.dumps(doc, separators=(",", ":"), sort_keys=True) + "\n").encode()
+    assert set(doc) == {"aid", "epoch", "generation"} and doc["aid"] == x.oaid
+    assert doc["generation"] == ready["generation"] and len(doc["epoch"]) == 64 and int(doc["epoch"], 16) >= 0
+    assert doc["epoch"] == doc["epoch"].lower()
+    return doc["epoch"]
+
+
+def lookup_request(x, challenge, registry, sn, *, signer=None, dt=None, dst=None):
+    signer = signer or x.reader
+    signed = bw.lookupRequest(sender=signer.pre, sign=lambda raw: signer.sign(raw, indexed=False)[0],
+                              dst=dst or x.oaid, epoch=challenge, nonce=Noncer().qb64, registry=registry, sn=sn,
+                              dt=time.time_ns() // 1000 if dt is None else dt)
+    return signed, bw.encodeRequest(signed, port=x.ohttp, path=bw.LOOKUP_PATH, dst=dst or x.oaid)
+
+
+def ask(x, challenge, registry, sn):
+    """One signed lookup; the verified result, bound to this request and start."""
+    signed, raw = lookup_request(x, challenge, registry, sn)
+    got = bw.decodeResponse(exchange(x.ohttp, raw), limit=bw.LOOKUP_REPLY_MAX)
+    reply = bw.verifyLookupReply(got.body, got.attachment, sender=x.oaid, dst=x.reader.pre)
+    assert reply.request == signed.said and reply.epoch == challenge
+    assert list(reply.result) == list(bw.RESULT_FIELDS)
+    return reply.result
+
+
+def synced(x, challenge, registry, sn, timeout=30.0):
+    """The answer once the startup round has published the mirrored pin."""
+    deadline = time.monotonic() + timeout
+    while True:
+        result = ask(x, challenge, registry, sn)
+        if result["checkpoint"] is not None or time.monotonic() >= deadline:
+            return result
+        time.sleep(0.2)
+
+
+def mirrored(x):
+    """O's committed mirror after the run, read only."""
+    with tc.service_db(x.O) as db:
+        store = mr._MirrorStore(name="svc", headDirPath=x.O).openExisting(readonly=True)
+        try:
+            return mr.openView(baser=store, db=db, checkpoint=x.pin, observation=None).complete
+        finally:
+            store.close()
+
+
+def test_n_o1_o2_live_observer_run_mirrors_p_and_answers_signed_lookups_through_kli(box, remotes, bulk3):
+    x = observing(box, remotes, bulk3, "A")
+    outsider = remotes.habByName("x") or remotes.makeHab(name="x", transferable=False)
+    p = Running(box, x.P, "registrar", x.paid, x.phttp, 60)
+    try:
+        check_ready4(p.ready()["data"], SimpleNamespace(aid=x.paid, http=x.phttp))
+        o = Running(box, x.O, "observer", x.oaid, x.ohttp, 20)
+        try:
+            first = o.ready()
+            assert first["ok"] is True and first["command"] == "kli node run"
+            assert (first["meta"]["record_type"], first["meta"]["sequence"]) == ("item", 0)
+            ready = check_ready5(first["data"], x)
+            assert ready["pid"] == o.proc.pid and o.proc.poll() is None
+            challenge = challenge_file(x, ready)
+
+            # O1 + N: the startup round mirrored P's pin over loopback; O2: answers from the view only
+            result = synced(x, challenge, x.registry, x.sn)
+            assert result["status"] == "observed" and result["eventSaid"] == x.said, result
+            assert result["checkpoint"] == json.loads(br.encodeCheckpoint(x.pin))
+            assert result["verifiedThrough"] == [x.pin.lastMasterSn, x.pin.lastUpdateSaid]
+            assert result["lagBatches"] == 0 and 0 <= result["ageSeconds"] <= 300
+            absent = ask(x, challenge, UNKNOWN_REGISTRY, 0)
+            assert absent["status"] == "absentAtCheckpoint" and absent["eventSaid"] is None
+
+            # O2: forged, duplicate, prior-start, foreign and malformed requests are fixed refusals
+            signed, raw = lookup_request(x, challenge, x.registry, x.sn)
+            assert status_of(exchange(x.ohttp, raw)) == "HTTP/1.1 200"
+            now = time.time_ns() // 1000
+            refusals = {
+                "duplicate": raw,
+                "prior start": lookup_request(x, "0" * 64, x.registry, x.sn)[1],
+                "unenrolled": lookup_request(x, challenge, x.registry, x.sn, signer=outsider)[1],
+                "destination": lookup_request(x, challenge, x.registry, x.sn, dst=outsider.pre)[1],
+                "stale": lookup_request(x, challenge, x.registry, x.sn, dt=now - 31_000_000)[1],
+                "future": lookup_request(x, challenge, x.registry, x.sn, dt=now + 31_000_000)[1],
+                "page path": raw.replace(b"POST /bulk/lookup ", b"POST /bulk/page ", 1),
+                "oversize": b"POST /bulk/lookup HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 16385\r\n\r\n"
+                            + b"{" * 16385,
+                "malformed": b"POST /bulk/lookup HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+            }
+            got = {label: status_of(exchange(x.ohttp, req)) for label, req in refusals.items()}
+            assert got == {"duplicate": "HTTP/1.1 403", "prior start": "HTTP/1.1 403", "unenrolled": "HTTP/1.1 403",
+                           "destination": "HTTP/1.1 403", "stale": "HTTP/1.1 403", "future": "HTTP/1.1 403",
+                           "page path": "HTTP/1.1 400", "oversize": "HTTP/1.1 413",
+                           "malformed": "HTTP/1.1 400"}, got
+            assert o.proc.poll() is None and p.proc.poll() is None    # nothing above ended either node
+
+            code, rest, err = o.finish()
+        finally:
+            o.kill()
+        assert code == 0 and err == "" and len(rest) == 1, (code, err[-600:])
+        final = rest[0]
+        assert (final["meta"]["record_type"], final["meta"]["sequence"], final["meta"]["exit_code"]) == \
+            ("result", 1, 0)
+        check_stopped5(final["data"], ready)
+        released(SimpleNamespace(R=x.O, http=x.ohttp))                 # challenge retired, listener closed
+        assert mirrored(x) == x.pin                                     # the committed mirror outlives the run
+        clean(SimpleNamespace(out=json.dumps(first) + json.dumps(final), err=err), PASS)
+
+        # a restart issues a new challenge; the previous one is refused
+        o = Running(box, x.O, "observer", x.oaid, x.ohttp, 4)
+        try:
+            again = check_ready5(o.ready()["data"], x)
+            fresh = challenge_file(x, again)
+            assert again["generation"] != ready["generation"] and fresh != challenge
+            assert status_of(exchange(x.ohttp, lookup_request(x, challenge, x.registry, x.sn)[1])) == "HTTP/1.1 403"
+            assert synced(x, fresh, x.registry, x.sn)["status"] == "observed"     # resumed from the committed tip
+            code, rest, err = o.finish()
+        finally:
+            o.kill()
+        assert code == 0 and rest[-1]["data"]["kind"] == "keri.node.stopped", (code, err[-600:])
+        released(SimpleNamespace(R=x.O, http=x.ohttp))
+        code, _rest, err = p.finish()
+    finally:
+        p.kill()
+    assert code == 0, err[-600:]
+
+
+class Hung:
+    """A loopback listener on P's enrolled port that accepts and never answers."""
+
+    def __init__(self, port):
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(8)
+        self.sock.settimeout(0.1)
+        self.accepted, self.at, self.stop = [], [], threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            self.at.append(time.monotonic())
+            self.accepted.append(conn)
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(30)
+        for conn in self.accepted:
+            conn.close()
+        self.sock.close()
+
+
+def test_o1_o2_live_reader_flood_during_a_hung_fetch_and_a_quiescent_drain(box, remotes, bulk3):
+    """P's port answers nothing: the startup round's one fetch hangs (at
+    most one page bound). A reader flood during the hang is answered from
+    the previous view (unknown: the mirror is still empty), and opens no
+    connection to P. The run then stops cleanly: the worker joined and
+    the node released. The drain's interruption of a hung fetch is unit
+    tested (tests/app/test_bulkobserving.py)."""
+    x = observing(box, remotes, bulk3, "B", provision_p=False)
+    hung = Hung(x.phttp)
+    try:
+        o = Running(box, x.O, "observer", x.oaid, x.ohttp, 8)
+        try:
+            ready = check_ready5(o.ready()["data"], x)
+            challenge = challenge_file(x, ready)
+            deadline = time.monotonic() + 3
+            while not hung.accepted and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert len(hung.accepted) == 1                             # the startup round's one fetch
+            answers = [ask(x, challenge, UNKNOWN_REGISTRY if i % 2 else x.registry, i) for i in range(12)]
+            inside = time.monotonic() - hung.at[0]
+            assert {a["status"] for a in answers} == {"unknown"}
+            assert inside < br.LIMITS["page_seconds"], inside           # every answer came during the hang
+            assert len(hung.accepted) == 1                             # zero read-driven traffic toward P
+            code, rest, err = o.finish()
+        finally:
+            o.kill()
+    finally:
+        hung.close()
+    assert code == 0 and err == "" and len(rest) == 1, (code, err[-600:])
+    check_stopped5(rest[0]["data"], ready)
+    assert len(hung.accepted) == 1                                     # no retry, no catch-up round
+    released(SimpleNamespace(R=x.O, http=x.ohttp))
+
+
+def test_n_detached_observer_start_status_stop_through_a_v5_profile(box, remotes, bulk3):
+    """A KEL observation 200 s old: the mirrored pin answers stale."""
+    x = observing(box, remotes, bulk3, "C", captured=-250.0, observed=-200.0)
+    p = Running(box, x.P, "registrar", x.paid, x.phttp, 60)
+    try:
+        check_ready4(p.ready()["data"], SimpleNamespace(aid=x.paid, http=x.phttp))
+        profile = private(box, json.dumps({"schema_version": "5", "kind": "keri.node.profile", "role": "observer",
+                                           "head_dir": x.O, "name": "svc", "base": "", "alias": "node",
+                                           "http_port": x.ohttp, "tcp_port": None}).encode())
+        res = kli(box, *START, "--role", "observer", "--node", profile, "--expected-aid", x.oaid, "--yes",
+                  *passcode(box), "--output", "json")
+        assert res.rc == 0 and res.err == "", (res.out, res.err[-800:])
+        ready = check_ready5(res.env["data"], x)
+        stopped = False
+        try:
+            assert ready["pid"] != os.getpid()
+            st = kli(box, "node", "status", "--head-dir", x.O, "--output", "json")
+            assert st.env["data"] == {"schema_version": "1", "kind": "keri.node.status", "state": "ready",
+                                      "pid": ready["pid"], "generation": ready["generation"]}
+            challenge = challenge_file(x, ready)
+            result = synced(x, challenge, x.registry, x.sn)
+            assert result["status"] == "stale" and result["eventSaid"] is None, result
+            assert result["checkpoint"] == json.loads(br.encodeCheckpoint(x.pin))
+            res = kli(box, "node", "stop", "--head-dir", x.O, "--yes", "--generation", ready["generation"],
+                      "--output", "json")
+            assert res.rc == 0 and res.env["data"] == {"schema_version": "1", "kind": "keri.node.stop",
+                                                       "generation": ready["generation"], "state": "stopped"}
+            stopped = True
+        finally:
+            if not stopped:
+                kli(box, "node", "stop", "--head-dir", x.O, "--yes", "--generation", ready["generation"],
+                    "--output", "json")
+        deadline, gone = time.monotonic() + 30, False
+        while not gone and time.monotonic() < deadline:
+            try:
+                os.kill(ready["pid"], 0)
+            except ProcessLookupError:
+                gone = True
+            else:
+                time.sleep(0.1)
+        assert gone, "the detached observer is still alive after stop"
+        st = kli(box, "node", "status", "--head-dir", x.O, "--output", "json")
+        assert st.env["data"]["state"] == "absent"
+        assert listenable(x.ohttp)
+        assert listing(os.path.join(x.O, "run")) == ["node.lock", "node.log"]     # the challenge file retired
+        assert mirrored(x) == x.pin
+        code, _rest, err = p.finish()
+    finally:
+        p.kill()
+    assert code == 0, err[-600:]
+
+
+def test_n_observer_run_refuses_tcp_a_wrong_aid_another_role_and_a_stale_challenge_file(box, remotes, bulk3):
+    x = observing(box, remotes, bulk3, "D", provision_p=False)
+    res = kli(box, *RUN, *run_argv(x.O, "observer", x.oaid, x.ohttp, free_port(), "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_input")["code"] == "INVALID_ARGUMENT"
+    res = kli(box, *RUN, *run_argv(x.O, "observer", x.paid, x.ohttp, None, "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
+    for role in ("registrar", "watcher"):
+        res = kli(box, *RUN, *run_argv(x.O, role, x.oaid, x.ohttp, None, "--duration", "1"),
+                  *passcode(box), "--output", "json")
+        assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
+    stale = os.path.join(x.O, "run", READER)
+    with open(stale, "wb") as f:
+        f.write(b'{"aid":"x","epoch":"0","generation":"0"}\n')
+    os.chmod(stale, 0o600)
+    before = fingerprint(os.path.join(x.O, "run"))
+    res = kli(box, *RUN, *run_argv(x.O, "observer", x.oaid, x.ohttp, None, "--duration", "1"),
+              *passcode(box), "--output", "json")
+    assert failed(res, "invalid_state")["code"] == "INVALID_STATE"
+    assert fingerprint(os.path.join(x.O, "run")) == before            # preserved, never removed or rewritten
+    clean(res, PASS)
+    os.unlink(stale)
+    assert listing(os.path.join(x.O, "run")) == ["node.lock"] and listenable(x.ohttp)

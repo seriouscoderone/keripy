@@ -2,7 +2,8 @@
 
 A bulk registrar (P) holds a read-only copy of one issuer's bulk
 credential publication, which P imports from an export the issuer wrote.
-A bulk observer (O) will later mirror that publication from P. kli sets
+A bulk observer (O) mirrors that publication from P and answers its
+enrolled readers' signed questions about it. kli sets
 up both roles offline, while no node runs, with the same custody commands
 and safeguards as a witness, mailbox or watcher
 ([kli-node-custody.md](kli-node-custody.md)).
@@ -16,8 +17,9 @@ and safeguards as a witness, mailbox or watcher
 
 Once provisioned, P serves its publication to its enrolled observers
 with `kli node run` or `kli node start` and `--role registrar` (see
-"Running the registrar" below). The observer cannot run yet:
-`--role observer` is refused by run and start, so no mirror syncs.
+"Running the registrar" below). O runs the same way with `--role
+observer`: it syncs its mirror from P and answers lookups (see "Running
+the observer").
 
 ## The issuer's export
 
@@ -54,8 +56,8 @@ records, or anything else found in D, counts for nothing.
    32 lowercase hex characters. Give the epoch only to P and its
    observers, offline, and never reuse it.
 4. **Provision P**, passing its manifest and D.
-5. **Provision each observer.** Its mirror stays empty until it first
-   syncs from P, which a later release adds.
+5. **Provision each observer.** Its mirror stays empty until the observer
+   first runs and syncs from P.
 
 ```sh
 kli node init --head-dir /srv/reg/R --name svc --base "" --alias node \
@@ -246,6 +248,112 @@ that whole window and survives a restart, so no request is served twice.
 P serves at most one page at a time per observer and four in total. If P's replay
 store or clock cannot be trusted, P stops serving and the node drains.
 Revise P while it is stopped.
+
+## Running the observer
+
+Write a version 5 profile, for example `obs.json`:
+
+```json
+{"schema_version": "5", "kind": "keri.node.profile", "role": "observer",
+ "head_dir": "/srv/bulk/O", "name": "obs", "base": "", "alias": "o",
+ "http_port": 5671, "tcp_port": null}
+```
+
+```sh
+kli node run --role observer --node obs.json --expected-aid <O> --yes --passcode-fd 3 3<passcode.txt
+```
+
+The profile and address rules are the registrar's, with version 5 and
+role `observer`. `kli node start`, `status` and `stop` work the same way.
+
+Before O reports ready, the run checks, under the node's locks:
+
+- the custody fence is absent, and no `run/bulk-reader.json` is left over
+  from another start (see below);
+- the service binding names exactly this head, name, base, alias, HTTP
+  port and AID, with exactly one registrar;
+- the policy, readers and pin still verify against the accepted KELs;
+- the mirror, opened read-only, holds a sound committed prefix of the
+  pinned publication;
+- the sync worker has taken over the service database and the mirror and
+  published its first view;
+- the listener is bound to the configured port.
+
+Any other outcome is `INVALID_STATE` (exit 5). A damaged mirror is refused
+here, before O contacts P at all. The ready document is version 5 and,
+like P's, has no TCP port and an empty `oobis` list:
+
+```json
+{"schema_version": "5", "kind": "keri.node.ready", "role": "observer", "pid": 42,
+ "generation": "0123456789abcdef0123456789abcdef", "aid": "<O>",
+ "ports": {"http": 5671, "tcp": null}, "oobis": []}
+```
+
+The schemas are `node-ready-v5`, `node-run-result-v5` and
+`node-profile-v5`.
+
+### How O syncs
+
+One sync worker thread owns O's service database and its mirror for the
+whole run. It syncs once at startup and then every 300 seconds. When a
+round is missed, the worker waits for the next one and doesn't catch up.
+
+Each round asks P for the pages after the mirror's committed tip. Each
+page is one signed request on one new loopback connection to P's
+enrolled port: no DNS, no proxy, no redirect and no retry, bounded by a
+5-second page limit. The signature comes from O's keystore, which stays
+with the node's main loop. O verifies each signed reply against its pin
+before writing.
+
+If P is down or slow, O keeps answering from the last complete view. If
+a reply does not verify, or the mirror conflicts with the pin, O answers
+`unknown` or `conflict` until a later round succeeds. Nothing a reader
+does starts a round, delays one or reaches P.
+
+### What O answers
+
+When O becomes ready, it writes `run/bulk-reader.json` under its head
+directory. The file is private (0600) and holds `aid`, `generation`, and
+`epoch`, which is 64 lowercase hex characters drawn fresh for this start:
+
+```json
+{"aid":"<O>","epoch":"<64 hex>","generation":"0123456789abcdef0123456789abcdef"}
+```
+
+A reader enrolled in O's manifest reads the file and puts that `epoch` in
+its signed question. O listens on `127.0.0.1` only, on one route, `POST
+/bulk/lookup`, one request per connection. A question names O, the
+`epoch`, a registry and a sequence number. O answers with one signed
+reply whose `status` is one of:
+
+| Status | Meaning |
+| --- | --- |
+| `observed` | the event at that registry and sequence number is in the mirrored checkpoint; `eventSaid` names it |
+| `absentAtCheckpoint` | the mirrored checkpoint, complete and current, has no such event |
+| `stale` | the capture is over 300 seconds old, the independent KEL observation is over 120 seconds old, the mirror lags the pin, or the KEL has moved past the pin |
+| `unknown` | no complete view yet, a fault, missing or unverifiable KEL evidence, or an unreliable clock |
+| `conflict` | the mirror or the KEL contradicts the pin |
+
+Every refusal has an empty body:
+
+| HTTP | Meaning |
+| --- | --- |
+| 400 | malformed request, wrong method, path or query |
+| 403 | an unenrolled reader, bad signature, wrong destination, an `epoch` from another start, a request time more than 30 seconds off, or a repeated request |
+| 413 | a request over its limit |
+| 503 | O is busy, draining, or its clock went backwards |
+
+O keeps its record of answered requests in memory only, so a restart
+issues a new `epoch`, and a question signed for the old one is refused.
+
+When O stops, it removes `run/bulk-reader.json` before anything else,
+then stops the worker and waits for it to finish. If the worker cannot
+be stopped, O keeps its locks and stores until the process exits. The
+result is then not a clean stop, and its network state is `unknown`. A
+`bulk-reader.json` that is still present at the next start means the
+last run did not stop cleanly. The new start refuses with `INVALID_STATE`
+and leaves the file alone; check that no O process is running, then
+delete it.
 
 ## Exit codes and the fence
 

@@ -397,9 +397,9 @@ def test_gate_a_hosting_roles_are_refused_before_any_open(tmp_path, world, role)
     kli node run refuses the role before touching the provisioned root. After
     the N4 join the registrar is a run role, refused here for its missing
     arguments rather than as an unknown role, still before any open."""
-    # P8-CHO N4 (W-137/Q1): registrar is a run role after the join, so this bare
-    # argv (no address, AID or --yes) is refused as usage, still before any open
-    code = {"registrar": "INVALID_ARGUMENT"}.get(role, "UNSUPPORTED_CAPABILITY")
+    # P8-CHO N4 (W-137/Q1) and N5 (W-140): registrar and observer are run roles after the joins, so
+    # this bare argv (no address, AID or --yes) is refused as usage, still before any open
+    code = {"registrar": "INVALID_ARGUMENT", "observer": "INVALID_ARGUMENT"}.get(role, "UNSUPPORTED_CAPABILITY")
     root = provisioned(tmp_path, world, stage=2)
     before = treeHash(root)
     env = dict(os.environ, PYTHONPATH=str(LIBRARY.parents[2]), HOME=str(tmp_path / "home"),

@@ -52,7 +52,7 @@ SENTINEL = "zzJoinSentinelW75"
 # W-133 reviewed digest at 6c34e6ef (tests/cli/common/test_node_addressing.py), was the P8-P Wave 3
 # W-129 digest 800c165d (the five custody leaves; W-128 at cab2c0ad), and before it the W1 join W-119
 # 0840c7db digest ac09b47b
-PARENT_CATALOG_REVISION = "1a7717388a12f156711d0c10184e3ee925cec9f7a6211d0fa185829ff1ecd76a"
+PARENT_CATALOG_REVISION = "65eac37058818b4297ca554c56ecdeccb8d08565cbfd8faabf7a882977eebfaa"   # P8-O and N5 join (W-140), was 1a771738
 # reviewed digest (tests/cli/common/test_node_addressing.py), was the M1 join W-104 f28b36e4 digest 4910cb62,
 # and before it the Wave D Join W-91 e9567bb2 digest 0b0e34a8
 NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)

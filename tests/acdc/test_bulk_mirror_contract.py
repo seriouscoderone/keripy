@@ -187,9 +187,9 @@ def test_gate_a_hosting_roles_are_refused_on_both_roots(tmp_path, world, stages,
     refuses each hosting role before touching either provisioned root. After
     the N4 join the registrar is a run role, refused here for its missing
     arguments rather than as an unknown role, still before any open."""
-    # P8-CHO N4 (W-137/Q1): registrar is a run role after the join, so this bare
-    # argv (no address, AID or --yes) is refused as usage, still before any open
-    code = {"registrar": "INVALID_ARGUMENT"}.get(role, "UNSUPPORTED_CAPABILITY")
+    # P8-CHO N4 (W-137/Q1) and N5 (W-140): registrar and observer are run roles after the joins, so
+    # this bare argv (no address, AID or --yes) is refused as usage, still before any open
+    code = {"registrar": "INVALID_ARGUMENT", "observer": "INVALID_ARGUMENT"}.get(role, "UNSUPPORTED_CAPABILITY")
     mirror = h1(mirrorRoot(tmp_path, world, replay=world.replay2), world, stages)
     for index, root in enumerate((stages.two, mirror)):
         before = treeHash(root)

@@ -209,6 +209,22 @@ HN4_MODULES = ("keri/app/bulkwiring.py", "keri/app/bulkserving.py", "keri/cli/se
                "keri/cli/common/schemas/node-profile-v4.schema.json",
                "keri/cli/common/schemas/node-ready-v4.schema.json",
                "keri/cli/common/schemas/node-run-result-v4.schema.json")
+# P8-O and N5 join (W-140): the observer worker and lookup plane, its driver and the v5 schemas ship the same way
+ON5_MODULES = ("keri/app/bulkobserving.py", "keri/acdc/mirroring.py", "keri/cli/services/node_observer.py",
+               "keri/cli/services/node_runtime.py", "keri/cli/services/node_admission.py",
+               "keri/cli/commands/node/run.py", "keri/cli/commands/node/run.spec.json",
+               "keri/cli/commands/node/start.py", "keri/cli/commands/node/start.spec.json",
+               "keri/cli/common/schemas/node-profile-v5.schema.json",
+               "keri/cli/common/schemas/node-ready-v5.schema.json",
+               "keri/cli/common/schemas/node-run-result-v5.schema.json")
+# P8-CHO §N: the frozen v5 digests (one final LF included)
+ON5_SCHEMA_DIGESTS = {
+    "keri/cli/common/schemas/node-profile-v5.schema.json":
+        "f7290c499f991cefecb466ee30ee8d6af3bf82eceaa5e78fe808e12ebacb253e",
+    "keri/cli/common/schemas/node-ready-v5.schema.json":
+        "fb56d1140e2caad6ecb1fd8ff68149c5356086d95e195ffbee1dab5acc77a504",
+    "keri/cli/common/schemas/node-run-result-v5.schema.json":
+        "0e8b420c185e3cd8d6738529db150e628571ea9e4aa1ee34dd34a8f749ff52f6"}
 # P8-CHO §N: the frozen v4 digests (one final LF included)
 HN4_SCHEMA_DIGESTS = {
     "keri/cli/common/schemas/node-profile-v4.schema.json":
@@ -232,8 +248,8 @@ def _installed_python(built, code):
                           env=_pkg._cold_env(built["home"]))
 
 
-@pytest.mark.parametrize("modules", [M1_MODULES, W1_MODULES, P8_MODULES, CHO_MODULES, HN4_MODULES],
-                         ids=["m1", "w1", "p8", "cho", "hn4"])
+@pytest.mark.parametrize("modules", [M1_MODULES, W1_MODULES, P8_MODULES, CHO_MODULES, HN4_MODULES, ON5_MODULES],
+                         ids=["m1", "w1", "p8", "cho", "hn4", "on5"])
 def test_f7_wheel_sdist_and_install_carry_the_service_modules_byte_for_byte(built, modules):
     local = {rel: (ROOT / "src" / rel).read_bytes() for rel in modules}
     with zipfile.ZipFile(built["wheel"]) as z:
@@ -254,8 +270,9 @@ def test_f7_the_installed_catalog_has_eleven_node_leaves_and_five_custody_roles(
     ones. P8-CHO C and B join (W-134): the registrar and observer revise
     leaves join them, and init and provision offer the two bulk roles after
     the three service roles. P8-H and N4 join (W-137): run and start offer
-    the registrar after the three, with ready v4 appended; the observer
-    waits for N5. No other node leaf exists."""
+    the registrar after the three, with ready v4 appended. P8-O and N5 join
+    (W-140): then the observer, with ready v5 appended. No other node leaf
+    exists."""
     r = _installed_kli(built, ["capabilities", "--output", "json"])
     assert r.returncode == 0 and r.stderr == "", r.stderr[-400:]
     paths = sorted(" ".join(d["path"]) for d in json.loads(r.stdout)["data"]["commands"])
@@ -273,11 +290,13 @@ def test_f7_the_installed_catalog_has_eleven_node_leaves_and_five_custody_roles(
         assert r.returncode == 0, r.stderr[-400:]
         d = json.loads(r.stdout)["data"]
         assert d["input_schema"]["properties"]["role"] == {"type": "string",
-                                                           "enum": ["witness", "mailbox", "watcher", "registrar"],
+                                                           "enum": ["witness", "mailbox", "watcher", "registrar",
+                                                                    "observer"],
                                                            "default": "witness"}
         ready = d["item_schema"] if leaf == "run" else d["result_schema"]
         assert [b["$id"] for b in ready["anyOf"]] == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
-                                                      "urn:keri:kli:node-ready:3", "urn:keri:kli:node-ready:4"]
+                                                      "urn:keri:kli:node-ready:3", "urn:keri:kli:node-ready:4",
+                                                      "urn:keri:kli:node-ready:5"]
     r = _installed_kli(built, ["node", "run", "--role", "watcher", "--head-dir", "/virtual/m1", "--name", "a",
                                "--base", "", "--alias", "b", "--http", "5999", "--no-tcp", "--expected-aid", "BAAA",
                                "--yes", "--output", "json"])
@@ -291,6 +310,12 @@ def test_f7_the_installed_catalog_has_eleven_node_leaves_and_five_custody_roles(
     env = json.loads(r.stdout)
     assert r.returncode == 8 and env["error"]["code"] == "INPUT_REQUIRED", env["error"]     # enabled since W-137
     assert not os.path.exists("/virtual/p1")
+    r = _installed_kli(built, ["node", "run", "--role", "observer", "--head-dir", "/virtual/o1", "--name", "a",
+                               "--base", "", "--alias", "b", "--http", "5997", "--no-tcp", "--expected-aid", "BAAA",
+                               "--yes", "--output", "json"])
+    env = json.loads(r.stdout)
+    assert r.returncode == 8 and env["error"]["code"] == "INPUT_REQUIRED", env["error"]     # enabled since W-140
+    assert not os.path.exists("/virtual/o1")
 
 
 def test_f7_the_installed_watcher_library_imports_with_the_cli_poisoned(built):
@@ -352,8 +377,8 @@ def test_f7_the_installed_mailbox_driver_imports_no_cli_layer_by_ast(built):
     assert mods == {"os", "hio.core", "...app", "...app.storing", "...kering"}, mods
 
 
-@pytest.mark.parametrize("digests", [P8_SCHEMA_DIGESTS, CHO_SCHEMA_DIGESTS, HN4_SCHEMA_DIGESTS],
-                         ids=["p8", "cho", "hn4"])
+@pytest.mark.parametrize("digests", [P8_SCHEMA_DIGESTS, CHO_SCHEMA_DIGESTS, HN4_SCHEMA_DIGESTS, ON5_SCHEMA_DIGESTS],
+                         ids=["p8", "cho", "hn4", "on5"])
 def test_p8_f0_the_frozen_custody_schemas_keep_their_digests_in_source_wheel_sdist_and_install(built, digests):
     """P8-P F0: the two section D resources hash to the frozen digests in the
     source tree, the wheel, the wheel rebuilt from the sdist, the sdist and
