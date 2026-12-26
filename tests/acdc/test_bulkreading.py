@@ -200,7 +200,7 @@ def policyFor(root, aid, world, pin, peers):
 
 def provision(root, world, *, pin, batches, rows, replay, peers=None, policy=None, cf=b"{}",
               records=None, head=None, extraHabs=(), observerKel=True, tables=(),
-              rawPolicy=None):
+              rawPolicy=None, transferable=True):
     """Build P's root R offline (fixture only). Returns P's service AID.
 
     policy may be a callable receiving the default dict and returning the
@@ -210,7 +210,7 @@ def provision(root, world, *, pin, batches, rows, replay, peers=None, policy=Non
     root.mkdir(parents=True)
     root = Path(os.path.realpath(root))
     with habery(root) as ph:
-        hab = ph.makeHab(name=NAME)
+        hab = ph.makeHab(name=NAME, transferable=transferable)
         for name in extraHabs:
             ph.makeHab(name=name)
         ph.psr.parse(ims=bytearray(replay))
