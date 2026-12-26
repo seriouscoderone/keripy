@@ -182,6 +182,83 @@ _BRANCHES = {
 }
 
 
+# W-132 · P8-CHO §B, M: the hosted bulk registrar and observer branches.
+# Structure here; codecs, evidence, pins and stores in bulk_precheck.
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_DIGEST = re.compile(r"[A-Za-z0-9_-]{44}|[A-Za-z0-9_-]{88}")
+_NONCE = re.compile(r"[A-Za-z0-9_-]{4,88}")
+_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}\+00:00")
+KEL_MAX = 512                      # bulkreading.LIMITS["kel_events"]
+KEL_FRAME_MAX = 16 * 1024          # bulkreading.LIMITS["kel_event_bytes"]
+PEERS_MAX = 8                      # bulkreading.LIMITS["peers"]
+BULK_ROLES = {"registrar": "publication", "observer": "observer"}
+
+
+def _digest(value):
+    return type(value) is str and _DIGEST.fullmatch(value) is not None
+
+
+def _nat(value, lo=0):
+    return type(value) is int and lo <= value <= _INT_MAX
+
+
+def _utc(value):
+    return type(value) is str and _UTC.fullmatch(value) is not None
+
+
+def _checkpoint9(value):
+    return (type(value) is list and len(value) == 9 and _token(value[0]) and _digest(value[1])
+            and type(value[2]) is str and _NONCE.fullmatch(value[2]) is not None and _nat(value[3], 1)
+            and _digest(value[4]) and _digest(value[5]) and _nat(value[6]) and _digest(value[7])
+            and _utc(value[8]))
+
+
+def _peer(value):
+    _closed(value, ("aid", "http", "end", "loc", "evidence"))
+    return (_token(value["aid"]) and _port(value["http"]) and _token(value["end"]) and _token(value["loc"])
+            and _seq(value["evidence"], 3, 3, _frame) is not None)
+
+
+def _reader(value):
+    _closed(value, ("aid", "evidence"))
+    return _token(value["aid"]) and _seq(value["evidence"], 1, 1, _frame) is not None
+
+
+def _peers(value, lo, hi):
+    _seq(value, lo, hi, _peer)
+    _sorted_unique([p["aid"] for p in value])
+    return True
+
+
+def _readers(value, lo, hi):
+    _seq(value, lo, hi, _reader)
+    _sorted_unique([r["aid"] for r in value])
+    return True
+
+
+def _observation(value):
+    return (type(value) is list and len(value) == 4 and _token(value[0]) and _nat(value[1])
+            and _token(value[2]) and _utc(value[3]))
+
+
+def _bulk_branch(revise, registrar):
+    return {"prior": _epoch if revise else (lambda v: v is None), "epoch": _epoch, "checkpoint": _checkpoint9,
+            "capture": (lambda v: type(v) is str and _HEX64.fullmatch(v) is not None) if registrar
+            else (lambda v: v is None),
+            "peers": (lambda v: _peers(v, 1, PEERS_MAX)) if registrar else (lambda v: _peers(v, 1, 1)),
+            "readers": (lambda v: _readers(v, 0, 0)) if registrar else (lambda v: _readers(v, 1, PEERS_MAX)),
+            "kel": lambda v: _seq(v, 1, KEL_MAX, _frame) is not None,
+            "observation": (lambda v: v is None) if registrar else _observation}
+
+
+_BRANCHES.update({
+    ("provision", "registrar"): _bulk_branch(False, True),
+    ("provision", "observer"): _bulk_branch(False, False),
+    ("registrar-revise", "registrar"): _bulk_branch(True, True),
+    ("observer-revise", "observer"): _bulk_branch(True, False),
+})
+
+
 def _grants(value, lo):
     _seq(value, lo, 32, _grant)
     _sorted_unique([g["recipient"] for g in value])
@@ -833,4 +910,225 @@ def provision_client(*, db, doc, aid):
     try:
         return watchclient.provisionClient(db=db, bindings=[dict(b) for b in doc["bindings"]])
     except watchclient.WatcherClientError:
+        raise BranchError() from None
+
+
+# ---------------------------------------------------------------------------
+# W-132 · P8-CHO §B: hosted bulk registrar (P) and observer (O)
+# ---------------------------------------------------------------------------
+
+def _peer_allow(doc, aid):
+    """Each peer's three P8-P enrollment frames in enrollment order: its
+    single-key nontransferable inception, its self controller end reply and
+    its exact loopback HTTP location, SAIDs equal to end and loc."""
+    from ...kering import Roles
+    expected = {}
+    for peer in doc["peers"]:
+        for index, text in enumerate(peer["evidence"]):
+            expected[text] = (peer, index)
+
+    def allow(text):
+        def check(serder, dom):
+            peer, index = expected[text]
+            pre = peer["aid"]
+            if index == 0:
+                return (serder.ilk == "icp" and serder.pre == pre and _single_key_nontransferable(serder)
+                        and len(dom.sigers) == 1 and not dom.cigars and not dom.wigers)
+            a = serder.ked.get("a")
+            if serder.ilk != "rpy" or not isinstance(a, dict) or not _sole_cigar(dom, pre):
+                return False
+            if index == 1:
+                ok = (serder.ked.get("r") == "/end/role/add" and a == dict(cid=pre, role=Roles.controller, eid=pre)
+                      and serder.said == peer["end"])
+            else:
+                ok = (serder.ked.get("r") == "/loc/scheme"
+                      and a == dict(eid=pre, scheme="http", url=loopback("http", peer["http"]))
+                      and serder.said == peer["loc"])
+            return pre if ok else False
+        return check
+    return allow
+
+
+def _reader_allow(serder, dom, pre):
+    return (serder.ilk == "icp" and serder.pre == pre and _single_key_nontransferable(serder)
+            and len(dom.sigers) == 1 and not dom.cigars and not dom.wigers)
+
+
+def _kel_allow(issuer, sn, frame):
+    """The issuer's own key events in order: no delegation, no receipts-only
+    message, at most KEL_FRAME_MAX bytes, witness signatures riding on the
+    event frame."""
+    def allow(serder, dom):
+        return (len(frame) <= KEL_FRAME_MAX and serder.ilk in ("icp", "rot", "ixn") and serder.pre == issuer
+                and serder.sn == sn and len(dom.sigers) >= 1 and not dom.cigars and not dom.tsgs
+                and not serder.ked.get("di"))
+    return allow
+
+
+def _proven(texts, allow_of):
+    out, total = [], 0
+    for index, text in enumerate(texts):
+        raw, dom = verify_frame(text)
+        total += len(raw)
+        if total > EVIDENCE_MAX:
+            raise EvidenceError()
+        verdict = allow_of(index, text, raw)(dom.serder, dom)
+        if verdict is False or verdict is None:
+            raise EvidenceError()
+        out.append((raw, dom.serder, verdict))
+    return out
+
+
+def _checkpoint_of(doc):
+    from ...acdc import bulkreading as br
+    try:
+        return br.decodeCheckpoint(json.dumps(doc["checkpoint"], separators=(",", ":"),
+                                              ensure_ascii=False).encode("utf-8"))
+    except br.BulkReadError:
+        raise BranchError() from None
+
+
+def bulk_precheck(*, db, doc, aid, role, http, now, capture=None, old=None):
+    """Every read-only refusal of a bulk provision or revise, before the
+    passcode and any fence: closed codecs, the pin, identities (no
+    collisions, self grants, issuer peers or duplicate ports), every frame
+    proven for its party and position, the issuer KEL through the pin, the
+    observation, the capture survey against the authenticated digest (P),
+    and for revise (old: the verified bulkpolicy.ServiceState) the same
+    root, issuer, master and tree, the expected epoch and no rollback.
+    Returns the pinned Checkpoint."""
+    from ...acdc import bulkcapture as bc
+    from ...acdc import bulkpolicy as bp
+    from ...acdc import bulkreading as br
+    if role not in BULK_ROLES or (role == "registrar") != (capture is not None):
+        raise BranchError()
+    checkpoint = _checkpoint_of(doc)
+    issuer = checkpoint.issuer
+    peers = [p["aid"] for p in doc["peers"]]
+    readers = [r["aid"] for r in doc["readers"]]
+    parties = [aid, issuer, *peers, *readers]
+    if len(set(parties)) != len(parties):
+        raise BranchError()                      # identity collision or self grant
+    ports = [http] + [p["http"] for p in doc["peers"]]
+    if len(set(ports)) != len(ports):
+        raise BranchError()                      # every service listens on 127.0.0.1
+    if bp._micros(checkpoint.capturedUtc) > now:
+        raise BranchError()
+    try:
+        _proven([t for p in doc["peers"] for t in p["evidence"]],
+                lambda i, text, raw, allow=_peer_allow(doc, aid): allow(text))
+        for r in doc["readers"]:
+            _proven(r["evidence"], lambda i, text, raw, pre=r["aid"]: (
+                lambda serder, dom: _reader_allow(serder, dom, pre)))
+        kel = _proven(doc["kel"], lambda i, text, raw: _kel_allow(issuer, i, raw))
+    except EvidenceError:
+        raise BranchError() from None
+    if len(kel) <= checkpoint.kelSn or kel[checkpoint.kelSn][1].said != checkpoint.kelSaid:
+        raise BranchError()                      # the KEL must reach the pinned event
+    for sn, (_raw, serder, _v) in enumerate(kel):
+        dig = db.kels.getLast(keys=issuer, on=sn) if db.kevers.get(issuer) is not None else None
+        if dig is not None and (dig.decode() if isinstance(dig, (bytes, memoryview)) else dig) != serder.said:
+            raise BranchError()                  # never a different accepted history
+    kever = db.kevers.get(issuer)
+    if kever is not None and kever.sn >= len(kel):
+        raise BranchError()                      # no KEL regression
+    if role == "observer":
+        o_issuer, o_sn, o_said, o_utc = doc["observation"]
+        if (o_issuer != issuer or o_sn < checkpoint.kelSn or o_sn >= len(kel) or kel[o_sn][1].said != o_said
+                or bp._micros(o_utc) > now or bp._micros(o_utc) < bp._micros(checkpoint.capturedUtc)):
+            raise BranchError()
+    else:
+        try:
+            survey = bc.surveyCapture(directory=capture, manifest=doc["capture"])
+        except bc.CaptureError:
+            raise BranchError() from None
+        if (survey.issuer != issuer or survey.master != checkpoint.masterRipSaid
+                or survey.height != checkpoint.lastMasterSn):
+            raise BranchError()
+    if old is not None:
+        p = old.policy
+        before = br.decodeCheckpoint(json.dumps(p["checkpoint"], separators=(",", ":")).encode("utf-8"))
+        if (doc["prior"] != p["epoch"] or doc["epoch"] == p["epoch"] or p["aid"] != aid
+                or p["issuer"] != issuer or p["master"] != checkpoint.masterRipSaid or before.tuid != checkpoint.tuid
+                or checkpoint.lastMasterSn < before.lastMasterSn or checkpoint.kelSn < before.kelSn
+                or (checkpoint.lastMasterSn == before.lastMasterSn and checkpoint != before)
+                or old.binding["http"] != http):
+            raise BranchError()
+    return checkpoint
+
+
+def provision_bulk(*, db, doc, ctx, role, checkpoint, now, capture=None, revise=False):
+    """Under the applying fence on the writable Baser: import the issuer
+    KEL, peer and reader evidence one proven message at a time, verify each
+    peer's endpoint authorization and exact loopback location, then the
+    registry (P: import the verified capture; O provision: an empty exact
+    mirror), and last the three bulk Baser tables in one commit. Returns
+    the written bulkpolicy.ServiceState."""
+    from ...acdc import bulkpolicy as bp
+    from ...kering import Roles
+    issuer = checkpoint.issuer
+    try:
+        for sn, text in enumerate(doc["kel"]):
+            import_evidence(db, [text], allow=_kel_allow(issuer, sn, _decode(text)))
+        allow = _peer_allow(doc, ctx["aid"])
+        for peer in doc["peers"]:
+            for text in peer["evidence"]:
+                import_evidence(db, [text], allow=allow(text))
+        for r in doc["readers"]:
+            import_evidence(db, r["evidence"], allow=lambda serder, dom, pre=r["aid"]: _reader_allow(serder, dom, pre))
+    except EvidenceError:
+        raise BranchError() from None
+    for peer in doc["peers"]:
+        end = db.ends.get(keys=(peer["aid"], Roles.controller, peer["aid"]))
+        loc = db.locs.get(keys=(peer["aid"], "http"))
+        if (end is None or end.allowed is not True or loc is None or loc.url != loopback("http", peer["http"])
+                or db.rpys.get(keys=(peer["end"],)) is None or db.rpys.get(keys=(peer["loc"],)) is None):
+            raise BranchError()
+    service = bp.Service(root=ctx["root"], root_dev=ctx["root_dev"], root_ino=ctx["root_ino"], name=ctx["name"],
+                         base=ctx["base"], alias=ctx["alias"], aid=ctx["aid"])
+    prole = BULK_ROLES[role]
+    try:
+        if role == "registrar":
+            bp.importCapture(headDirPath=ctx["root"], name=ctx["name"], base=ctx["base"], db=db, directory=capture,
+                             manifest=doc["capture"], checkpoint=checkpoint)
+        elif not revise:
+            bp.createMirror(headDirPath=ctx["root"], name=ctx["name"], base=ctx["base"])
+        policy = bp.policyBytes(service, role=prole, epoch=doc["epoch"], issuer=issuer,
+                                master=checkpoint.masterRipSaid, peers=[p["aid"] for p in doc["peers"]],
+                                checkpoint=checkpoint)
+        binding = bp.bindingBytes(aid=ctx["aid"], epoch=doc["epoch"], http=ctx["http"],
+                                  peers=[dict(aid=p["aid"], http=p["http"], end=p["end"], loc=p["loc"])
+                                         for p in doc["peers"]],
+                                  readers=[r["aid"] for r in doc["readers"]], observation=doc["observation"],
+                                  capture=doc["capture"])
+        return bp.writeService(db, role=prole, policy=policy, binding=binding, now=now, revise=revise)
+    except bp.BulkPolicyError:
+        raise BranchError() from None
+
+
+def verify_bulk(*, db, role, ctx, checkpoint, state):
+    """Read-only on fresh instances: the same service state, then P's
+    publication reopened read-only and verified against its pin and grant,
+    or O's mirror with its observer policy and a clean rebuild."""
+    from ...acdc import bulkpolicy as bp
+    from ...acdc import bulkreading as br
+    from ...acdc import mirroring as mr
+    prole = BULK_ROLES[role]
+    try:
+        again = bp.readService(db, role=prole)
+        if again != state:
+            raise BranchError()
+        if role == "registrar":
+            bp.verifyPublication(headDirPath=ctx["root"], name=ctx["name"], base=ctx["base"], db=db,
+                                 checkpoint=checkpoint)
+            return
+        store = mr._MirrorStore(name=ctx["name"], base=ctx["base"], headDirPath=ctx["root"])
+        try:
+            store.openExisting()
+            bp.readObserverPolicy(db, store, checkpoint)
+            budget = br._budget(None)
+            mr._rebuild(store, db, checkpoint, budget, mr._Meter(budget, budget.rebuild_seconds))
+        finally:
+            store.close()
+    except (bp.BulkPolicyError, br.BulkReadError, mr.MirrorError):
         raise BranchError() from None

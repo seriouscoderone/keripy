@@ -37,15 +37,20 @@ _KEYS = frozenset(("v", "phase", "operation", "role", "nonce", "root", "root_dev
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _AID = re.compile(r"[A-Za-z0-9_-]{44}")
 _SERVICE_ROLES = ("witness", "mailbox", "watcher")
+# W-132 · P8-CHO §B: the hosted bulk registrar (P) and observer (O) join the
+# fence role set with their own revise operations; no role changes.
+_BULK_ROLES = ("registrar", "observer")
 # (phase, operation) -> roles. creating and awaiting belong to init only;
 # applying to every other operation.
 _SHAPES = {
-    ("creating", "init"): _SERVICE_ROLES,
-    ("awaiting", "init"): _SERVICE_ROLES,
-    ("applying", "provision"): _SERVICE_ROLES,
+    ("creating", "init"): _SERVICE_ROLES + _BULK_ROLES,
+    ("awaiting", "init"): _SERVICE_ROLES + _BULK_ROLES,
+    ("applying", "provision"): _SERVICE_ROLES + _BULK_ROLES,
     ("applying", "client-provision"): ("client",),
     ("applying", "mailbox-revise"): ("mailbox",),
     ("applying", "mailbox-deny"): ("mailbox",),
+    ("applying", "registrar-revise"): ("registrar",),
+    ("applying", "observer-revise"): ("observer",),
 }
 _PORTED = frozenset(("init", "provision"))
 
@@ -351,14 +356,21 @@ from .node_planning import custody_targets as _custody_targets
 from .types import ExecutionBudget, Observation, ServiceOutcome
 
 _OPERATIONS = {
-    "init": _SERVICE_ROLES,
-    "provision": _SERVICE_ROLES,
+    "init": _SERVICE_ROLES + _BULK_ROLES,
+    "provision": _SERVICE_ROLES + _BULK_ROLES,
     "client-provision": ("client",),
     "mailbox-revise": ("mailbox",),
     "mailbox-deny": ("mailbox",),
+    "registrar-revise": ("registrar",),
+    "observer-revise": ("observer",),
 }
 _FINAL = {"init": "pending", "provision": "provisioned", "client-provision": "provisioned",
-          "mailbox-revise": "revised", "mailbox-deny": "denied"}
+          "mailbox-revise": "revised", "mailbox-deny": "denied", "registrar-revise": "revised",
+          "observer-revise": "revised"}
+# The two branches that take the borrowed export directory D (P import).
+_CAPTURED = frozenset({("provision", "registrar"), ("registrar-revise", "registrar")})
+_FD_MAX = 2 ** 31 - 1
+_UP_MAX = 256                        # ".." steps at most when proving D is not below R
 _LOCK_WAIT = 5.0                     # seconds of lock wait at most, clipped to the budget
 _PASSCODE = re.compile(r"[A-Za-z0-9_-]{21}")
 
@@ -372,7 +384,7 @@ _DEADLINE = ("deadline", "OPERATION_TIMEOUT")
 _INTERRUPTED = ("interrupted", "INTERRUPTED")
 _CLEANUP = ("internal", "CLEANUP_FAILED")
 _PAIRS = _nc._RUN_PAIRS | frozenset({_NO_PASSCODE})
-_SERVICE_TABLES = (b"w1.", b"m1policy.", b"w1client.", b"bulkpolicy.")
+_SERVICE_TABLES = (b"w1.", b"m1policy.", b"w1client.", b"bulkpolicy.", b"bulkbind.", b"bulkseen.")
 _DENY = "mailbox-deny.json"
 
 
@@ -462,17 +474,28 @@ def _refused(pair):
     return _nc._refused(pair)
 
 
-def execute(request, *, passcode, budget, select_root, export):
+def execute(request, *, passcode, budget, select_root, export, capture=None):
     """Run one offline custody operation. Returns one ServiceOutcome whose
     value is exactly {schema_version, operation, role, aid, state} on
     success. Nothing is invoked and no I/O happens before validation,
-    consent and secret selection; no passcode is read before both locks."""
+    consent and secret selection; no passcode is read before both locks.
+
+    capture (W-132 · P8-CHO §B) is the borrowed export directory D of C: a
+    plain int descriptor (3..2**31-1, never a bool), required on registrar
+    provision and registrar-revise and refused on every other branch. The
+    service rechecks it, opens below it only relative and no-follow and
+    never closes it."""
     if (type(request) is not CustodyRequest or type(budget) is not ExecutionBudget or not callable(select_root)
             or not (passcode is None or callable(passcode))):
         return _refused(_INVALID_INPUT)
     try:
         cplan = custody_plan(request)
     except (TypeError, ValueError):
+        return _refused(_INVALID_INPUT)
+    if (request.operation, request.role) in _CAPTURED:
+        if type(capture) is not int or not 3 <= capture <= _FD_MAX:
+            return _refused(_INVALID_INPUT)
+    elif capture is not None:
         return _refused(_INVALID_INPUT)
     if (request.operation == "init") != callable(export) or not (export is None or callable(export)):
         return _refused(_INVALID_INPUT)
@@ -492,7 +515,7 @@ def execute(request, *, passcode, budget, select_root, export):
             return _refused(_INVALID_INPUT)
         if (doc["operation"], doc["role"], doc["aid"]) != (request.operation, request.role, request.expected_aid):
             return _refused(_INVALID_INPUT)
-    return _Custody(request, cplan, doc, budget, select_root, passcode, export).execute(None)
+    return _Custody(request, cplan, doc, budget, select_root, passcode, export, capture).execute(None)
 
 
 class _Once:
@@ -512,10 +535,12 @@ class _Once:
 class _Custody(_nc._Run):
     """One offline custody invocation after validation and consent."""
 
-    def __init__(self, request, cplan, doc, budget, select_root, passcode, export):
+    def __init__(self, request, cplan, doc, budget, select_root, passcode, export, capture=None):
         super().__init__(cplan, budget, select_root, _LOCK_WAIT, pairs=_PAIRS, role=request.role)
         self.request, self.doc = request, doc
         self.passcode, self.export = passcode, export
+        self.capture, self.capture_key = capture, None    # borrowed: never closed here
+        self.bulk = None                 # (checkpoint, written state) of a bulk branch
         self.head_fds, self.head_keys = [], []
         self.expect = None               # (key, raw) of the fence this session currently expects
         self.effects = False             # a lasting store or fence change happened
@@ -708,6 +733,8 @@ class _Custody(_nc._Run):
         """fsync R and every directory on every target path below it."""
         seen = set()
         for _kind, path in self.plan.targets:
+            if _kind == "acdc" and self.request.operation == "init":
+                continue                       # the bulk registry is created at provision
             rel = path[len(self.plan.address.head_dir) + 1:].split("/")
             for depth in range(len(rel) - 1 if _kind == "cf" else len(rel)):
                 sub = "/".join(rel[:depth + 1])
@@ -758,6 +785,8 @@ class _Custody(_nc._Run):
             raise _nc._Stop(_nc._INTERNAL) from None
         self.checkpoint()
         for kind, _path in self.plan.targets:
+            if kind == "acdc":
+                continue                       # the bulk registry: keri.acdc.bulkpolicy, exactly
             self.check()
             self.uncertain = True             # a native open may create or change lock.mdb
             self.inspection.open_one(kind)
@@ -979,10 +1008,17 @@ class _Custody(_nc._Run):
                                          or not _mailbox_empty(probes["mbx"])))
                 or _deny_present(self.head_fd)):
             raise _nc._Stop(_nc._CHANGED)
+        checkpoint = None
         if r.role == "mailbox":
             _ne.mailbox_precheck(db=db, doc=self.doc, aid=r.expected_aid)
         elif r.role == "watcher":
             _ne.watcher_precheck(db=db, doc=self.doc, aid=r.expected_aid)
+        elif r.role in _BULK_ROLES:
+            if self.acdc_present():
+                raise _nc._Stop(_nc._CHANGED)  # the registry is created here, exclusively
+            self.check_capture()
+            checkpoint = _ne.bulk_precheck(db=db, doc=self.doc, aid=r.expected_aid, role=r.role, http=rec["http"],
+                                           now=_utc_micros(), capture=self.capture)
         secret = self.consume()
         try:
             self.verifies(ks, secret)
@@ -992,7 +1028,9 @@ class _Custody(_nc._Run):
         self.inspection.close_probes()
         applying = dict(rec, phase="applying", operation="provision")
         self.replace(rec, applying)
-        if r.role != "witness":
+        if r.role in _BULK_ROLES:
+            self.apply_bulk(http=rec["http"], checkpoint=checkpoint, revise=False)
+        elif r.role != "witness":
             ctx = self.context(http=rec["http"])
             self.uncertain = True
             stores = self.inspection.open_writable()
@@ -1048,12 +1086,15 @@ class _Custody(_nc._Run):
                     raise _nc._Stop(_nc._CHANGED)
                 for grant in b.grants:
                     mailboxing.checkGrant(db, b.aid, grant)
-            else:
+            elif r.role == "watcher":
                 b = watchserving.checkWatcherProvisioned(db=db)
                 if (b.aid, b.root, b.name, b.base, b.alias, b.http_port, b.controller, b.grant_said) != (
                         ctx["aid"], ctx["root"], ctx["name"], ctx["base"], ctx["alias"], http,
                         self.doc["controller"], self.doc["grant_said"]):
                     raise _nc._Stop(_nc._CHANGED)
+            elif r.role in _BULK_ROLES:
+                checkpoint, state = self.bulk
+                _ne.verify_bulk(db=db, role=r.role, ctx=ctx, checkpoint=checkpoint, state=state)
         except (mailboxing.MailboxPolicyError, watchserving.WatcherPolicyError):
             raise _nc._Stop(_nc._CHANGED) from None
         self.close_now(closers)
@@ -1190,6 +1231,150 @@ class _Custody(_nc._Run):
         self.verify_mailbox(old.epoch, digest)
         self.finish(applying)
         self.done(r.expected_aid)
+
+
+    # -- hosted bulk registrar and observer (W-132 · P8-CHO §B) ---------------------
+
+    def acdc_present(self):
+        """True when anything exists at the exact bulk registry path, walked
+        no-follow from R; an unsafe component refuses."""
+        rel = dict(self.plan.targets)["acdc"][len(self.request.head_dir) + 1:].split("/")
+        fds = []
+        try:
+            parent = self.head_fd
+            for comp in rel[:-1]:
+                try:
+                    fd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                except FileNotFoundError:
+                    return False
+                except OSError:
+                    raise _nc._Stop(_nc._UNSAFE_PATH) from None
+                fds.append(fd)
+                if not _nc._owned(os.fstat(fd)):
+                    raise _nc._Stop(_nc._UNSAFE_PATH)
+                parent = fd
+            try:
+                os.stat(rel[-1], dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                raise _nc._Stop(_nc._UNSAFE_PATH) from None
+            return True
+        finally:
+            _nc._close_all(fds)
+
+    def check_capture(self):
+        """Recheck the borrowed D: an owned private 0700 directory, the same
+        object each time, neither R, an ancestor of R nor below R. Opens
+        only ".." relative and no-follow, closes only its own descriptors."""
+        if self.capture is None:
+            return
+        try:
+            st = os.fstat(self.capture)
+        except OSError:
+            raise _nc._Stop(_nc._CHANGED) from None
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700):
+            raise _nc._Stop(_UNSAFE_PATH)
+        key = _key(st)
+        if self.capture_key is None:
+            self.capture_key = key
+        elif key != self.capture_key:
+            raise _nc._Stop(_nc._CHANGED)
+        if key in self.head_keys or key == _key(os.fstat(self.run_fd)):
+            raise _nc._Stop(_UNSAFE_PATH)
+        fds, cur = [], self.capture
+        try:
+            for _ in range(_UP_MAX):
+                fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur)
+                fds.append(fd)
+                up = _key(os.fstat(fd))
+                if up == self.root_key():
+                    raise _nc._Stop(_UNSAFE_PATH)      # D lies below R
+                if up == _key(os.fstat(cur)):
+                    return                             # reached /
+                cur = fd
+            raise _nc._Stop(_UNSAFE_PATH)
+        except OSError:
+            raise _nc._Stop(_nc._CHANGED) from None
+        finally:
+            _nc._close_all(fds)
+
+    def apply_bulk(self, *, http, checkpoint, revise):
+        """Under the applying fence: writable Keeper and Baser, then the
+        branch (evidence, registry, one Baser commit) and verified closure."""
+        r = self.request
+        ctx = self.context(http=http)
+        self.uncertain = True
+        stores = self.inspection.open_writable()
+        self.effects = True
+        self.check_capture()
+        state = _ne.provision_bulk(db=stores["db"], doc=self.doc, ctx=ctx, role=r.role, checkpoint=checkpoint,
+                                   now=_utc_micros(), capture=self.capture, revise=revise)
+        self.check_capture()
+        self.bulk = (checkpoint, state)
+        self.settle(stores)
+
+    def op_registrar_revise(self):
+        self.revise_bulk()
+
+    def op_observer_revise(self):
+        self.revise_bulk()
+
+    def revise_bulk(self):
+        """Admitted matching role and complete bulk state for exactly this
+        root and AID, the old epoch and every read-only refusal, all before
+        the passcode and any fence; then an exclusive applying fence with
+        null ports."""
+        from ...acdc import bulkpolicy as bp
+        r = self.request
+        probes = self.inspect()
+        db = probes["db"]
+        if not _ne.service_profile(probes["ks"], db, aid=r.expected_aid, alias=r.alias) or not self.acdc_present():
+            raise _nc._Stop(_nc._CHANGED)
+        try:
+            old = bp.readService(db, role=_ne.BULK_ROLES[r.role])
+        except bp.BulkPolicyError:
+            raise _nc._Stop(_nc._CHANGED) from None
+        dev, ino = self.root_key()
+        p = old.policy
+        if ((p["root"], p["root_dev"], p["root_ino"], p["name"], p["base"], p["alias"], p["aid"])
+                != (r.head_dir, dev, ino, r.name, r.base, r.alias, r.expected_aid)
+                or _tables_present(db, (b"w1.", b"m1policy.", b"w1client."))
+                or not _ne.endpoints_exact(db, aid=r.expected_aid, http=old.binding["http"], tcp=None)):
+            raise _nc._Stop(_nc._CHANGED)
+        http = old.binding["http"]
+        if r.role == "registrar":
+            # the existing exact publication, read-only, verified at the old pin
+            # before any writer: exact tables, flags, rows, grant and replay
+            from ...acdc import bulkreading as br
+            try:
+                before = br.decodeCheckpoint(json.dumps(p["checkpoint"], separators=(",", ":"),
+                                                        ensure_ascii=False).encode("utf-8"))
+                bp.verifyPublication(headDirPath=r.head_dir, name=r.name, base=r.base, db=db, checkpoint=before)
+            except (br.BulkReadError, bp.BulkPolicyError):
+                raise _nc._Stop(_nc._CHANGED) from None
+        self.check_capture()
+        checkpoint = _ne.bulk_precheck(db=db, doc=self.doc, aid=r.expected_aid, role=r.role, http=http,
+                                       now=_utc_micros(), capture=self.capture, old=old)
+        secret = self.consume()
+        try:
+            self.verifies(probes["ks"], secret)
+        finally:
+            secret = None
+        self.inspection.config_view()
+        self.inspection.close_probes()
+        applying = self.record("applying", r.expected_aid)
+        self.publish(applying)
+        self.apply_bulk(http=http, checkpoint=checkpoint, revise=True)
+        self.verify_provisioned(http, None, None)
+        self.finish(applying)
+        self.done(r.expected_aid)
+
+
+def _utc_micros():
+    """Current UTC in integer microseconds, no float rounding."""
+    import time
+    return time.time_ns() // 1000
 
 
 # ---------------------------------------------------------------------------

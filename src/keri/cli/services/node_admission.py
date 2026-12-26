@@ -394,7 +394,7 @@ def _distinct(snap):
 # service role here: the hosted bulk publication policy and a controller's
 # watcher-client reservation. A witness Mailboxer carrying mailbox replay
 # state belongs to a mailbox installation.
-_FOREIGN = (b"bulkpolicy.", b"w1client.")
+_FOREIGN = (b"bulkpolicy.", b"w1client.", b"bulkbind.", b"bulkseen.")  # W-132: every bulk Baser marker
 _REPLAY = (b"m1seen.",)
 
 
@@ -815,7 +815,10 @@ def custody_preflight(*, head, name, base, alias, role, targets, register, refus
     expected, _claims = custody_targets(head_dir=head, name=name, base=base, alias=alias, role=role)
     if targets != expected:
         raise ValueError("custody targets differ from the recomputed targets")
-    kinds = tuple(kind for kind, _ in targets)
+    # W-132 · P8-CHO §B: the hosted bulk registry (acdc, the recomputed
+    # planning path) is never surveyed or opened here; keri.acdc.bulkpolicy
+    # opens it exactly under the same locks.
+    kinds = tuple(kind for kind, _ in targets if kind != "acdc")
     paths = dict(targets)
     leaves = {"name": name, "alias": alias}
     for kind, (klas, leaf, _, _) in _STORES.items():
@@ -828,8 +831,10 @@ def custody_preflight(*, head, name, base, alias, role, targets, register, refus
         parts = path[len(head) + 1:].split("/")
         if not path.startswith(head + "/") or any(p in ("", ".", "..") for p in parts):
             raise ValueError("custody target is not below the head")
-        rels[kind] = tuple(parts)
-    return _inspect(head, base, leaves, targets, rels, kinds, register, refuse, port=port, role=role)
+        if kind in kinds:
+            rels[kind] = tuple(parts)
+    return _inspect(head, base, leaves, tuple(t for t in targets if t[0] in kinds), rels, kinds, register,
+                    refuse, port=port, role=role)
 
 
 def _inspect(head, base, leaves, targets, rels, kinds, register, refuse, *, port, role):

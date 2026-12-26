@@ -7,6 +7,7 @@ the durable pending fence R/run/.custody-v1 (§B "Pending marker protocol"),
 the frozen CustodyRequest and the offline custody session. Real files below a
 private sandbox with a trusted ancestor chain; HOME and TMPDIR must be scratch.
 """
+import contextlib
 import json
 import os
 import stat
@@ -1295,3 +1296,402 @@ def test_w130_the_enrollment_module_loads_on_first_custody_use_and_is_the_real_m
             "except AttributeError:\n"
             "    print('ok')\n")
     assert _fresh(code) == "ok"
+
+
+# ===========================================================================
+# W-132 · P8-CHO §B (gate B1, service level): hosted bulk registrar P and
+# observer O. A module world finalizes two genuine multi-child updates of a
+# real issuer into export directories D1 (height 1) and D2 (height 2) through
+# keri.acdc.bulkcapture; each test inits and provisions real roots.
+# ===========================================================================
+
+from keri.acdc import bulkcapture as bc  # noqa: E402
+from keri.acdc import bulkpolicy as bp  # noqa: E402
+from keri.acdc import bulkreading as br  # noqa: E402
+from keri.acdc import mirroring as mr  # noqa: E402
+from tests.acdc import test_bulkcapture as tbc  # noqa: E402
+import fcntl  # noqa: E402
+import lmdb  # noqa: E402
+
+E1, E2, E3 = "1" * 32, "2" * 32, "3" * 32
+OBSERVED = "2026-12-21T00:00:00.000000+00:00"
+
+
+@pytest.fixture(scope="module")
+def bulk(tmp_path_factory):
+    base = tmp_path_factory.mktemp("w132-bulk")
+    with pytest.MonkeyPatch.context() as mp:
+        tbc.redirect(mp, base)
+        d1, fd1 = tbc.exportDir(base, "d1")
+        try:
+            with tbc.issuerWorld(base / "issuer") as w:
+                u1 = tbc.build(w)
+                _, _, m1 = bc.finalizeCaptured(registrar=w.reg, batch=u1, directory=fd1)
+                kel1 = [ne.b64(m) for m in w.hby.db.clonePreIter(pre=w.hab.pre)]
+                d2 = base / "d2"
+                d2.mkdir(mode=0o700)
+                for name in sorted(os.listdir(d1)):
+                    (d2 / name).write_bytes((d1 / name).read_bytes())
+                    os.chmod(d2 / name, 0o600)
+                fd2 = os.open(d2, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    u2 = tbc.stage2(w)
+                    _, _, m2 = bc.finalizeCaptured(registrar=w.reg, batch=u2, directory=fd2)
+                finally:
+                    os.close(fd2)
+                kel2 = [ne.b64(m) for m in w.hby.db.clonePreIter(pre=w.hab.pre)]
+                issuer, published = w.hab.pre, w.reg.publishedBatches(w.master)
+        finally:
+            os.close(fd1)
+
+    def pin(batch, update, kel):
+        last = ne.verify_frame(kel[-1])[1].serder
+        return br.Checkpoint(issuer=issuer, masterRipSaid=batch.rip.said, tuid=update.tuid,
+                             lastMasterSn=update.event.sn, lastUpdateSaid=update.event.said,
+                             mainRoot=update.mainRoot, kelSn=last.sn, kelSaid=last.said,
+                             capturedUtc="2026-12-20T00:00:00.000000+00:00")
+
+    return SimpleNamespace(issuer=issuer, d1=d1, d2=d2, m1=m1, m2=m2, kel1=kel1, kel2=kel2,
+                           pin1=pin(published[0], u1, kel1), pin2=pin(published[1], u2, kel2), published=published)
+
+
+@contextlib.contextmanager
+def held(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def entry(doc, port):
+    """The {aid,http,end,loc,evidence} peer entry from an enrollment document."""
+    e = json.loads(doc)
+    saids = [ne.verify_frame(t)[1].serder.said for t in e["evidence"]]
+    return dict(aid=e["aid"], http=port, end=saids[1], loc=saids[2], evidence=e["evidence"])
+
+
+def remote_entry(remotes, name, port):
+    h = remotes.habByName(name) or remotes.makeHab(name=name, transferable=False)
+    frames = [bytes(h.msgOwnInception(framed=True)), bytes(h.makeEndRole(eid=h.pre, role=Roles.controller)),
+              bytes(h.makeLocScheme(url=f"http://127.0.0.1:{port}/", scheme="http"))]
+    saids = [_dom(f).serder.said for f in frames]
+    return dict(aid=h.pre, http=port, end=saids[1], loc=saids[2], evidence=[ne.b64(f) for f in frames])
+
+
+def reader_entry(remotes, name="reader"):
+    h = remotes.habByName(name) or remotes.makeHab(name=name, transferable=False)
+    return dict(aid=h.pre, evidence=[ne.b64(bytes(h.msgOwnInception(framed=True)))])
+
+
+def bulk_doc(operation, role, aid, bw, *, stage=1, peers, readers=(), prior=None, epoch=E1, observation=None):
+    pin, kel, digest = (bw.pin1, bw.kel1, bw.m1) if stage == 1 else (bw.pin2, bw.kel2, bw.m2)
+    return dict(schema_version="1", operation=operation, role=role, aid=aid, prior=prior, epoch=epoch,
+                checkpoint=json.loads(br.encodeCheckpoint(pin)),
+                capture=digest if role == "registrar" else None,
+                peers=sorted(peers, key=lambda p: p["aid"]), readers=sorted(readers, key=lambda r: r["aid"]),
+                kel=kel, observation=(observation or [bw.issuer, pin.kelSn, pin.kelSaid, OBSERVED])
+                if role == "observer" else None)
+
+
+def bulk_run(R, operation, role, aid, doc, *, capture=None, passcode=None):
+    req = request(R, operation, role=role, expected_aid=aid, manifest=canonical(doc))
+    once = passcode if passcode is not None else Once()
+    out = ncu.execute(req, passcode=once, budget=budget(), select_root=lambda: installation_lock_root(Keeper),
+                      export=None, capture=capture)
+    return SimpleNamespace(outcome=out, once=once)
+
+
+@contextlib.contextmanager
+def service_db(R):
+    from keri.db.basing import Baser
+    db = Baser(name="svc", base="", headDirPath=R, temp=False, reopen=False)
+    db.reopen(exact="existing", readonly=True)
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def publication_ok(R, pin):
+    with service_db(R) as db:
+        store = br._PublicationStore(name="svc", headDirPath=R).openExisting()
+        try:
+            return br.openPublication(baser=store, db=db, checkpoint=pin).checkpoint == pin
+        finally:
+            store.close()
+
+
+@pytest.mark.parametrize("role", ["registrar", "observer"])
+def test_b1_bulk_init_creates_one_identity_and_no_registry(sandbox, role):
+    R, res = init(sandbox, role)
+    value = res.outcome.value
+    assert (value["operation"], value["role"], value["state"]) == ("init", role, "pending")
+    enrollment = json.loads(res.sink.data[0])
+    assert enrollment["role"] == role and len(enrollment["evidence"]) == 3
+    assert sorted(os.listdir(os.path.join(R, "keri"))) == ["cf", "db", "ks"]
+    rec = marker(R)
+    assert (rec["phase"], rec["role"], rec["tcp"]) == ("awaiting", role, None)
+
+
+def test_b1_bulk_init_refuses_tcp(sandbox):
+    R = head(sandbox)
+    assert pair(execute(request(R, role="registrar", tcp=5702))) == ("invalid_input", "INVALID_ARGUMENT")
+
+
+def test_b1_registrar_and_observer_provision_then_revise(sandbox, remotes, bulk):
+    P, pres = init(sandbox, "registrar", label="P")
+    O1, o1res = init(sandbox, "observer", label="O1", http=5703)
+    paid, o1aid = pres.outcome.value["aid"], o1res.outcome.value["aid"]
+    o1 = entry(o1res.sink.data[0], 5703)
+    o2 = remote_entry(remotes, "o2", 5704)
+    reader = reader_entry(remotes)
+
+    # P provision: the capture at pin 1, two observer peers
+    with held(bulk.d1) as fd:
+        out = bulk_run(P, "provision", "registrar", paid, bulk_doc("provision", "registrar", paid, bulk,
+                                                                   peers=[o1, o2]), capture=fd)
+    assert pair(out) is None, out.outcome
+    assert out.outcome.value["state"] == "provisioned" and out.once.calls == 1
+    assert sorted(os.listdir(os.path.join(P, "run"))) == ["node.lock"]
+    assert sorted(os.listdir(os.path.join(P, "keri"))) == ["acdc", "cf", "db", "ks"]
+    assert publication_ok(P, bulk.pin1)
+    with service_db(P) as db:
+        state = bp.readService(db, role="publication")
+        assert state.policy["peers"] == sorted([o1["aid"], o2["aid"]]) and state.binding["capture"] == bulk.m1
+        assert state.binding["http"] == 5701 and state.rows == ()
+
+    # O1 provision: P as its one peer, one reader, an empty exact mirror until sync
+    pentry = entry(pres.sink.data[0], 5701)
+    out = bulk_run(O1, "provision", "observer", o1aid,
+                   bulk_doc("provision", "observer", o1aid, bulk, peers=[pentry], readers=[reader]))
+    assert pair(out) is None, out.outcome
+    with service_db(O1) as db:
+        store = mr._MirrorStore(name="svc", headDirPath=O1).openExisting()
+        try:
+            view = mr.openView(baser=store, db=db, checkpoint=bulk.pin1, observation=None)
+            assert view.complete is None and view.fault == "unknown"
+        finally:
+            store.close()
+
+    # P revise: a higher pin from D2 and peer O2 removed; the epoch rotates
+    doc = bulk_doc("registrar-revise", "registrar", paid, bulk, stage=2, peers=[o1], prior=E1, epoch=E2)
+    with held(bulk.d2) as fd:
+        out = bulk_run(P, "registrar-revise", "registrar", paid, doc, capture=fd)
+    assert pair(out) is None, out.outcome
+    assert out.outcome.value["state"] == "revised"
+    assert publication_ok(P, bulk.pin2)
+    with service_db(P) as db:
+        state = bp.readService(db, role="publication")
+        assert state.policy["peers"] == [o1["aid"]] and state.policy["epoch"] == E2
+
+    # a stale epoch and a pin rollback refuse before the passcode and any fence
+    for prior, stage in ((E1, 2), (E2, 1)):
+        doc = bulk_doc("registrar-revise", "registrar", paid, bulk, stage=stage, peers=[o1], prior=prior, epoch=E3)
+        with held(bulk.d2 if stage == 2 else bulk.d1) as fd:
+            out = bulk_run(P, "registrar-revise", "registrar", paid, doc, capture=fd)
+        assert pair(out) == STATE and out.once.calls == 0
+        assert sorted(os.listdir(os.path.join(P, "run"))) == ["node.lock"]
+
+    # O1 revise to pin 2: the trusted pin advances, the mirror stays as it was
+    out = bulk_run(O1, "observer-revise", "observer", o1aid,
+                   bulk_doc("observer-revise", "observer", o1aid, bulk, stage=2, peers=[pentry],
+                            readers=[reader], prior=E1, epoch=E2))
+    assert pair(out) is None, out.outcome
+    with service_db(O1) as db:
+        assert bp.readService(db, role="observer").policy["checkpoint"] == json.loads(br.encodeCheckpoint(bulk.pin2))
+
+    # a rogue registry table refuses revise read-only, before the passcode and any fence
+    env = lmdb.open(os.path.join(P, "keri", "acdc", "reg", "svc"), max_dbs=200)
+    with env.begin(write=True) as txn:
+        env.open_db(b"rogue.", txn=txn)
+    env.close()
+    doc = bulk_doc("registrar-revise", "registrar", paid, bulk, stage=2, peers=[o1], prior=E2, epoch=E3)
+    with held(bulk.d2) as fd:
+        out = bulk_run(P, "registrar-revise", "registrar", paid, doc, capture=fd)
+    assert pair(out) == STATE and out.once.calls == 0
+    assert sorted(os.listdir(os.path.join(P, "run"))) == ["node.lock"]
+
+    # a role never revises the other's root
+    out = bulk_run(O1, "registrar-revise", "registrar", o1aid,
+                   bulk_doc("registrar-revise", "registrar", o1aid, bulk, stage=2, peers=[pentry], prior=E2,
+                            epoch=E3), capture=os.open(bulk.d2, os.O_RDONLY | os.O_DIRECTORY))
+    assert pair(out) == STATE and out.once.calls == 0
+
+
+@pytest.fixture
+def pending_p(sandbox):
+    P, res = init(sandbox, "registrar", label="P")
+    return SimpleNamespace(R=P, aid=res.outcome.value["aid"], sandbox=sandbox)
+
+
+def p_provision(p, bulk, doc, *, directory=None, capture="held"):
+    if capture == "held":
+        with held(directory or bulk.d1) as fd:
+            return bulk_run(p.R, "provision", "registrar", p.aid, doc, capture=fd)
+    return bulk_run(p.R, "provision", "registrar", p.aid, doc, capture=capture)
+
+
+def assert_untouched(p, out):
+    assert pair(out) is not None and out.once.calls == 0
+    assert marker(p.R)["phase"] == "awaiting"
+    assert sorted(os.listdir(os.path.join(p.R, "keri"))) == ["cf", "db", "ks"]
+
+
+@pytest.mark.parametrize("swap", ["enrollment", "endpoint", "port", "self", "issuer", "end-said"])
+def test_b1_provision_refuses_forged_peers_before_the_passcode(pending_p, remotes, bulk, swap):
+    o = remote_entry(remotes, "o", 5703)
+    other = remote_entry(remotes, "x", 5704)
+    if swap == "enrollment":
+        o = dict(o, evidence=other["evidence"])
+    elif swap == "endpoint":
+        o = dict(o, http=5799)                        # the signed location names 5703
+    elif swap == "port":
+        o = remote_entry(remotes, "p", 5701)          # P's own port
+    elif swap == "self":
+        o = dict(o, aid=pending_p.aid)
+    elif swap == "issuer":
+        o = dict(o, aid=bulk.issuer)
+    else:
+        o = dict(o, end=other["end"])
+    out = p_provision(pending_p, bulk, bulk_doc("provision", "registrar", pending_p.aid, bulk, peers=[o]))
+    assert pair(out) == STATE
+    assert_untouched(pending_p, out)
+
+
+@pytest.mark.parametrize("bad", ["digest", "height", "kel-short", "kel-foreign"])
+def test_b1_provision_refuses_a_capture_or_kel_that_does_not_match_the_pin(pending_p, remotes, bulk, bad):
+    doc = bulk_doc("provision", "registrar", pending_p.aid, bulk, peers=[remote_entry(remotes, "o", 5703)])
+    directory = None
+    if bad == "digest":
+        doc["capture"] = bulk.m2
+    elif bad == "height":
+        directory = bulk.d2
+    elif bad == "kel-short":
+        doc["kel"] = bulk.kel1[:1]
+    else:
+        doc["kel"] = [reader_entry(remotes)["evidence"][0]]
+    out = p_provision(pending_p, bulk, doc, directory=directory)
+    assert pair(out) == STATE
+    assert_untouched(pending_p, out)
+
+
+@pytest.mark.parametrize("capture", ["missing", "bool", "stdin", "root", "run", "below", "mode"])
+def test_b1_the_capture_descriptor_is_checked_before_any_secret(pending_p, remotes, bulk, capture):
+    doc = bulk_doc("provision", "registrar", pending_p.aid, bulk, peers=[remote_entry(remotes, "o", 5703)])
+    fds = []
+    try:
+        if capture == "missing":
+            value = None
+        elif capture == "bool":
+            value = True
+        elif capture == "stdin":
+            value = 0
+        elif capture in ("root", "run"):
+            value = os.open(pending_p.R if capture == "root" else os.path.join(pending_p.R, "run"),
+                            os.O_RDONLY | os.O_DIRECTORY)
+            fds.append(value)
+        elif capture == "below":
+            below = os.path.join(pending_p.R, "keri", "export")
+            os.mkdir(below, 0o700)
+            value = os.open(below, os.O_RDONLY | os.O_DIRECTORY)
+            fds.append(value)
+        else:
+            os.chmod(bulk.d1, 0o750)
+            value = os.open(bulk.d1, os.O_RDONLY | os.O_DIRECTORY)
+            fds.append(value)
+        out = p_provision(pending_p, bulk, doc, capture=value)
+    finally:
+        os.chmod(bulk.d1, 0o700)
+        for fd in fds:
+            os.close(fd)
+    assert pair(out) is not None and out.once.calls == 0
+    assert marker(pending_p.R)["phase"] == "awaiting"
+    assert "acdc" not in os.listdir(os.path.join(pending_p.R, "keri"))
+
+
+@pytest.mark.parametrize("operation,role", [("init", "registrar"), ("provision", "observer"),
+                                            ("provision", "mailbox"), ("init", "witness")])
+def test_b1_a_capture_descriptor_on_any_other_branch_is_refused(sandbox, bulk, operation, role):
+    R = head(sandbox)
+    with held(bulk.d1) as fd:
+        req = request(R, operation, role=role, expected_aid=None if operation == "init" else AID,
+                      manifest=None if operation == "init" else b"{}\n")
+        out = ncu.execute(req, passcode=Once(), budget=budget(), select_root=lambda: installation_lock_root(Keeper),
+                          export=Sink() if operation == "init" else None, capture=fd)
+    assert pair(SimpleNamespace(outcome=out)) == ("invalid_input", "INVALID_ARGUMENT")
+    assert os.listdir(R) == []
+
+
+def test_b1_a_crash_between_environments_keeps_the_applying_fence(pending_p, remotes, bulk, monkeypatch):
+    doc = bulk_doc("provision", "registrar", pending_p.aid, bulk, peers=[remote_entry(remotes, "o", 5703)])
+
+    def crash(*a, **k):
+        raise bp.BulkPolicyError("service-invalid")     # after the registry import, before the Baser commit
+
+    monkeypatch.setattr(bp, "writeService", crash)
+    out = p_provision(pending_p, bulk, doc)
+    assert pair(out) == STATE and out.once.calls == 1
+    assert marker(pending_p.R)["phase"] == "applying"
+    # a fresh detached process (custody of the failed session stays with its
+    # process): the applying fence blocks provision and revise, no recovery
+    for operation, prior in (("provision", None), ("registrar-revise", E1)):
+        again = detached(pending_p.R, operation, pending_p.aid, dict(doc, operation=operation, prior=prior,
+                                                                     epoch=E2 if prior else E1), bulk.d1)
+        assert again == ["invalid_state", "INVALID_STATE", 0]
+    assert marker(pending_p.R)["phase"] == "applying"
+
+
+_CHILD = """
+import json, os, sys
+from tests.cli.services import test_node_custody as t
+R, operation, aid, manifest, directory, root = sys.argv[1:7]
+fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+once = t.Once()
+req = t.request(R, operation, role="registrar", expected_aid=aid, manifest=open(manifest, "rb").read())
+out = t.ncu.execute(req, passcode=once, budget=t.budget(), select_root=lambda: root, export=None, capture=fd)
+f = out.failure
+print(json.dumps(None if f is None else [f.kind, f.code, once.calls]))
+"""
+
+
+def detached(R, operation, aid, doc, directory):
+    import subprocess
+    import sys
+    path = os.path.join(os.path.dirname(R), "m-" + operation + ".json")
+    with open(path, "wb") as f:
+        f.write(canonical(doc))
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    lock = installation_lock_root(Keeper)        # the sandbox's trusted lock root, as the parent uses it
+    r = subprocess.run([sys.executable, "-c", _CHILD, R, operation, aid, path, str(directory), lock],
+                       capture_output=True,
+                       text=True, timeout=300, cwd=root, stdin=subprocess.DEVNULL, start_new_session=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def test_b1_a_bulk_marker_blocks_witness_mailbox_and_watcher_provision(sandbox, remotes):
+    from keri.db.basing import Baser
+    R, res = init(sandbox, "watcher")
+    aid = res.outcome.value["aid"]
+    db = Baser(name="svc", base="", headDirPath=R, temp=False, reopen=False)
+    db.reopen(exact="existing", readonly=False)
+    with db.env.begin(write=True) as txn:
+        db.env.open_db(b"bulkseen.", txn=txn, create=True)
+    db.close()
+    doc, _facts = watcher_manifest(remotes, aid)
+    out = provision(R, "watcher", aid, doc)
+    assert pair(out) == STATE and out.once.calls == 0
+
+
+def test_b1_lock_contention_refuses_before_any_secret(pending_p, remotes, bulk):
+    doc = bulk_doc("provision", "registrar", pending_p.aid, bulk, peers=[remote_entry(remotes, "o", 5703)])
+    fd = os.open(os.path.join(pending_p.R, "run", "node.lock"), os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        out = p_provision(pending_p, bulk, doc)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert pair(out) is not None and out.once.calls == 0
+    assert_untouched(pending_p, out)

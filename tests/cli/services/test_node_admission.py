@@ -1582,3 +1582,80 @@ def test_p8_a_watcher_store_carrying_a_foreign_reservation_is_refused_before_the
     monkeypatch.setattr(watchserving, "checkWatcherProvisioned", lambda **kw: reads.append(1))
     stop, events, writable = _binding_refused(plan, monkeypatch, "watcher", W_KINDS)
     assert stop == STATE and writable is False and reads == []
+
+
+# ---------------------------------------------------------------------------
+# W-132 · P8-CHO §B: no other role admits the bulk Baser markers, and the bulk
+# custody inspection leaves the exact RegBaser to keri.acdc.bulkpolicy
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("table", [b"bulkpolicy.", b"bulkbind.", b"bulkseen."])
+@pytest.mark.parametrize("rows", [(), ((b"binding", b"{"),)], ids=["empty", "malformed"])
+def test_b1_a_witness_store_carrying_any_bulk_marker_is_refused_readonly(sandbox, monkeypatch, table, rows):
+    plan = build(sandbox)
+    add_named(target(plan, "db"), table, rows)
+    stop, events, writable = _binding_refused(plan, monkeypatch, "witness", KINDS)
+    assert stop == STATE and writable is False and writes(events) == []
+
+
+@pytest.mark.parametrize("table", [b"bulkbind.", b"bulkseen."])
+def test_b1_mailbox_and_watcher_stores_carrying_a_bulk_marker_are_refused(sandbox, monkeypatch, table):
+    plan = build_mailbox(sandbox)
+    add_named(target(plan, "db"), table)
+    assert _binding_refused(plan, monkeypatch, "mailbox", MBX_KINDS)[0] == STATE
+    plan = build_watcher(sandbox, label="W")
+    add_named(target(plan, "db"), table)
+    assert _binding_refused(plan, monkeypatch, "watcher", W_KINDS)[0] == STATE
+
+
+def _bulk_custody(sandbox, monkeypatch, role):
+    """custody_preflight over a ks/db/cf root for a bulk role: (opened kinds, stop, regbaser opens)."""
+    from keri.acdc.regbasing import RegBaser
+    from keri.cli.services.node_planning import custody_targets
+    plan = build(sandbox)
+    head = plan.address.head_dir
+    targets, claims = custody_targets(head_dir=head, name="east.1", base="b", alias="east", role=role)
+    closers, opened, regbasers = [], [], []
+
+    def refuse(kind, code, *, cleanup_failed=False):
+        raise Stop(kind, code, cleanup_failed)
+
+    real = RegBaser.__init__
+
+    def spy(self, *pa, **kwa):
+        regbasers.append(1)
+        return real(self, *pa, **kwa)
+
+    monkeypatch.setattr(RegBaser, "__init__", spy)
+    try:
+        insp = na.custody_preflight(head=head, name="east.1", base="b", alias="east", role=role,
+                                    targets=targets, register=closers.append, refuse=refuse)
+        for kind, _ in targets:
+            if kind == "acdc":
+                continue
+            insp.open_one(kind)
+            opened.append(kind)
+        stop = None
+    except Stop as ex:
+        stop = ex.args
+    finally:
+        for close in reversed(closers):
+            close()
+    return opened, stop, regbasers
+
+
+@pytest.mark.parametrize("role", ["registrar", "observer"])
+def test_b1_bulk_custody_admits_ks_db_cf_and_never_opens_the_registry(sandbox, monkeypatch, role):
+    opened, stop, regbasers = _bulk_custody(sandbox, monkeypatch, role)
+    assert stop is None and opened == ["ks", "db", "cf"] and regbasers == []
+
+
+def test_b1_bulk_custody_targets_must_be_the_recomputed_exact_paths(sandbox):
+    from keri.cli.services.node_planning import custody_targets
+    plan = build(sandbox)
+    head = plan.address.head_dir
+    targets, _ = custody_targets(head_dir=head, name="east.1", base="b", alias="east", role="registrar")
+    moved = tuple((k, p + "x" if k == "acdc" else p) for k, p in targets)
+    with pytest.raises(ValueError):
+        na.custody_preflight(head=head, name="east.1", base="b", alias="east", role="registrar", targets=moved,
+                             register=lambda c: None, refuse=lambda *a, **k: None)

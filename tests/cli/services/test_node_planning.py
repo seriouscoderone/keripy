@@ -643,3 +643,31 @@ def test_p8_custody_targets_reject_bad_inputs_with_fixed_messages(over, exc):
         custody(**over)
     assert SENTINEL not in str(info.value)
     assert not any(v in str(info.value) for v in over.values() if isinstance(v, str) and len(v) > 3)
+
+
+# ---------------------------------------------------------------------------
+# W-132 · P8-CHO §B: hosted bulk registrar and observer custody targets
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("role", ["registrar", "observer"])
+@pytest.mark.parametrize("base", ["", "b"])
+def test_b1_bulk_custody_is_exactly_ks_db_cf_and_the_acdc_registry(role, base):
+    targets, claims = custody(role=role, name="svc", alias="me", base=base)
+    tail = (base + "/") if base else ""
+    assert targets == (("ks", ROOT + "/keri/ks/" + tail + "svc"), ("db", ROOT + "/keri/db/" + tail + "svc"),
+                       ("cf", ROOT + "/keri/cf/" + tail + "svc.json"),
+                       ("acdc", ROOT + "/keri/acdc/reg/" + tail + "svc"))
+    assert all(c.mode is AccessMode.WRITE for c in claims) and len(claims) == 4
+    assert [c.identity for c in claims] == sorted((c.identity for c in claims), key=lambda i: i.encode("ascii"))
+    # no issuer key, legacy registry, mailbox or alias path
+    assert not any(p.endswith("/me") or "/keri/reg/" in p or "/keri/mbx/" in p for _, p in targets)
+
+
+@pytest.mark.parametrize("role", ["registrar", "observer"])
+def test_b1_bulk_roles_never_join_the_online_role_table_in_this_wave(role):
+    with pytest.raises(ValueError):
+        np_.role_kinds(role)
+    with pytest.raises(ValueError):
+        np_.plan(addr(tcp_port=None), role=role)
+    for online in ("witness", "mailbox", "watcher"):
+        assert all(kind != "acdc" for kind, _ in np_.plan(addr(tcp_port=None), role=online).targets)

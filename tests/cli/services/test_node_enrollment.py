@@ -191,3 +191,62 @@ def test_witness_order_inside_a_subject_is_preserved_not_sorted():
     subj = dict(doc["subjects"][0], witnesses=[dict(aid=C, port=5633), dict(aid=A, port=5632)])
     parsed = ne.parse_manifest(canonical({**doc, "subjects": [subj]}))
     assert [w["aid"] for w in parsed["subjects"][0]["witnesses"]] == [C, A]
+
+
+# ---------------------------------------------------------------------------
+# W-132 · P8-CHO §B, M: the closed hosted bulk branches (structure only)
+# ---------------------------------------------------------------------------
+
+F = "eyJ2IjoiS0VSSUNB"                       # any canonical base64url frame text (structure only)
+CP = [A, D, "AAB3MTMy", 1, D, D, 2, D, "2026-12-20T00:00:00.000000+00:00"]
+
+
+def bulk(operation="provision", role="registrar", **over):
+    registrar = role == "registrar"
+    doc = dict(schema_version="1", operation=operation, role=role, aid=B, prior=None if operation == "provision"
+               else EPOCH, epoch="f" * 32, checkpoint=list(CP), capture="a" * 64 if registrar else None,
+               peers=[dict(aid=C, http=5702, end=D, loc=D, evidence=[F, F, F])],
+               readers=[] if registrar else [dict(aid=A, evidence=[F])], kel=[F],
+               observation=None if registrar else [A, 2, D, "2026-12-21T00:00:00.000000+00:00"])
+    doc.update(over)
+    return doc
+
+
+@pytest.mark.parametrize("operation,role", [("provision", "registrar"), ("provision", "observer"),
+                                            ("registrar-revise", "registrar"), ("observer-revise", "observer")])
+def test_b1_each_bulk_branch_parses_exactly(operation, role):
+    doc = bulk(operation, role)
+    assert ne.parse_manifest(canonical(doc)) == doc
+
+
+@pytest.mark.parametrize("change", [
+    dict(capture=None), dict(readers=[dict(aid=A, evidence=[F])]), dict(observation=[A, 2, D, "x"]),
+    dict(prior=EPOCH), dict(epoch="F" * 32), dict(checkpoint=CP[:8]), dict(checkpoint=CP[:3] + [0] + CP[4:]),
+    dict(checkpoint=CP[:8] + ["2026-12-20T00:00:00+00:00"]), dict(kel=[]), dict(kel=[F] * 513),
+    dict(peers=[]), dict(peers=[dict(aid=C, http=5702, end=D, loc=D, evidence=[F, F])]),
+    dict(peers=[dict(aid=C, http=0, end=D, loc=D, evidence=[F, F, F])]),
+    dict(peers=[dict(aid=C, http=5702, end=D, loc=D, evidence=[F, F, F], extra=1)]),
+    dict(peers=[dict(aid=c, http=5702 + i, end=D, loc=D, evidence=[F, F, F]) for i, c in enumerate((C, A))]),
+    dict(peers=[dict(aid=C, http=5702, end=D, loc=D, evidence=[F, F, F])] * 2),
+    dict(extra=1),
+])
+def test_b1_registrar_branch_refuses_every_shape_change(change):
+    with pytest.raises(ne.ManifestError):
+        ne.parse_manifest(canonical(bulk(**change)))
+
+
+@pytest.mark.parametrize("change", [
+    dict(capture="a" * 64), dict(readers=[]), dict(observation=None),
+    dict(peers=[dict(aid=c, http=5702 + i, end=D, loc=D, evidence=[F, F, F]) for i, c in enumerate((A, C))]),
+    dict(readers=[dict(aid=A, evidence=[F, F])]), dict(observation=[A, -1, D, "2026-12-21T00:00:00.000000+00:00"]),
+])
+def test_b1_observer_branch_refuses_every_shape_change(change):
+    with pytest.raises(ne.ManifestError):
+        ne.parse_manifest(canonical(bulk(role="observer", **change)))
+
+
+@pytest.mark.parametrize("operation,role", [("registrar-revise", "observer"), ("observer-revise", "registrar"),
+                                            ("mailbox-revise", "registrar"), ("provision", "client")])
+def test_b1_no_role_takes_another_roles_operation(operation, role):
+    with pytest.raises(ne.ManifestError):
+        ne.parse_manifest(canonical(bulk(operation, role)))

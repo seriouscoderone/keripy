@@ -31,14 +31,16 @@ _PORT_MIN, _PORT_MAX = 1, 65535
 _HEAD_FORBIDDEN = frozenset("~\\\u2028\u2029")  # "$" stays literal: nothing is ever expanded
 
 # (kind, store tail below the head, leaf from "name" or "alias", suffix),
-# in target-table order: Keeper, Baser, Configer, Reger, Mailboxer.
-# Noter (keri/not) and RegBaser (keri/acdc/reg) stay reserved and absent.
+# in target-table order: Keeper, Baser, Configer, Reger, Mailboxer, and the
+# hosted bulk RegBaser (W-132 · P8-CHO §B), which only the custody-only
+# registrar and observer target sets select. Noter (keri/not) stays reserved.
 _LAYOUT = (
     ("ks", ("keri", "ks"), "name", ""),
     ("db", ("keri", "db"), "name", ""),
     ("cf", ("keri", "cf"), "name", ".json"),
     ("reg", ("keri", "reg"), "alias", ""),
     ("mbx", ("keri", "mbx"), "alias", ""),
+    ("acdc", ("keri", "acdc", "reg"), "name", ""),
 )
 # Closed role table (W-97 P7-M1 S.1, W-118 P7-W1 N.2): role token -> the kinds
 # it owns, in target-table order. A mailbox owns no Reger; a watcher owns only
@@ -155,7 +157,12 @@ def _targets(a, kinds):
 # W-127 · P8-P §B.1: custody also covers a controller's existing private
 # root (Keeper, Baser, Configer only). "client" is a custody target set,
 # never a node role: it stays out of _ROLE_KINDS and role_kinds.
-_CUSTODY_KINDS = dict(_ROLE_KINDS + (("client", ("ks", "db", "cf")),))
+# W-132 · P8-CHO §B: the hosted bulk registrar (P) and observer (O) are
+# custody target sets in this wave, not node roles: Keeper, Baser, Configer
+# and the exact RegBaser keri/acdc/reg[/base]/name.
+_BULK_KINDS = ("ks", "db", "cf", "acdc")
+_CUSTODY_KINDS = dict(_ROLE_KINDS + (("client", ("ks", "db", "cf")), ("registrar", _BULK_KINDS),
+                                     ("observer", _BULK_KINDS)))
 
 
 def custody_targets(*, head_dir, name, base, alias, role):
