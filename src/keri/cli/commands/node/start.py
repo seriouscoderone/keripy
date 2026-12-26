@@ -6,8 +6,9 @@ keri.cli.commands.node.start module
 keripy-wt-arch 22ba121a, "D seam and process boundary"; W-91), for a witness
 or, since M1 section N (P7-M1-mailbox.md at dda20f22), a mailbox, since W1
 section N (P7-W1-watcher.md at 18328b19), a watcher, or, since P8-CHO section N
-(P8-CHO-hosted-bulk.md at 8b64819a), a registrar. It is reached
-only through the entrypoint's node branch, which has already admitted every
+(P8-CHO-hosted-bulk.md at 8b64819a), a registrar, or, since section N5 of
+that packet, an observer. It is reached only through
+the entrypoint's node branch, which has already admitted every
 option exactly as for ``kli node run``, refused the controls the leaf does
 not take, required consent, made the startup budget from the original start
 and installed the flag-only SIGINT/SIGTERM observers.

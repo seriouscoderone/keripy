@@ -75,6 +75,16 @@ v4]}`` (never ``oneOf``). A registrar publishes no OOBI: its ready report
 carries an empty ``oobis`` list (the v4 schema allows no item), which the
 adapters require exactly. Witness v1, mailbox v2, watcher v3, status and
 stop are unchanged.
+
+P8-CHO section N5 (the same packet) admits a fifth role, ``observer``, on
+the same terms: asked for only with ``--role observer``, never ``--tcp``,
+and ``--expected-aid``, ``--yes`` and one explicit passcode file or
+descriptor. Each operation-data schema gains its frozen v5 alternative,
+embedded as the ordered ``{"anyOf": [v1, v2, v3, v4, v5]}`` (never
+``oneOf``). An observer publishes no OOBI either: its ready report carries
+an empty ``oobis`` list (the v5 schema allows no item), which the adapters
+require exactly. Witness v1, mailbox v2, watcher v3, registrar v4, status
+and stop are unchanged; backer stays unsupported.
 """
 import contextvars
 import hashlib
@@ -101,16 +111,16 @@ STOP_PATH = ("node", "stop")
 SERVICE_PATHS = (RUN_PATH, START_PATH)            # the run inputs: address, role, AID, consent, timings
 CONTROL_PATHS = (STATUS_PATH, STOP_PATH)          # an explicit --head-dir only
 DEFAULT_ROLE = "witness"
-# M1 N, W1 N and P8-CHO N: the admitted roles, in the order of the packaged alternatives.
-BRANCH_ROLES = ("witness", "mailbox", "watcher", "registrar")
+# M1 N, W1 N, P8-CHO N4 and N5: the admitted roles, in the order of the packaged alternatives.
+BRANCH_ROLES = ("witness", "mailbox", "watcher", "registrar", "observer")
 ROLES = frozenset(BRANCH_ROLES)
 # Roles with no TCP listener that need one explicit passcode source.
-EXPLICIT_ROLES = frozenset({"mailbox", "watcher", "registrar"})
+EXPLICIT_ROLES = frozenset({"mailbox", "watcher", "registrar", "observer"})
 # P8-CHO N: roles whose ready report publishes no controller OOBI (oobis is []).
-NO_OOBI_ROLES = frozenset({"registrar"})
+NO_OOBI_ROLES = frozenset({"registrar", "observer"})
 # W-80 C: standalone requests the packet refuses. M1 removed mailbox, W1
-# removed watcher, P8-CHO N4 removed registrar (observer waits for N5).
-UNSUPPORTED_ROLES = frozenset({"observer", "backer", "registry", "oobi", "query"})
+# removed watcher, P8-CHO N4 removed registrar and N5 removed observer.
+UNSUPPORTED_ROLES = frozenset({"backer", "registry", "oobi", "query"})
 DEFAULT_STARTUP_TIMEOUT = 30.0
 
 # Runtime controls the entrypoint strips (common/runtime.py) that each node leaf accepts.
@@ -134,9 +144,9 @@ SCHEMA_PACKAGE = __package__ + ".schemas"
 # witness copy of keripy-wt-arch 22ba121a docs/decisions/contracts/, the v2
 # mailbox document frozen by P7-M1-mailbox.md "Three versioned resources"
 # (dda20f22), the v3 watcher document frozen by P7-W1-watcher.md "Frozen
-# schemas and examples" (18328b19) and the v4 registrar document frozen by
-# P8-CHO-hosted-bulk.md section N (8b64819a). They are operation data for
-# these leaves only, never public catalog URNs.
+# schemas and examples" (18328b19), and the v4 registrar and v5 observer
+# documents frozen by P8-CHO-hosted-bulk.md section N (8b64819a). They are
+# operation data for these leaves only, never public catalog URNs.
 SCHEMAS = MappingProxyType({
     "ready": (("node-ready-v1.schema.json", "urn:keri:kli:node-ready:1",
                "714c31b9920ccf3620e545804c4d2274af5354f36788fab55e30dbdf23bee267"),
@@ -145,7 +155,9 @@ SCHEMAS = MappingProxyType({
               ("node-ready-v3.schema.json", "urn:keri:kli:node-ready:3",
                "0063b0f573f5fd23c86489dd0cf149e3c6aeca3324d4bc21eb5e5c556043df08"),
               ("node-ready-v4.schema.json", "urn:keri:kli:node-ready:4",
-               "afa4fc6f9d9f3edea01da890221175afcba0d32b90e913f43fd13455b5137ba8")),
+               "afa4fc6f9d9f3edea01da890221175afcba0d32b90e913f43fd13455b5137ba8"),
+              ("node-ready-v5.schema.json", "urn:keri:kli:node-ready:5",
+               "fb56d1140e2caad6ecb1fd8ff68149c5356086d95e195ffbee1dab5acc77a504")),
     "stopped": (("node-run-result-v1.schema.json", "urn:keri:kli:node-run-result:1",
                  "fc5400741c637f7468c5a58e85d2aef5aa7e9759fb7606b6ad6be0b4ecb81497"),
                 ("node-run-result-v2.schema.json", "urn:keri:kli:node-run-result:2",
@@ -153,7 +165,9 @@ SCHEMAS = MappingProxyType({
                 ("node-run-result-v3.schema.json", "urn:keri:kli:node-run-result:3",
                  "85a2d1e4a61ebdecfe8943e321e47758e4daadacd75b0d9e0fc77c3b5fc1d651"),
                 ("node-run-result-v4.schema.json", "urn:keri:kli:node-run-result:4",
-                 "d404888ee9fd5cd366b8500d09e39a5edf7017fc33c399186a3e0f208d578422")),
+                 "d404888ee9fd5cd366b8500d09e39a5edf7017fc33c399186a3e0f208d578422"),
+                ("node-run-result-v5.schema.json", "urn:keri:kli:node-run-result:5",
+                 "0e8b420c185e3cd8d6738529db150e628571ea9e4aa1ee34dd34a8f749ff52f6")),
 })
 
 _REFUSED_TEXT = MappingProxyType({path: f"this control is not accepted by kli node {path[1]}"
@@ -197,7 +211,7 @@ def _internal():
 
 
 def passcode_required(path=RUN_PATH, role="mailbox"):
-    """A mailbox, watcher or registrar run or start named no explicit passcode source."""
+    """A mailbox, watcher, registrar or observer run or start named no explicit passcode source."""
     return KliError("INPUT_REQUIRED", Category.INPUT_REQUIRED,
                     f"kli node {path[1]} --role {role} needs the keystore passcode from one explicit source",
                     argument="--passcode-file",
@@ -701,7 +715,7 @@ def _alternatives(kind):
 
 
 def embedded(kind):
-    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2, v3, v4]}``."""
+    """The exact descriptor form of one kind: ``{"anyOf": [v1, v2, v3, v4, v5]}``."""
     return {"anyOf": list(_alternatives(kind))}
 
 
@@ -938,7 +952,7 @@ def _identity(data, request, address):
     """The fields every ready report of this invocation must carry exactly:
     the admitted role, the expected AID, the address's HTTP port, its TCP
     port (null except for a witness) and its OOBIs: the single controller
-    OOBI, or none at all for a registrar."""
+    OOBI, or none at all for a registrar or an observer."""
     return (same(data["role"], request.role) and same(data["aid"], request.expected_aid)
             and type(data["pid"]) is int and same(data["ports"], _ports(address))
             and same(data["oobis"], expected_oobis(request, address)))

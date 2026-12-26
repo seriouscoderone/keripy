@@ -16,6 +16,11 @@ W-136 (P8-CHO section N, P8-CHO-hosted-bulk.md at keripy-wt-arch 8b64819a)
 adds the registrar role: admission on the mailbox terms, the frozen v4
 transform of v3, the ordered four-branch ``anyOf`` with its drift and decoy
 refusals, and the ready report with no OOBI that a registrar must publish.
+
+W-139 (P8-CHO section N5, the same packet) adds the observer role on the
+same terms: the frozen v5 transform of v3, the ordered five-branch
+``anyOf`` with its drift and v6/v7 decoy refusals, and an observer ready
+report that, like a registrar's, carries no OOBI. Backer stays unsupported.
 """
 import copy
 import hashlib
@@ -50,11 +55,12 @@ BASE_ARGS = ("--head-dir", "/srv/nodes/east", "--alias", "east", "--expected-aid
 MBX_ADDRESS = ("--head-dir", "/srv/nodes/post", "--name", "post", "--base", "east", "--alias", "box",
                "--http", "5641", "--no-tcp")
 MBX_ARGS = ("--role", "mailbox", *MBX_ADDRESS, "--expected-aid", AID, "--yes", "--passcode-fd", "9")
-# W1 N and P8-CHO N: a watcher and a registrar are admitted on exactly the
-# mailbox terms (no TCP, no defaults, one explicit passcode source), so the
-# same request serves all three.
-EXPLICIT = ("mailbox", "watcher", "registrar")
-ALL_ROLES = ["witness", "mailbox", "watcher", "registrar"]
+# W1 N and P8-CHO N4/N5: a watcher, a registrar and an observer are admitted
+# on exactly the mailbox terms (no TCP, no defaults, one explicit passcode
+# source), so the same request serves all four.
+EXPLICIT = ("mailbox", "watcher", "registrar", "observer")
+ALL_ROLES = ["witness", "mailbox", "watcher", "registrar", "observer"]
+NO_OOBI = ("registrar", "observer")
 
 
 def explicit_args(role):
@@ -223,16 +229,17 @@ def test_defaults_are_the_descriptor_documented_values():
 
 
 # ---------------------------------------------------------------------------
-# M1 N, W1 N and P8-CHO N: mailbox, watcher and registrar admission
+# M1 N, W1 N and P8-CHO N4/N5: mailbox, watcher, registrar and observer admission
 # ---------------------------------------------------------------------------
 
-def test_the_four_roles_and_the_still_gated_negative_roles():
+def test_the_five_roles_and_the_still_gated_negative_roles():
     assert no.ROLES == set(ALL_ROLES) and no.DEFAULT_ROLE == "witness"
-    assert no.EXPLICIT_ROLES == set(EXPLICIT) and no.NO_OOBI_ROLES == {"registrar"}
+    assert no.BRANCH_ROLES == tuple(ALL_ROLES)
+    assert no.EXPLICIT_ROLES == set(EXPLICIT) and no.NO_OOBI_ROLES == set(NO_OOBI)
     assert not set(ALL_ROLES) & no.UNSUPPORTED_ROLES
-    assert no.UNSUPPORTED_ROLES == {"observer", "backer", "registry", "oobi", "query"}
+    assert no.UNSUPPORTED_ROLES == {"backer", "registry", "oobi", "query"}
     for leaf in ("run", "start"):
-        for role in ("backer", "observer"):          # observer waits for its own v5 stage (N5)
+        for role in ("backer", "registry", "oobi", "query"):          # backer stays gated after N5
             expect(refusal(admit, *MBX_ARGS[2:], "--role", role, leaf=leaf), "UNSUPPORTED_CAPABILITY",
                    Category.USAGE, "--role")
 
@@ -305,6 +312,7 @@ def test_status_and_stop_stay_role_free(leaf, args):
     assert refusal(admit, *args, "--role", "mailbox", leaf=leaf).exit_code == 2
     assert refusal(admit, *args, "--role", "watcher", leaf=leaf).exit_code == 2
     assert refusal(admit, *args, "--role", "registrar", leaf=leaf).exit_code == 2
+    assert refusal(admit, *args, "--role", "observer", leaf=leaf).exit_code == 2
     assert "role" not in {p["name"] for p in catalog.describe(("node", leaf))["parameters"]}
 
 
@@ -512,7 +520,13 @@ FROZEN_V4 = {"node-profile-v4.schema.json":
              "node-ready-v4.schema.json": (1285, "afa4fc6f9d9f3edea01da890221175afcba0d32b90e913f43fd13455b5137ba8"),
              "node-run-result-v4.schema.json":
                  (789, "d404888ee9fd5cd366b8500d09e39a5edf7017fc33c399186a3e0f208d578422")}
-FROZEN = {**FROZEN_V2, **FROZEN_V3, **FROZEN_V4}
+# P8-CHO-hosted-bulk.md section N (8b64819a:423-425): the frozen v5 bytes.
+FROZEN_V5 = {"node-profile-v5.schema.json":
+                 (1324, "f7290c499f991cefecb466ee30ee8d6af3bf82eceaa5e78fe808e12ebacb253e"),
+             "node-ready-v5.schema.json": (1283, "fb56d1140e2caad6ecb1fd8ff68149c5356086d95e195ffbee1dab5acc77a504"),
+             "node-run-result-v5.schema.json":
+                 (787, "0e8b420c185e3cd8d6738529db150e628571ea9e4aa1ee34dd34a8f749ff52f6")}
+FROZEN = {**FROZEN_V2, **FROZEN_V3, **FROZEN_V4, **FROZEN_V5}
 
 
 def _packaged(name):
@@ -524,7 +538,7 @@ def test_packaged_schemas_match_their_digests_and_the_embedded_descriptor_schema
     start = catalog.describe(no.START_PATH)
     for kind, alternatives in no.SCHEMAS.items():
         assert [urn for _, urn, _ in alternatives] == [f"urn:keri:kli:{alternatives[0][0][:-15]}:{v}"
-                                                       for v in (1, 2, 3, 4)]
+                                                       for v in (1, 2, 3, 4, 5)]
         docs = []
         for name, urn, digest in alternatives:
             data = _packaged(name)
@@ -537,7 +551,7 @@ def test_packaged_schemas_match_their_digests_and_the_embedded_descriptor_schema
     assert spec["item_schema"] == no.embedded("ready") == start["result_schema"]
     assert spec["result_schema"] == no.embedded("stopped") and start["item_schema"] is None
     assert all(name in FROZEN for name, _, _ in alternatives[1:])
-    for role, index in (("witness", 0), ("mailbox", 1), ("watcher", 2), ("registrar", 3)):
+    for role, index in (("witness", 0), ("mailbox", 1), ("watcher", 2), ("registrar", 3), ("observer", 4)):
         schemas = no.packaged_schemas(spec, role)
         assert schemas.ready.schema == spec["item_schema"]["anyOf"][index]
         assert schemas.stopped.schema == spec["result_schema"]["anyOf"][index]
@@ -588,6 +602,27 @@ def test_the_v4_documents_are_the_packet_transform_of_v3_at_the_frozen_bytes_and
         assert (len(raw), hashlib.sha256(raw).hexdigest()) == FROZEN_V4[f"{stem}-v4.schema.json"]
 
 
+def test_the_v5_documents_are_the_packet_transform_of_v3_at_the_frozen_bytes_and_digests():
+    """The same executable definition, for (5, "observer"), reproduces the
+    packaged v5 bytes exactly; the v1-v4 bytes stay as frozen."""
+    for stem in ("node-profile", "node-ready", "node-run-result"):
+        doc = json.loads(_packaged(f"{stem}-v3.schema.json"))
+        doc["$id"] = f"urn:keri:kli:{stem}:5"
+        doc["title"] = f"Standalone observer {stem} v5"
+        p = doc["properties"]
+        p["role"] = {"const": "observer"}
+        p["schema_version"] = {"const": "5"}
+        if stem == "node-ready":
+            p["oobis"] = dict(type="array", minItems=0, maxItems=0)
+        raw = (json.dumps(doc, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        assert _packaged(f"{stem}-v5.schema.json") == raw
+        assert (len(raw), hashlib.sha256(raw).hexdigest()) == FROZEN_V5[f"{stem}-v5.schema.json"]
+        assert raw != _packaged(f"{stem}-v4.schema.json")
+    for name, (size, digest) in {**FROZEN_V2, **FROZEN_V3, **FROZEN_V4}.items():
+        data = _packaged(name)
+        assert (len(data), hashlib.sha256(data).hexdigest()) == (size, digest)
+
+
 ALL_NAMES = [name for alternatives in no.SCHEMAS.values() for name, _, _ in alternatives]
 
 
@@ -628,52 +663,64 @@ def _v(kind, index):
 
 
 def _decoy(kind, version, role):
-    """A well-formed later-version document cut from v4 (a v5/v6 decoy)."""
-    doc = _v(kind, 3)
+    """A well-formed later-version document cut from v5 (a v6/v7 decoy)."""
+    doc = _v(kind, 4)
     doc["$id"] = doc["$id"].rsplit(":", 1)[0] + f":{version}"
     doc["properties"]["schema_version"], doc["properties"]["role"] = {"const": str(version)}, {"const": role}
     return doc
 
 
 @pytest.mark.parametrize("shape", [
-    "drift-v1", "drift-v2", "drift-v3", "drift-v4", "drift-v4-oobis", "duplicate-v1", "duplicate-v3",
-    "duplicate-v4", "swapped-12", "swapped-23", "swapped-13", "swapped-34", "swapped-14", "reversed", "extra",
-    "v1-only", "v3-only", "v4-only", "m1-pair", "w1-triple", "missing-v2", "missing-v3", "bare-v1", "bare-v3",
-    "bare-v4", "substituted", "substituted-v4", "decoy-v5-appended", "decoy-v5-for-v4", "decoy-v6-appended",
-    "wrapper-key", "oneOf", "allOf", "tuple"])
+    "drift-v1", "drift-v2", "drift-v3", "drift-v4", "drift-v5", "drift-v4-oobis", "drift-v5-oobis", "drift-v5-role",
+    "duplicate-v1", "duplicate-v3", "duplicate-v4", "duplicate-v5", "swapped-12", "swapped-23", "swapped-13",
+    "swapped-34", "swapped-45", "swapped-35", "swapped-15", "reversed", "extra", "v1-only", "v3-only", "v4-only",
+    "v5-only", "m1-pair", "w1-triple", "n4-quad", "missing-v2", "missing-v3", "missing-v4", "bare-v1", "bare-v3",
+    "bare-v4", "bare-v5", "substituted", "substituted-v4", "substituted-v5", "decoy-v6-appended", "decoy-v6-for-v5",
+    "decoy-v7-appended", "decoy-v6-backer", "wrapper-key", "oneOf", "allOf", "tuple"])
 @pytest.mark.parametrize("role", ALL_ROLES)
 def test_a_descriptor_whose_embedded_alternatives_drifted_fails_closed(shape, role):
-    """Exactly the ordered {"anyOf": [v1, v2, v3, v4]}: no duplicate,
+    """Exactly the ordered {"anyOf": [v1, v2, v3, v4, v5]}: no duplicate,
     swapped, extra, missing, substituted or later-version decoy branch (the
-    M1 pair and W1 triple included), no other combinator, no extra wrapper
-    key, even where a sample instance would still validate."""
-    v1, v2, v3, v4 = (_v("ready", i) for i in range(4))
-    drift1, drift2, drift3, drift4, drift4o = (_v("ready", i) for i in (0, 1, 2, 3, 3))
+    M1 pair, W1 triple and N4 quadruple included), no other combinator, no
+    extra wrapper key, even where a sample instance would still validate."""
+    v1, v2, v3, v4, v5 = (_v("ready", i) for i in range(5))
+    drift1, drift2, drift3, drift4, drift5, drift4o, drift5o, drift5r = (_v("ready", i)
+                                                                         for i in (0, 1, 2, 3, 4, 3, 4, 4))
     drift1["properties"]["pid"]["minimum"] = 0
     drift2["properties"]["ports"]["properties"]["tcp"] = {"type": ["null", "integer"]}
     drift3["properties"]["role"] = {"const": "mailbox"}
     drift4["properties"]["ports"]["properties"]["tcp"] = {"$ref": "#/$defs/port"}
+    drift5["properties"]["ports"]["properties"]["tcp"] = {"$ref": "#/$defs/port"}
     drift4o["properties"]["oobis"]["maxItems"] = 1
+    drift5o["properties"]["oobis"]["maxItems"] = 1
+    drift5r["properties"]["role"] = {"const": "registrar"}
     other = _v("stopped", 2)
-    bad = {"drift-v1": {"anyOf": [drift1, v2, v3, v4]}, "drift-v2": {"anyOf": [v1, drift2, v3, v4]},
-           "drift-v3": {"anyOf": [v1, v2, drift3, v4]}, "drift-v4": {"anyOf": [v1, v2, v3, drift4]},
-           "drift-v4-oobis": {"anyOf": [v1, v2, v3, drift4o]},
-           "duplicate-v1": {"anyOf": [v1, v1, v3, v4]}, "duplicate-v3": {"anyOf": [v1, v3, v3, v4]},
-           "duplicate-v4": {"anyOf": [v1, v2, v4, v4]}, "swapped-12": {"anyOf": [v2, v1, v3, v4]},
-           "swapped-23": {"anyOf": [v1, v3, v2, v4]}, "swapped-13": {"anyOf": [v3, v2, v1, v4]},
-           "swapped-34": {"anyOf": [v1, v2, v4, v3]}, "swapped-14": {"anyOf": [v4, v2, v3, v1]},
-           "reversed": {"anyOf": [v4, v3, v2, v1]}, "extra": {"anyOf": [v1, v2, v3, v4, v4]},
+    bad = {"drift-v1": {"anyOf": [drift1, v2, v3, v4, v5]}, "drift-v2": {"anyOf": [v1, drift2, v3, v4, v5]},
+           "drift-v3": {"anyOf": [v1, v2, drift3, v4, v5]}, "drift-v4": {"anyOf": [v1, v2, v3, drift4, v5]},
+           "drift-v5": {"anyOf": [v1, v2, v3, v4, drift5]}, "drift-v4-oobis": {"anyOf": [v1, v2, v3, drift4o, v5]},
+           "drift-v5-oobis": {"anyOf": [v1, v2, v3, v4, drift5o]},
+           "drift-v5-role": {"anyOf": [v1, v2, v3, v4, drift5r]},
+           "duplicate-v1": {"anyOf": [v1, v1, v3, v4, v5]}, "duplicate-v3": {"anyOf": [v1, v3, v3, v4, v5]},
+           "duplicate-v4": {"anyOf": [v1, v2, v3, v4, v4]}, "duplicate-v5": {"anyOf": [v1, v2, v3, v5, v5]},
+           "swapped-12": {"anyOf": [v2, v1, v3, v4, v5]}, "swapped-23": {"anyOf": [v1, v3, v2, v4, v5]},
+           "swapped-13": {"anyOf": [v3, v2, v1, v4, v5]}, "swapped-34": {"anyOf": [v1, v2, v4, v3, v5]},
+           "swapped-45": {"anyOf": [v1, v2, v3, v5, v4]}, "swapped-35": {"anyOf": [v1, v2, v5, v4, v3]},
+           "swapped-15": {"anyOf": [v5, v2, v3, v4, v1]}, "reversed": {"anyOf": [v5, v4, v3, v2, v1]},
+           "extra": {"anyOf": [v1, v2, v3, v4, v5, v5]},
            "v1-only": {"anyOf": [v1]}, "v3-only": {"anyOf": [v3]}, "v4-only": {"anyOf": [v4]},
-           "m1-pair": {"anyOf": [v1, v2]}, "w1-triple": {"anyOf": [v1, v2, v3]},
-           "missing-v2": {"anyOf": [v1, v3, v4]}, "missing-v3": {"anyOf": [v1, v2, v4]},
-           "bare-v1": v1, "bare-v3": v3, "bare-v4": v4,
-           "substituted": {"anyOf": [v1, v2, other, v4]}, "substituted-v4": {"anyOf": [v1, v2, v3, other]},
-           "decoy-v5-appended": {"anyOf": [v1, v2, v3, v4, _decoy("ready", 5, "observer")]},
-           "decoy-v5-for-v4": {"anyOf": [v1, v2, v3, _decoy("ready", 5, "registrar")]},
-           "decoy-v6-appended": {"anyOf": [v1, v2, v3, v4, _decoy("ready", 6, "registrar")]},
-           "wrapper-key": {"anyOf": [v1, v2, v3, v4], "$id": "urn:keri:kli:node-ready:any"},
-           "oneOf": {"oneOf": [v1, v2, v3, v4]}, "allOf": {"allOf": [v1, v2, v3, v4]},
-           "tuple": {"anyOf": (v1, v2, v3, v4)}}[shape]
+           "v5-only": {"anyOf": [v5]}, "m1-pair": {"anyOf": [v1, v2]}, "w1-triple": {"anyOf": [v1, v2, v3]},
+           "n4-quad": {"anyOf": [v1, v2, v3, v4]}, "missing-v2": {"anyOf": [v1, v3, v4, v5]},
+           "missing-v3": {"anyOf": [v1, v2, v4, v5]}, "missing-v4": {"anyOf": [v1, v2, v3, v5]},
+           "bare-v1": v1, "bare-v3": v3, "bare-v4": v4, "bare-v5": v5,
+           "substituted": {"anyOf": [v1, v2, other, v4, v5]}, "substituted-v4": {"anyOf": [v1, v2, v3, other, v5]},
+           "substituted-v5": {"anyOf": [v1, v2, v3, v4, other]},
+           "decoy-v6-appended": {"anyOf": [v1, v2, v3, v4, v5, _decoy("ready", 6, "observer")]},
+           "decoy-v6-for-v5": {"anyOf": [v1, v2, v3, v4, _decoy("ready", 6, "observer")]},
+           "decoy-v7-appended": {"anyOf": [v1, v2, v3, v4, v5, _decoy("ready", 7, "observer")]},
+           "decoy-v6-backer": {"anyOf": [v1, v2, v3, v4, v5, _decoy("ready", 6, "backer")]},
+           "wrapper-key": {"anyOf": [v1, v2, v3, v4, v5], "$id": "urn:keri:kli:node-ready:any"},
+           "oneOf": {"oneOf": [v1, v2, v3, v4, v5]}, "allOf": {"allOf": [v1, v2, v3, v4, v5]},
+           "tuple": {"anyOf": (v1, v2, v3, v4, v5)}}[shape]
     spec = catalog.describe(no.RUN_PATH)
     spec["item_schema"] = bad
     expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
@@ -681,14 +728,16 @@ def test_a_descriptor_whose_embedded_alternatives_drifted_fails_closed(shape, ro
     start["result_schema"] = bad
     expect(refusal(no.result_validator, start, role), "INTERNAL_ERROR", Category.INTERNAL)
     spec = catalog.describe(no.RUN_PATH)
-    spec["result_schema"] = {"anyOf": [_v("stopped", 0), _v("stopped", 1), _v("stopped", 3), _v("stopped", 2)]}
+    spec["result_schema"] = {"anyOf": [_v("stopped", i) for i in (0, 1, 2, 4, 3)]}
     expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
-    spec["result_schema"] = {"anyOf": [_v("stopped", i) for i in range(3)]}
+    spec["result_schema"] = {"anyOf": [_v("stopped", i) for i in range(4)]}
+    expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
+    spec["result_schema"] = {"anyOf": [*(_v("stopped", i) for i in range(5)), _decoy("stopped", 6, "observer")]}
     expect(refusal(no.packaged_schemas, spec, role), "INTERNAL_ERROR", Category.INTERNAL)
 
 
-@pytest.mark.parametrize("role", [None, "", "Mailbox", "Watcher", "Registrar", "registrar ", "observer", "backer",
-                                  "nosuch"])
+@pytest.mark.parametrize("role", [None, "", "Mailbox", "Watcher", "Registrar", "registrar ", "Observer", "observer ",
+                                  "backer", "registry", "nosuch"])
 def test_an_unadmitted_role_selects_no_branch(role):
     if role is None:
         expect(refusal(no.packaged_schemas, catalog.describe(no.RUN_PATH), role), "INTERNAL_ERROR",
@@ -701,7 +750,7 @@ def test_an_unadmitted_role_selects_no_branch(role):
 def test_status_and_stop_result_validators_take_no_role():
     for path in no.CONTROL_PATHS:
         assert no.result_validator(catalog.describe(path)).schema == no.CONTROL_RESULTS[path]
-        for role in ("mailbox", "watcher", "registrar"):
+        for role in ("mailbox", "watcher", "registrar", "observer"):
             expect(refusal(no.result_validator, catalog.describe(path), role), "INTERNAL_ERROR", Category.INTERNAL)
 
 
@@ -713,10 +762,11 @@ def test_validators_resolve_only_their_own_defs(role):
     assert not any(schemas.ready.is_valid(READY[other]()) for other in READY if other != role)
     assert not schemas.ready.is_valid({**good, "ports": {**good["ports"], "http": 0}})
     assert schemas.ready.is_valid({**good, "ports": {**good["ports"], "http": 65535}})
-    # each branch resolves "#/$defs/port" under its own $id, offline, and only those four documents exist
+    # each branch resolves "#/$defs/port" under its own $id, offline, and only those five documents exist
     registry = schemas.ready._registry
     assert sorted(registry) == ["urn:keri:kli:node-ready:1", "urn:keri:kli:node-ready:2",
-                                "urn:keri:kli:node-ready:3", "urn:keri:kli:node-ready:4"]
+                                "urn:keri:kli:node-ready:3", "urn:keri:kli:node-ready:4",
+                                "urn:keri:kli:node-ready:5"]
     with pytest.raises(Exception):
         type(schemas.ready)({"$ref": "https://example.invalid/x"}, registry=registry).is_valid({})
     with pytest.raises(Exception):
@@ -936,8 +986,21 @@ def stopped4(aid=AID, gen=GEN):
             "reason": "duration-expired"}
 
 
-READY = {"witness": ready, "mailbox": ready2, "watcher": ready3, "registrar": ready4}
-STOPPED = {"witness": stopped, "mailbox": stopped2, "watcher": stopped3, "registrar": stopped4}
+def ready5(aid=AID, http=5641, pid=None, gen=GEN):
+    """A P8-CHO N5 v5 observer ready report: TCP null and no OOBI at all."""
+    return {"schema_version": "5", "kind": "keri.node.ready", "role": "observer",
+            "pid": os.getpid() if pid is None else pid, "generation": gen, "aid": aid,
+            "ports": {"http": http, "tcp": None}, "oobis": []}
+
+
+def stopped5(aid=AID, gen=GEN):
+    return {"schema_version": "5", "kind": "keri.node.stopped", "role": "observer", "generation": gen, "aid": aid,
+            "reason": "duration-expired"}
+
+
+READY = {"witness": ready, "mailbox": ready2, "watcher": ready3, "registrar": ready4, "observer": ready5}
+STOPPED = {"witness": stopped, "mailbox": stopped2, "watcher": stopped3, "registrar": stopped4,
+           "observer": stopped5}
 CONTROLLER = f"http://127.0.0.1:5641/oobi/{AID}/controller"
 
 
@@ -1082,7 +1145,7 @@ def test_a_non_outcome_return_is_internal():
 
 
 # ---------------------------------------------------------------------------
-# M1 N, W1 N and P8-CHO N: mailbox, watcher and registrar results, exact
+# M1 N, W1 N and P8-CHO N4/N5: mailbox, watcher, registrar and observer results, exact
 # native types, the admitted branch only
 # ---------------------------------------------------------------------------
 
@@ -1099,8 +1162,8 @@ def test_an_explicit_role_run_publishes_its_ready_item_then_its_stopped_result(m
     if mode == OutputMode.HUMAN:
         first, last = out.text().splitlines()
         assert first.startswith(f"{role} ready: aid " + AID + " http 5641 tcp disabled oobi ")
-        assert (first == f"registrar ready: aid {AID} http 5641 tcp disabled oobi none generation {GEN}"
-                if role == "registrar" else f" oobi {CONTROLLER} " in first)
+        assert (first == f"{role} ready: aid {AID} http 5641 tcp disabled oobi none generation {GEN}"
+                if role in NO_OOBI else f" oobi {CONTROLLER} " in first)
         assert last == f"{role} stopped: duration expired, generation " + GEN
     else:
         records = [json.loads(line) for line in out.text().splitlines()]
@@ -1133,16 +1196,17 @@ def test_ready_values_must_have_exact_native_json_types(role):
 
 def _explicit_bad(role):
     good = READY[role]
-    other = {"mailbox": ready3, "watcher": ready2, "registrar": ready3}[role]
+    other = {"mailbox": ready3, "watcher": ready2, "registrar": ready3, "observer": ready4}[role]
     version = good()["schema_version"]
-    if role == "registrar":       # a registrar publishes no OOBI: any OOBI at all is refused
+    if role in NO_OOBI:           # a registrar or observer publishes no OOBI: any OOBI at all is refused
         oobis = [[CONTROLLER], [CONTROLLER, CONTROLLER]]
     else:
         oobis = [[], [CONTROLLER, CONTROLLER]]
     return [ready(http=5641, tcp=None), other(), {**good(), "role": "witness"},
-            {**good(), "role": {"mailbox": "watcher", "watcher": "registrar", "registrar": "watcher"}[role]},
+            {**good(), "role": {"mailbox": "watcher", "watcher": "registrar", "registrar": "observer",
+                                "observer": "registrar"}[role]},
             {**good(), "schema_version": "1"}, {**other(), "role": role},
-            {**good(), "schema_version": {"2": "3", "3": "4", "4": "3"}[version]},
+            {**good(), "schema_version": {"2": "3", "3": "4", "4": "5", "5": "4"}[version]},
             {**good(), "ports": {"http": 5641, "tcp": 5642}},
             {**good(), "ports": {"http": 5641}}, good(aid="Bother"), good(http=5640),
             good(pid=1), {**good(), "oobis": oobis[0]},
@@ -1163,11 +1227,13 @@ def test_an_explicit_role_sink_refuses_other_branches_tcp_and_anything_else_inco
     assert info.value.exit_code == 1 and out.text() == "" and sink.published is None
 
 
-def test_a_witness_sink_refuses_the_v2_mailbox_v3_watcher_and_v4_registrar_shapes():
+def test_a_witness_sink_refuses_the_v2_mailbox_v3_watcher_v4_registrar_and_v5_observer_shapes():
     for bad in (ready2(http=5631), {**ready2(http=5631), "ports": {"http": 5631, "tcp": 5632}},
                 ready3(http=5631), {**ready3(http=5631), "ports": {"http": 5631, "tcp": 5632}},
                 ready4(http=5631), {**ready4(http=5631), "ports": {"http": 5631, "tcp": 5632}},
-                {**ready4(http=5631), "role": "witness", "schema_version": "1"}):
+                {**ready4(http=5631), "role": "witness", "schema_version": "1"},
+                ready5(http=5631), {**ready5(http=5631), "ports": {"http": 5631, "tcp": 5632}},
+                {**ready5(http=5631), "role": "witness", "schema_version": "1"}):
         sink, renderer, out, *_ = sink_for(OutputMode.NDJSON)
         with pytest.raises(KliError):
             sink(bad)
@@ -1186,7 +1252,12 @@ def test_a_witness_sink_refuses_the_v2_mailbox_v3_watcher_and_v4_registrar_shape
     ("watcher", stopped4()), ("witness", stopped4()), ("registrar", {**stopped4(), "role": "watcher"}),
     ("registrar", {**stopped4(), "schema_version": "3"}), ("registrar", stopped4(gen="f" * 32)),
     ("registrar", stopped4(aid="Bother")), ("registrar", {**stopped4(), "reason": "signal"}),
-    ("registrar", {**stopped3(), "role": "registrar"}), ("registrar", {**stopped4(), "extra": 1})])
+    ("registrar", {**stopped3(), "role": "registrar"}), ("registrar", {**stopped4(), "extra": 1}),
+    ("observer", stopped4()), ("observer", stopped()), ("registrar", stopped5()), ("witness", stopped5()),
+    ("observer", {**stopped5(), "role": "registrar"}), ("observer", {**stopped5(), "schema_version": "4"}),
+    ("observer", stopped5(gen="f" * 32)), ("observer", stopped5(aid="Bother")),
+    ("observer", {**stopped5(), "reason": "signal"}), ("observer", {**stopped4(), "role": "observer"}),
+    ("observer", {**stopped5(), "extra": 1}), ("observer", {**stopped5(), "schema_version": "6"})])
 def test_a_stopped_result_of_the_other_branch_or_inconsistent_is_internal(role, value):
     sink, renderer, out, err, req, schemas = sink_for(OutputMode.JSON, role=role)
     sink(READY[role]())
@@ -1237,6 +1308,8 @@ def test_start_success_is_the_committed_ready_report_of_the_admitted_branch():
     assert code == 0 and rec["data"] == ready3(pid=child)
     code, rec = _started("registrar", ready4(pid=child))
     assert code == 0 and rec["data"] == ready4(pid=child)
+    code, rec = _started("observer", ready5(pid=child))
+    assert code == 0 and rec["data"] == ready5(pid=child)
 
 
 @pytest.mark.parametrize("role,bad", [
@@ -1246,7 +1319,10 @@ def test_start_success_is_the_committed_ready_report_of_the_admitted_branch():
     ("watcher", "tcp"), ("watcher", "float-pid"), ("watcher", "aid"), ("watcher", "http"), ("watcher", "oobi"),
     ("watcher", "v4"), ("mailbox", "v4"), ("witness", "v4"), ("registrar", "v3"), ("registrar", "v2"),
     ("registrar", "v1"), ("registrar", "own-pid"), ("registrar", "tcp"), ("registrar", "float-pid"),
-    ("registrar", "aid"), ("registrar", "http"), ("registrar", "oobi"), ("registrar", "controller-oobi")])
+    ("registrar", "aid"), ("registrar", "http"), ("registrar", "oobi"), ("registrar", "controller-oobi"),
+    ("registrar", "v5"), ("watcher", "v5"), ("witness", "v5"), ("observer", "v4"), ("observer", "v3"),
+    ("observer", "v1"), ("observer", "own-pid"), ("observer", "tcp"), ("observer", "float-pid"),
+    ("observer", "aid"), ("observer", "http"), ("observer", "oobi"), ("observer", "controller-oobi")])
 def test_start_success_of_the_wrong_branch_or_identity_is_internal(role, bad):
     child = os.getpid() + 1
     make = READY[role]
@@ -1257,13 +1333,14 @@ def test_start_success_of_the_wrong_branch_or_identity_is_internal(role, bad):
             "aid": make(aid="Bother", pid=child), "http": make(http=5640, pid=child),
             "oobi": {**good, "oobis": ["http://127.0.0.1:5641/oobi/Bother/controller"]},
             "v2": ready2(http=http, pid=child), "v3": ready3(http=http, pid=child),
-            "v4": ready4(http=http, pid=child), "controller-oobi": {**good, "oobis": [CONTROLLER]}}[bad]
+            "v4": ready4(http=http, pid=child), "v5": ready5(http=http, pid=child),
+            "controller-oobi": {**good, "oobis": [CONTROLLER]}}[bad]
     code, rec = _started(role, data)
     assert code == 1 and rec["data"] is None and rec["error"]["code"] == "INTERNAL_ERROR"
 
 
 # W-104/Q1 erratum (board #4841), extended for W1 N by board #4928 and by
-# P8-CHO N: the three embeddings are the ordered {"anyOf": [v1, v2, v3, v4]}. The whole embedded
+# P8-CHO N4/N5: the three embeddings are the ordered {"anyOf": [v1, v2, v3, v4, v5]}. The whole embedded
 # schema, not only the admitted branch, must validate every role's instances
 # offline without a referencing error, and the required, distinct
 # schema_version and role consts must keep the branches exclusive.
@@ -1276,7 +1353,7 @@ def _whole_validators(path, key):
     from referencing import Registry
     from referencing.jsonschema import DRAFT202012
     whole = catalog.describe(path)[key]
-    assert list(whole) == ["anyOf"] and len(whole["anyOf"]) == 4
+    assert list(whole) == ["anyOf"] and len(whole["anyOf"]) == 5
     Draft202012Validator.check_schema(whole)
     explicit = Registry().with_resources([(d["$id"], DRAFT202012.create_resource(d)) for d in whole["anyOf"]])
     return whole, [Draft202012Validator(whole, registry=Registry()), Draft202012Validator(whole, registry=explicit)]
@@ -1285,7 +1362,7 @@ def _whole_validators(path, key):
 def _instances(kind):
     if kind == "ready":
         good = {"v1": ready(), "v1-witness-without-tcp": {**ready(), "ports": {"http": 5631, "tcp": None}},
-                "v2": ready2(), "v3": ready3(), "v4": ready4()}
+                "v2": ready2(), "v3": ready3(), "v4": ready4(), "v5": ready5()}
         bad = {"v1-as-mailbox": {**ready(), "role": "mailbox"}, "v2-as-witness": {**ready2(), "role": "witness"},
                "v2-with-version-1": {**ready2(), "schema_version": "1"},
                "v1-with-version-2": {**ready(), "schema_version": "2"},
@@ -1308,9 +1385,18 @@ def _instances(kind):
                "v4-with-empty-string-oobi": {**ready4(), "oobis": [""]},
                "v4-port-out-of-range": {**ready4(), "ports": {"http": 65536, "tcp": None}},
                "v4-extra-key": {**ready4(), "extra": 1}, "v4-other-kind": stopped4(),
-               "v4-as-observer-v5": {**ready4(), "role": "observer", "schema_version": "5"}}
+               "v4-as-observer": {**ready4(), "role": "observer"}, "v5-as-registrar": {**ready5(), "role": "registrar"},
+               "v5-with-version-4": {**ready5(), "schema_version": "4"},
+               "v4-with-version-5": {**ready4(), "schema_version": "5"},
+               "v5-with-tcp": {**ready5(), "ports": {"http": 5641, "tcp": 5642}},
+               "v5-with-controller-oobi": {**ready5(), "oobis": [CONTROLLER]},
+               "v5-with-empty-string-oobi": {**ready5(), "oobis": [""]},
+               "v5-port-out-of-range": {**ready5(), "ports": {"http": 65536, "tcp": None}},
+               "v5-extra-key": {**ready5(), "extra": 1}, "v5-other-kind": stopped5(),
+               "v6-observer-decoy": {**ready5(), "schema_version": "6"},
+               "v6-backer-decoy": {**ready5(), "role": "backer", "schema_version": "6"}}
     else:
-        good = {"v1": stopped(), "v2": stopped2(), "v3": stopped3(), "v4": stopped4()}
+        good = {"v1": stopped(), "v2": stopped2(), "v3": stopped3(), "v4": stopped4(), "v5": stopped5()}
         bad = {"v1-as-mailbox": {**stopped(), "role": "mailbox"}, "v2-as-witness": {**stopped2(), "role": "witness"},
                "v2-with-version-1": {**stopped2(), "schema_version": "1"},
                "v1-with-version-2": {**stopped(), "schema_version": "2"},
@@ -1323,7 +1409,12 @@ def _instances(kind):
                "v3-as-registrar": {**stopped3(), "role": "registrar"},
                "v4-with-version-3": {**stopped4(), "schema_version": "3"},
                "v4-unknown-reason": {**stopped4(), "reason": "bogus"}, "v4-extra-key": {**stopped4(), "extra": 1},
-               "v4-other-kind": ready4(), "v4-as-observer-v5": {**stopped4(), "role": "observer", "schema_version": "5"}}
+               "v4-other-kind": ready4(), "v4-as-observer": {**stopped4(), "role": "observer"},
+               "v5-as-registrar": {**stopped5(), "role": "registrar"},
+               "v5-with-version-4": {**stopped5(), "schema_version": "4"},
+               "v5-unknown-reason": {**stopped5(), "reason": "bogus"}, "v5-extra-key": {**stopped5(), "extra": 1},
+               "v5-other-kind": ready5(), "v6-observer-decoy": {**stopped5(), "schema_version": "6"},
+               "v6-backer-decoy": {**stopped5(), "role": "backer", "schema_version": "6"}}
     return good, bad
 
 
@@ -1345,7 +1436,8 @@ def test_the_whole_embedded_any_of_validates_every_branch_offline_and_exclusivel
     for name, instance in good.items():
         assert [role for role, v in branches.items() if v.is_valid(instance)] == [instance["role"]], (label, name)
     assert [b["$id"] for b in whole["anyOf"]] == [d["$id"] for d in no.embedded(kind)["anyOf"]]
-    # ordered: witness v1, mailbox v2, watcher v3, registrar v4, matching BRANCH_ROLES
+    # ordered: witness v1, mailbox v2, watcher v3, registrar v4, observer v5, matching BRANCH_ROLES
     assert [(b["properties"]["schema_version"].get("const"), b["properties"]["role"].get("const"))
-            for b in whole["anyOf"]][1:] == [("2", "mailbox"), ("3", "watcher"), ("4", "registrar")]
-    assert [b["$id"].rsplit(":", 1)[1] for b in whole["anyOf"]] == ["1", "2", "3", "4"]
+            for b in whole["anyOf"]][1:] == [("2", "mailbox"), ("3", "watcher"), ("4", "registrar"),
+                                             ("5", "observer")]
+    assert [b["$id"].rsplit(":", 1)[1] for b in whole["anyOf"]] == ["1", "2", "3", "4", "5"]
