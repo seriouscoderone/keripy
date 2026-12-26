@@ -3,8 +3,9 @@
 keri.cli.common.node_custody_options module
 
 CLI-only admission, custody descriptors, frozen private schemas, input
-custody and the terminal record for the five offline node custody leaves
-(P8-P at keripy-wt-arch 6b7dd218, sections A, D and E; W-128):
+custody and the terminal record for the seven offline node custody leaves
+(P8-P at keripy-wt-arch 6b7dd218, sections A, D and E; W-128; and the hosted
+bulk roles of P8-CHO at 8b64819a, section B; W-133):
 
 ==========================  ================  ===========  ============
 leaf                        operation         role         success state
@@ -14,7 +15,18 @@ kli node provision          provision         --role R     provisioned
 kli node client provision   client-provision  client       provisioned
 kli node mailbox revise     mailbox-revise    mailbox      revised
 kli node mailbox deny       mailbox-deny      mailbox      denied
+kli node registrar revise   registrar-revise  registrar    revised
+kli node observer revise    observer-revise   observer     revised
 ==========================  ================  ===========  ============
+
+R is witness, mailbox or watcher (P8-P) or registrar or observer (P8-CHO).
+The two bulk roles take --no-tcp on init and the separate frozen
+node-bulk-manifest-v1 document on provision and revise. A registrar's
+provision and revise also take --capture-fd D, a borrowed read-only private
+0700 directory holding the issuer's captured publication (P8-CHO C), which
+every other branch refuses. The bulk roles' result is the separate frozen
+node-bulk-result-v1 document; the init and provision descriptors pin the
+ordered anyOf of the whole P8-P result document then the whole bulk one.
 
 The entrypoint's custody branch (``kli._dispatch_custody``) uses this
 module in a fixed order, before anything is read or imported:
@@ -41,8 +53,12 @@ and alias with ``hold_inputs`` before any source is consumed, and reads the
 manifest once with ``read_manifest``. It reads the passcode once through the
 held descriptor and builds the init-only ``enrollment_sink``. Only then
 does it import ``keri.cli.services.node_custody`` and call ``execute`` once.
-``finish`` renders exactly one terminal record. Nothing here prints a value,
-a path, a length, a descriptor number, exception text or manifest content.
+On a registrar's provision and revise only, ``execute`` also receives
+``capture=``, a plain int: the adapter's own stable duplicate of the checked
+D (W-133/Q1, architect #5862-63), held through ``finish`` and never a path;
+every other call is the unchanged P8-P call. ``finish``
+renders exactly one terminal record. Nothing here prints a value, a path, a
+length, a descriptor number, exception text or manifest content.
 
 Structural admission never proves the semantic checks of P8-P sections B
 and C. Those belong to the service, which parses the same canonical bytes
@@ -69,17 +85,31 @@ PROVISION_PATH = ("node", "provision")
 CLIENT_PROVISION_PATH = ("node", "client", "provision")
 MAILBOX_REVISE_PATH = ("node", "mailbox", "revise")
 MAILBOX_DENY_PATH = ("node", "mailbox", "deny")
-CUSTODY_PATHS = (INIT_PATH, PROVISION_PATH, CLIENT_PROVISION_PATH, MAILBOX_REVISE_PATH, MAILBOX_DENY_PATH)
+REGISTRAR_REVISE_PATH = ("node", "registrar", "revise")
+OBSERVER_REVISE_PATH = ("node", "observer", "revise")
+CUSTODY_PATHS = (INIT_PATH, PROVISION_PATH, CLIENT_PROVISION_PATH, MAILBOX_REVISE_PATH, MAILBOX_DENY_PATH,
+                 REGISTRAR_REVISE_PATH, OBSERVER_REVISE_PATH)
+BULK_PATHS = (REGISTRAR_REVISE_PATH, OBSERVER_REVISE_PATH)
 OPERATIONS = MappingProxyType({INIT_PATH: "init", PROVISION_PATH: "provision",
                                CLIENT_PROVISION_PATH: "client-provision",
-                               MAILBOX_REVISE_PATH: "mailbox-revise", MAILBOX_DENY_PATH: "mailbox-deny"})
+                               MAILBOX_REVISE_PATH: "mailbox-revise", MAILBOX_DENY_PATH: "mailbox-deny",
+                               REGISTRAR_REVISE_PATH: "registrar-revise",
+                               OBSERVER_REVISE_PATH: "observer-revise"})
 STATES = MappingProxyType({"init": "pending", "provision": "provisioned", "client-provision": "provisioned",
-                           "mailbox-revise": "revised", "mailbox-deny": "denied"})
+                           "mailbox-revise": "revised", "mailbox-deny": "denied",
+                           "registrar-revise": "revised", "observer-revise": "revised"})
 SERVICE_ROLES = ("witness", "mailbox", "watcher")
+BULK_ROLES = ("registrar", "observer")
+NODE_ROLES = SERVICE_ROLES + BULK_ROLES
 FIXED_ROLES = MappingProxyType({CLIENT_PROVISION_PATH: "client", MAILBOX_REVISE_PATH: "mailbox",
-                                MAILBOX_DENY_PATH: "mailbox"})
+                                MAILBOX_DENY_PATH: "mailbox", REGISTRAR_REVISE_PATH: "registrar",
+                                OBSERVER_REVISE_PATH: "observer"})
 ROLE_PATHS = (INIT_PATH, PROVISION_PATH)
-MANIFEST_PATHS = (PROVISION_PATH, CLIENT_PROVISION_PATH, MAILBOX_REVISE_PATH, MAILBOX_DENY_PATH)
+MANIFEST_PATHS = (PROVISION_PATH, CLIENT_PROVISION_PATH, MAILBOX_REVISE_PATH, MAILBOX_DENY_PATH,
+                  REGISTRAR_REVISE_PATH, OBSERVER_REVISE_PATH)
+# --capture-fd: a parameter of these leaves only, required on a registrar's provision and revise (P8-CHO B)
+CAPTURE_PATHS = (PROVISION_PATH, REGISTRAR_REVISE_PATH)
+CAPTURE_BRANCHES = (("provision", "registrar"), ("registrar-revise", "registrar"))
 
 BUDGET_S = 120.0
 FD_MIN, FD_MAX = 3, 2147483647
@@ -103,6 +133,11 @@ SCHEMAS = MappingProxyType({
                  "caca043497e4f5b7b3fbc3118a10cdbb0e6f3283877794c96b08edbcb5457c22"),
     "result": ("node-custody-result-v1.schema.json", "urn:keri:kli:node-custody-result:1", 3078,
                "1654e062de664c65f68a2c041944218e48af4ec4a0988e3776452c13a96ed02e"),
+    # P8-CHO section B (W-133): the separate closed bulk documents, frozen by exact bytes.
+    "bulk-manifest": ("node-bulk-manifest-v1.schema.json", "urn:keri:kli:node-bulk-manifest:1", 12578,
+                      "3760ba06b76571b2f9162972e861b65f9c798fedaeba005884269b9afbd2ea3d"),
+    "bulk-result": ("node-bulk-result-v1.schema.json", "urn:keri:kli:node-bulk-result:1", 2163,
+                    "3af5ecee2a1f8de1f41673ff0ca6f9e4b4f58a0bfc861550598f469f403fb88b"),
 })
 # The order of the frozen anyOf branches: (operation, role) for each document.
 MANIFEST_BRANCHES = (("provision", "witness"), ("provision", "mailbox"), ("provision", "watcher"),
@@ -110,6 +145,11 @@ MANIFEST_BRANCHES = (("provision", "witness"), ("provision", "mailbox"), ("provi
                      ("mailbox-deny", "mailbox"))
 RESULT_BRANCHES = tuple(("init", r) for r in SERVICE_ROLES) + tuple(("provision", r) for r in SERVICE_ROLES) + (
     ("client-provision", "client"), ("mailbox-revise", "mailbox"), ("mailbox-deny", "mailbox"))
+BULK_MANIFEST_BRANCHES = (("provision", "registrar"), ("provision", "observer"),
+                          ("registrar-revise", "registrar"), ("observer-revise", "observer"))
+BULK_RESULT_BRANCHES = (("init", "registrar"), ("init", "observer"), ("provision", "registrar"),
+                        ("provision", "observer"), ("registrar-revise", "registrar"),
+                        ("observer-revise", "observer"))
 
 # Runtime controls the entrypoint strips that a custody leaf accepts; every
 # other one (--once, --timeout, --lock-timeout, a salt, seed or new-passcode
@@ -136,30 +176,39 @@ _PROPERTIES = MappingProxyType({
     "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}" + _END},
     "base": {"type": "string", "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})?" + _END},
     "alias": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}" + _END},
-    "role": {"type": "string", "enum": list(SERVICE_ROLES)},
+    "role": {"type": "string", "enum": list(NODE_ROLES)},
     "http": {"type": "string", "pattern": _PORT_PATTERN},
     "tcp": {"type": "string", "pattern": _PORT_PATTERN},
     "no_tcp": {"const": True},
     "enrollment_fd": {"type": "integer", "minimum": FD_MIN, "maximum": FD_MAX},
     "expected_aid": {"type": "string", "minLength": 44, "maxLength": 44, "pattern": "^[A-Za-z0-9_-]+" + _END},
     "manifest_fd": {"type": "integer", "minimum": FD_MIN, "maximum": FD_MAX},
+    "capture_fd": {"type": "integer", "minimum": FD_MIN, "maximum": FD_MAX},
     "yes": {"type": "boolean"},
 })
 _COMMON = ("head_dir", "name", "base", "alias")
 _ROWS = MappingProxyType({
     INIT_PATH: ("role", "http", "tcp", "no_tcp", "enrollment_fd"),
-    PROVISION_PATH: ("role", "expected_aid", "manifest_fd"),
+    PROVISION_PATH: ("role", "expected_aid", "manifest_fd", "capture_fd"),
     CLIENT_PROVISION_PATH: ("expected_aid", "manifest_fd"),
     MAILBOX_REVISE_PATH: ("expected_aid", "manifest_fd"),
     MAILBOX_DENY_PATH: ("expected_aid", "manifest_fd"),
+    REGISTRAR_REVISE_PATH: ("expected_aid", "manifest_fd", "capture_fd"),
+    OBSERVER_REVISE_PATH: ("expected_aid", "manifest_fd"),
 })
 _OPTIONAL = frozenset({"tcp", "no_tcp", "yes"})
+# P8-CHO section B: a registrar's provision and revise import the captured publication into the TEL
+# stores, so those two leaves declare the TEL effect after the KEL one. The frozen command-v1
+# vocabulary has no tel-irreversible mutability; kel-irreversible is its irreversible class.
+_TEL = ["read", "local-write", "kel-irreversible", "tel-irreversible"]
 _EFFECTS = MappingProxyType({
     INIT_PATH: ("kel-irreversible", ["read", "local-write", "kel-irreversible"]),
-    PROVISION_PATH: ("kel-irreversible", ["read", "local-write", "kel-irreversible"]),
+    PROVISION_PATH: ("kel-irreversible", _TEL),
     CLIENT_PROVISION_PATH: ("local-write", ["read", "local-write"]),
     MAILBOX_REVISE_PATH: ("kel-irreversible", ["read", "local-write", "kel-irreversible"]),
     MAILBOX_DENY_PATH: ("local-write", ["read", "local-write"]),
+    REGISTRAR_REVISE_PATH: ("kel-irreversible", _TEL),
+    OBSERVER_REVISE_PATH: ("kel-irreversible", ["read", "local-write", "kel-irreversible"]),
 })
 EXIT_CODES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 130)
 
@@ -176,9 +225,15 @@ def _flag(name):
 def input_schema(path):
     """The closed Draft 2020-12 input schema of one custody leaf."""
     names = parameter_names(path)
+    optional = _OPTIONAL | ({"capture_fd"} if path == PROVISION_PATH else set())
     schema = {"$schema": _DRAFT, "type": "object", "additionalProperties": False,
-              "required": [n for n in names if n not in _OPTIONAL],
+              "required": [n for n in names if n not in optional],
               "properties": {n: dict(_PROPERTIES[n]) for n in names}}
+    if path == PROVISION_PATH:
+        # --capture-fd exactly on a registrar
+        schema["if"] = {"required": ["role"], "properties": {"role": {"const": "registrar"}}}
+        schema["then"] = {"required": ["capture_fd"]}
+        schema["else"] = {"not": {"required": ["capture_fd"]}}
     if path == INIT_PATH:
         # exactly one TCP choice; only a witness listens on TCP
         schema["oneOf"] = [{"required": ["tcp"], "not": {"required": ["no_tcp"]},
@@ -210,6 +265,19 @@ def contract(path):
         "exit_codes": list(EXIT_CODES),
         "protocol_versions": {"reads": ["2.0"], "emits": ["2.0"] if path == INIT_PATH else []},
     }
+
+
+def result_document(path):
+    """The result schema a leaf's descriptor pins: the whole P8-P result
+    document, the whole bulk result document on the two bulk revise leaves,
+    and on init and provision exactly the ordered anyOf of both whole
+    documents (P8-CHO section B), each keeping its own $id."""
+    path = tuple(path)
+    if path in BULK_PATHS:
+        return schema_document("bulk-result")
+    if path in ROLE_PATHS:
+        return {"anyOf": [schema_document("result"), schema_document("bulk-result")]}
+    return schema_document("result")
 
 
 def check_descriptor(path, spec):
@@ -252,10 +320,13 @@ def passcode_required(path):
 def unsafe_input(argument):
     """P8-P section E: unsafe custody is exit 4 (an input descriptor or file
     that is closed, of the wrong kind or mode, shared or aliased)."""
+    if argument == "--capture-fd":
+        action = "pass a private 0700 directory owned by you, opened read-only on its own descriptor"
+    else:
+        action = "pass a private 0600 regular file owned by you on its own descriptor"
     return KliError("INVALID_PERMISSIONS", Category.AUTH,
                     "an input descriptor or file is not a private, unshared source of the required kind",
-                    argument=argument,
-                    suggested_action="pass a private 0600 regular file owned by you on its own descriptor")
+                    argument=argument, suggested_action=action)
 
 
 def manifest_invalid():
@@ -304,6 +375,7 @@ class CustodyInvocation:
     tcp: int | None
     manifest_fd: int | None
     enrollment_fd: int | None
+    capture_fd: int | None
     passcode_source: str          # "passcode-file" or "passcode-fd"
     passcode_value: object        # the file path (str) or the descriptor number (int)
 
@@ -371,7 +443,7 @@ def typed_values(path, parsed):
     """The normalized public input as the closed schema types it: descriptor
     numbers become integers after canonical decimal parsing."""
     values = dict(parsed)
-    for name in ("manifest_fd", "enrollment_fd"):
+    for name in ("manifest_fd", "enrollment_fd", "capture_fd"):
         if name in values:
             values[name] = canonical_fd(values[name], _flag(name))
     return values
@@ -398,10 +470,16 @@ def check_input(path, values):
             raise _invalid("--no-tcp", "give exactly one of --tcp and --no-tcp")
         if "tcp" not in values and "no_tcp" not in values:
             raise _invalid("--tcp", "give exactly one of --tcp and --no-tcp")
-        if "tcp" in values and role in SERVICE_ROLES and role != "witness":
+        if "tcp" in values and role in NODE_ROLES and role != "witness":
             raise _invalid("--tcp", "only a witness listens on TCP")
         if "tcp" in values and "http" in values and _port(values["tcp"], "--tcp") == _port(values["http"], "--http"):
             raise _invalid("--tcp", "the HTTP and TCP ports must differ")
+    if path == PROVISION_PATH:
+        role = values.get("role")
+        if role == "registrar" and "capture_fd" not in values:
+            raise _invalid("--capture-fd", "a registrar needs --capture-fd")
+        if role in NODE_ROLES and role != "registrar" and "capture_fd" in values:
+            raise _invalid("--capture-fd", "only a registrar takes --capture-fd")
     catalog.validate_input(spec, values)
     if not node_options.safe_head_dir(values["head_dir"]):
         raise _invalid("--head-dir")
@@ -442,7 +520,7 @@ def admit(prepared, flags, environ):
         http=int(values["http"]) if path == INIT_PATH else None,
         tcp=int(values["tcp"]) if path == INIT_PATH and "tcp" in values else None,
         manifest_fd=values.get("manifest_fd"), enrollment_fd=values.get("enrollment_fd"),
-        passcode_source=source, passcode_value=passcode_value)
+        capture_fd=values.get("capture_fd"), passcode_source=source, passcode_value=passcode_value)
 
 
 # ---------------------------------------------------------------------------
@@ -451,10 +529,24 @@ def admit(prepared, flags, environ):
 
 @dataclass(frozen=True)
 class Schemas:
-    manifest: object            # validator over the whole manifest document
-    result: object              # validator over the whole result document
+    manifest: object            # validator over the whole P8-P manifest document
+    result: object              # validator over the whole P8-P result document
     manifest_branches: tuple    # one validator per manifest branch, MANIFEST_BRANCHES order
     result_branches: tuple      # one validator per result branch, RESULT_BRANCHES order
+    bulk_manifest: object       # the same four over the bulk documents (P8-CHO section B)
+    bulk_result: object
+    bulk_manifest_branches: tuple
+    bulk_result_branches: tuple
+    leaf_result: object         # validator over the leaf's own pinned result schema
+
+    def for_role(self, role):
+        """(manifest, manifest branch keys, validators, result, result keys,
+        validators) of the document family that owns this role."""
+        if role in BULK_ROLES:
+            return (self.bulk_manifest, BULK_MANIFEST_BRANCHES, self.bulk_manifest_branches,
+                    self.bulk_result, BULK_RESULT_BRANCHES, self.bulk_result_branches)
+        return (self.manifest, MANIFEST_BRANCHES, self.manifest_branches,
+                self.result, RESULT_BRANCHES, self.result_branches)
 
 
 def schema_document(kind):
@@ -498,14 +590,23 @@ def _checked_branches(doc, expected):
 
 
 def load_schemas(spec):
-    """Verify both documents and require the descriptor's result schema to be
-    exactly the whole result document; return the offline validators."""
+    """Verify all four documents and require the descriptor's result schema
+    to be exactly the leaf's ``result_document``; return the offline
+    validators."""
     manifest, result = schema_document("manifest"), schema_document("result")
-    if not isinstance(spec, dict) or spec.get("result_schema") != result or spec.get("item_schema") is not None:
+    bulk_manifest, bulk_result = schema_document("bulk-manifest"), schema_document("bulk-result")
+    if not isinstance(spec, dict) or not isinstance(spec.get("path"), list) or spec.get("item_schema") is not None:
+        raise _internal()
+    path = tuple(spec["path"])
+    if path not in CUSTODY_PATHS or spec.get("result_schema") != result_document(path):
         raise _internal()
     return Schemas(manifest=_validator(manifest), result=_validator(result),
                    manifest_branches=_checked_branches(manifest, MANIFEST_BRANCHES),
-                   result_branches=_checked_branches(result, RESULT_BRANCHES))
+                   result_branches=_checked_branches(result, RESULT_BRANCHES),
+                   bulk_manifest=_validator(bulk_manifest), bulk_result=_validator(bulk_result),
+                   bulk_manifest_branches=_checked_branches(bulk_manifest, BULK_MANIFEST_BRANCHES),
+                   bulk_result_branches=_checked_branches(bulk_result, BULK_RESULT_BRANCHES),
+                   leaf_result=_validator(spec["result_schema"]))
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +696,10 @@ def _tty(fd):
 def _private_regular(st):
     return (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
             and stat.S_IMODE(st.st_mode) == 0o600)
+
+
+def _private_directory(st):
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700
 
 
 class Held:
@@ -693,17 +798,89 @@ def _walk_identities(root):
     return found
 
 
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _walk_descriptor(fd, identity):
+    """Every (st_dev, st_ino) below the directory open on ``fd``, read-only,
+    through fresh no-follow descriptors relative to it (never a path, and
+    never the borrowed descriptor's own position), bounded like
+    ``_walk_identities``. The first descriptor must still name ``identity``.
+    Any failure cannot prove the tree disjoint and is refused."""
+    found = set()
+    try:
+        top = os.open(".", _DIRECTORY_FLAGS, dir_fd=fd)
+    except OSError:
+        raise unsafe_input("--capture-fd") from None
+    pending = [(top, 0)]
+    try:
+        try:
+            if _identity(os.fstat(top)) != identity:
+                raise unsafe_input("--capture-fd")
+        except OSError:
+            raise unsafe_input("--capture-fd") from None
+        while pending:
+            directory, depth = pending.pop()
+            try:
+                if depth > WALK_DEPTH:
+                    raise unsafe_input("--capture-fd")
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        entry_st = entry.stat(follow_symlinks=False)
+                        found.add(_identity(entry_st))
+                        if len(found) > WALK_ENTRIES:
+                            raise unsafe_input("--capture-fd")
+                        if stat.S_ISDIR(entry_st.st_mode):
+                            child = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=directory)
+                            pending.append((child, depth + 1))
+                            if _identity(os.fstat(child)) != _identity(entry_st):
+                                raise unsafe_input("--capture-fd")
+            except OSError:
+                raise unsafe_input("--capture-fd") from None
+            finally:
+                os.close(directory)
+    finally:
+        for directory, _ in pending:
+            try:
+                os.close(directory)
+            except OSError:
+                pass
+    return found
+
+
+def _root_identities(roots):
+    """The identities of the existing roots themselves (absent ones have none)."""
+    found = set()
+    for root in roots:
+        try:
+            found.add(_identity(os.lstat(root)))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise unsafe_input("--capture-fd") from None
+    return found
+
+
 def check_outside(held, request):
     """P8-P section A: no input may be a store or control file. Every held
     input's inode is compared with every inode below the head directory R
     and below the installation lock root, read-only, before any source is
-    consumed (single-link files cannot hide under a second name)."""
+    consumed (single-link files cannot hide under a second name). P8-CHO
+    section B: the capture directory D and every descendant are disjoint
+    from those trees and from every other held input."""
     from ...app.keeping import Keeper
     from .runtime import installation_lock_root
-    taken = _walk_identities(request.head_dir) | _walk_identities(installation_lock_root(Keeper))
+    roots = (request.head_dir, installation_lock_root(Keeper))
+    taken = _walk_identities(roots[0]) | _walk_identities(roots[1])
     for argument, (_, _, snap) in held.inputs.items():
         if _identity_of(snap) in taken:
             raise unsafe_input(argument)
+    if "--capture-fd" in held.inputs:
+        fd, _, snap = held.inputs["--capture-fd"]
+        others = {_identity_of(s) for a, (_, _, s) in held.inputs.items() if a != "--capture-fd"}
+        tops = _root_identities(roots)                 # D may not be, or hold, R or the lock root itself
+        if _identity_of(snap) in tops or _walk_descriptor(fd, _identity_of(snap)) & (taken | others | tops):
+            raise unsafe_input("--capture-fd")
 
 
 def _open_passcode_file(path):
@@ -722,12 +899,14 @@ def hold_inputs(request):
     the required access mode, private single-link 0600 regular files owned
     by the effective user at offset zero for the manifest (read-only) and
     the enrollment destination (write-only, empty, no append), a private
-    regular file or a pipe for the passcode, and no two inputs (or an input
-    and a standard stream) sharing an inode. A passcode file is opened once
-    without following links and checked through that held descriptor."""
+    0700 directory owned by the effective user opened read-only for the
+    capture directory, a private regular file or a pipe for the passcode,
+    and no two inputs (or an input and a standard stream) sharing an inode.
+    A passcode file is opened once without following links and checked
+    through that held descriptor."""
     held = Held()
     try:
-        numbers = [fd for fd in (request.manifest_fd, request.enrollment_fd) if fd is not None]
+        numbers = [fd for fd in (request.manifest_fd, request.enrollment_fd, request.capture_fd) if fd is not None]
         if request.passcode_source == "passcode-fd":
             numbers.append(request.passcode_value)
         if len(set(numbers)) != len(numbers):
@@ -748,6 +927,19 @@ def hold_inputs(request):
                     or st.st_size != 0 or _offset(fd, "--enrollment-fd") != 0):
                 raise unsafe_input("--enrollment-fd")
             held.inputs["--enrollment-fd"] = (fd, False, _snapshot(st))
+        if request.capture_fd is not None:
+            fd = request.capture_fd
+            st = _fstat(fd, "--capture-fd")
+            mode = _access(fd, "--capture-fd")
+            if _tty(fd) or not _private_directory(st) or mode & os.O_ACCMODE != os.O_RDONLY:
+                raise unsafe_input("--capture-fd")
+            try:
+                dup = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)      # the stable duplicate, held through finish
+            except OSError:
+                raise unsafe_input("--capture-fd") from None
+            held.inputs["--capture-fd"] = (dup, True, _snapshot(st))   # owned from here, closed on every exit
+            if _identity(_fstat(dup, "--capture-fd")) != _identity(st):
+                raise unsafe_input("--capture-fd")
         if request.passcode_source == "passcode-fd":
             fd, owned, argument = request.passcode_value, False, "--passcode-fd"
         else:
@@ -923,7 +1115,8 @@ def _sorted_unique(items, key=lambda x: x):
 def _lists_ok(doc):
     """P8-P section C: sorted unique recipients, senders, topics, clear,
     revoked, subjects by oid and bindings by (controller, watcher,
-    watched). Witness and evidence order are preserved, never sorted."""
+    watched); P8-CHO section B: peers and readers by aid. Witness,
+    evidence and KEL order are preserved, never sorted."""
     grants = doc.get("grants")
     if grants is not None:
         if not _sorted_unique(grants, key=lambda g: g["recipient"]):
@@ -938,16 +1131,21 @@ def _lists_ok(doc):
     if "bindings" in doc and not _sorted_unique(doc["bindings"],
                                                 key=lambda b: (b["controller"], b["watcher"], b["watched"])):
         return False
+    for name in ("peers", "readers"):                  # P8-CHO section B: sorted unique by aid
+        if name in doc and not _sorted_unique(doc[name], key=lambda x: x["aid"]):
+            return False
     return True
 
 
 def check_manifest(doc, request, schemas):
-    """The frozen document, then exactly the request's branch and AID, then
+    """The frozen document of the role's family (P8-P, or bulk for a
+    registrar or observer), then exactly the request's branch and AID, then
     the sorted unique lists. Returns the canonical bytes."""
-    if not schemas.manifest.is_valid(doc):
+    whole, keys, branches = schemas.for_role(request.role)[:3]
+    if not whole.is_valid(doc):
         raise manifest_invalid()
     key = (request.operation, request.role)
-    if key not in MANIFEST_BRANCHES or not schemas.manifest_branches[MANIFEST_BRANCHES.index(key)].is_valid(doc):
+    if key not in keys or not branches[keys.index(key)].is_valid(doc):
         raise manifest_invalid()
     if doc["operation"] != request.operation or doc["role"] != request.role or doc["aid"] != request.expected_aid:
         raise manifest_invalid()
@@ -1112,6 +1310,20 @@ def load_service():
     return execute, klass
 
 
+def capture_for(held, request):
+    """The registrar's borrowed D, after rechecking it: the plain int number
+    of the adapter's held duplicate (3..2**31-1, never a bool), which the
+    service may fstat and openat but never closes. Every other branch has
+    none."""
+    if (request.operation, request.role) not in CAPTURE_BRANCHES:
+        return None
+    held.recheck("--capture-fd")
+    fd = held.fd("--capture-fd")
+    if type(fd) is not int or not 3 <= fd <= 2 ** 31 - 1:
+        raise unsafe_input("--capture-fd")
+    return fd
+
+
 def _uncertain(observation):
     from ..services.types import Observation
     return Observation(local="unknown", network="not-started", cleanup=observation.cleanup,
@@ -1120,9 +1332,10 @@ def _uncertain(observation):
 
 def finish(renderer, outcome, *, request, held, sink, schemas, public_flags, public_names):
     """One terminal record for the service outcome. Success is only the
-    request's own D result: the whole frozen result document, the request's
-    branch, operation, role, state and AID (for init, the exported AID), with
-    every held input unchanged. A failure keeps the frozen public mapping;
+    request's own result: the leaf's pinned result schema, then the whole
+    frozen document of the role's family and the request's branch there,
+    operation, role, state and AID (for init, the exported AID), with every
+    held input unchanged. A failure keeps the frozen public mapping;
     a verification failure is the leaves' bad-evidence exit 5. Possible local
     effects are reported after any uncertain write."""
     from . import node_options
@@ -1143,8 +1356,9 @@ def finish(renderer, outcome, *, request, held, sink, schemas, public_flags, pub
     except KliError:
         return renderer.error(_internal(outcome.observation))
     key = (request.operation, request.role)
-    if (not isinstance(data, dict) or not schemas.result.is_valid(data) or key not in RESULT_BRANCHES
-            or not schemas.result_branches[RESULT_BRANCHES.index(key)].is_valid(data)
+    whole, keys, branches = schemas.for_role(request.role)[3:]
+    if (not isinstance(data, dict) or not schemas.leaf_result.is_valid(data) or not whole.is_valid(data)
+            or key not in keys or not branches[keys.index(key)].is_valid(data)
             or not node_options.same(data["operation"], request.operation)
             or not node_options.same(data["role"], request.role)
             or not node_options.same(data["state"], STATES[request.operation])):
@@ -1195,6 +1409,9 @@ def run(path, parsed, *, flags, budget, renderer):
             if time.monotonic() >= budget.deadline:
                 return renderer.error(deadline())
             execute, klass = load_service()
+            extra = {}
+            if (request.operation, request.role) in CAPTURE_BRANCHES:
+                extra["capture"] = capture_for(held, request)
             from ...app.keeping import Keeper
             from .runtime import installation_lock_root
             service_request = klass(operation=request.operation, role=request.role, head_dir=request.head_dir,
@@ -1202,7 +1419,7 @@ def run(path, parsed, *, flags, budget, renderer):
                                     expected_aid=request.expected_aid, http=request.http, tcp=request.tcp,
                                     manifest=manifest, authorized=True)
             outcome = execute(service_request, passcode=passcode, budget=budget,
-                              select_root=lambda: installation_lock_root(Keeper), export=sink)
+                              select_root=lambda: installation_lock_root(Keeper), export=sink, **extra)
         finally:
             if passcode is not None:
                 passcode.discard()

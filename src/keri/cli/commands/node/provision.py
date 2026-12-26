@@ -3,9 +3,12 @@
 keri.cli.commands.node.provision module
 
 ``kli node provision``: the offline custody adapter that admits independently signed grants into a pending service identity
-(P8-P at keripy-wt-arch 6b7dd218, sections A and E; W-128). The entrypoint's
+(P8-P at keripy-wt-arch 6b7dd218, sections A and E; W-128), or the pinned
+peers, epoch and checkpoint into a pending registrar (with its captured
+publication from --capture-fd) or observer (P8-CHO at 8b64819a, section B;
+W-133). The entrypoint's
 custody branch has already made every input-free decision: S1 refusals and
-syntax, consent, the one passcode source, both frozen private schemas and
+syntax, consent, the one passcode source, the frozen private schemas and
 the descriptor's result schema. It has also made the 120 s budget and
 installed the flag-only SIGINT/SIGTERM observers.
 

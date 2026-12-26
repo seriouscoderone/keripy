@@ -6,7 +6,7 @@
     "init"
   ],
   "status": "upgraded",
-  "summary": "Create one new witness, mailbox or watcher identity offline under an explicit empty absolute --head-dir: the role's stores, one nontransferable KERI 2.0 inception, its self controller end and loopback 127.0.0.1 locations (--http, and --tcp for a witness or --no-tcp), then write the public enrollment evidence to the private empty 0600 --enrollment-fd and leave a pending custody marker (state pending). The passcode must be exactly 21 base64url characters. Offline writes: new local stores, the custody marker and the enrollment file; an inception is irreversible. Effects happen only after every check passes. Before that, a refused request (usage 2, missing consent or passcode source 8, unsafe input 4) reads no input and changes nothing. Afterwards, any uncertain write is reported as possible local effects, never as success. Network: never started; no listener, OOBI resolution, HTTP, DNS, daemon or background process. --yes and exactly one --passcode-file or --passcode-fd are required; --dry-run, --confirm-token, --once, --timeout, --lock-timeout, profiles, the node selection, timeout and secret environment variables and literal secret options are refused (usage 2). One 120 second bound; SIGINT or SIGTERM stops it between steps (130), never inside a commit. JSON is final-only; human output names only the operation, role, AID and state.",
+  "summary": "Create one new witness, mailbox, watcher, registrar or observer identity offline under an explicit empty absolute --head-dir: the role's stores, one nontransferable KERI 2.0 inception, its self controller end and loopback 127.0.0.1 locations (--http, and --tcp for a witness or --no-tcp, which a registrar and an observer require), then write the public enrollment evidence to the private empty 0600 --enrollment-fd and leave a pending custody marker (state pending). The passcode must be exactly 21 base64url characters. Offline writes: new local stores, the custody marker and the enrollment file; an inception is irreversible. Effects happen only after every check passes. Before that, a refused request (usage 2, missing consent or passcode source 8, unsafe input 4) reads no input and changes nothing. Afterwards, any uncertain write is reported as possible local effects, never as success. Network: never started; no listener, OOBI resolution, HTTP, DNS, daemon or background process. --yes and exactly one --passcode-file or --passcode-fd are required; --dry-run, --confirm-token, --once, --timeout, --lock-timeout, profiles, the node selection, timeout and secret environment variables and literal secret options are refused (usage 2). One 120 second bound; SIGINT or SIGTERM stops it between steps (130), never inside a commit. JSON is final-only; human output names only the operation, role, AID and state.",
   "mutability": "kel-irreversible",
   "effects": [
     "read",
@@ -50,7 +50,9 @@
         "enum": [
           "witness",
           "mailbox",
-          "watcher"
+          "watcher",
+          "registrar",
+          "observer"
         ]
       },
       "http": {
@@ -194,287 +196,483 @@
     }
   ],
   "result_schema": {
-    "$id": "urn:keri:kli:node-custody-result:1",
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
     "anyOf": [
       {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
+        "$id": "urn:keri:kli:node-custody-result:1",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "init"
+              },
+              "role": {
+                "const": "witness"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "operation": {
-            "const": "init"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "init"
+              },
+              "role": {
+                "const": "mailbox"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "role": {
-            "const": "witness"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "init"
+              },
+              "role": {
+                "const": "watcher"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "schema_version": {
-            "const": "1"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "provision"
+              },
+              "role": {
+                "const": "witness"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "state": {
-            "const": "pending"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "provision"
+              },
+              "role": {
+                "const": "mailbox"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "provision"
+              },
+              "role": {
+                "const": "watcher"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "client-provision"
+              },
+              "role": {
+                "const": "client"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "mailbox-revise"
+              },
+              "role": {
+                "const": "mailbox"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "revised"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              "operation": {
+                "const": "mailbox-deny"
+              },
+              "role": {
+                "const": "mailbox"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "denied"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
+        ]
       },
       {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
+        "$id": "urn:keri:kli:node-bulk-result:1",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "init"
+              },
+              "role": {
+                "const": "registrar"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "operation": {
-            "const": "init"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "init"
+              },
+              "role": {
+                "const": "observer"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "pending"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "role": {
-            "const": "mailbox"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "provision"
+              },
+              "role": {
+                "const": "registrar"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "schema_version": {
-            "const": "1"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "provision"
+              },
+              "role": {
+                "const": "observer"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "provisioned"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           },
-          "state": {
-            "const": "pending"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "registrar-revise"
+              },
+              "role": {
+                "const": "registrar"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "revised"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "aid": {
+                "maxLength": 44,
+                "minLength": 44,
+                "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])",
+                "type": "string"
+              },
+              "operation": {
+                "const": "observer-revise"
+              },
+              "role": {
+                "const": "observer"
+              },
+              "schema_version": {
+                "const": "1"
+              },
+              "state": {
+                "const": "revised"
+              }
+            },
+            "required": [
+              "aid",
+              "operation",
+              "role",
+              "schema_version",
+              "state"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "init"
-          },
-          "role": {
-            "const": "watcher"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "pending"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "provision"
-          },
-          "role": {
-            "const": "witness"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "provisioned"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "provision"
-          },
-          "role": {
-            "const": "mailbox"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "provisioned"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "provision"
-          },
-          "role": {
-            "const": "watcher"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "provisioned"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "client-provision"
-          },
-          "role": {
-            "const": "client"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "provisioned"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "mailbox-revise"
-          },
-          "role": {
-            "const": "mailbox"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "revised"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "aid": {
-            "maxLength": 44,
-            "minLength": 44,
-            "pattern": "^[A-Za-z0-9_-]+$",
-            "type": "string"
-          },
-          "operation": {
-            "const": "mailbox-deny"
-          },
-          "role": {
-            "const": "mailbox"
-          },
-          "schema_version": {
-            "const": "1"
-          },
-          "state": {
-            "const": "denied"
-          }
-        },
-        "required": [
-          "aid",
-          "operation",
-          "role",
-          "schema_version",
-          "state"
-        ],
-        "type": "object"
+        ]
       }
     ]
   },

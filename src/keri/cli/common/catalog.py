@@ -324,22 +324,39 @@ _NODE_FORBIDDEN_FLAGS = frozenset({"--dry-run", "--confirm-token", "--once", "--
 # Only init and provision take --role. The adapter (common/node_custody_options)
 # additionally requires the descriptor to equal its own closed contract and
 # the result schema to be the whole frozen result document.
+#
+# W-133 (P8-CHO section B, keripy-wt-arch 8b64819a): init and provision also
+# take --role registrar|observer, and two more offline leaves revise a stopped
+# registrar or observer, eleven node leaves in all. A registrar's provision
+# and revise import the captured publication, so provision and registrar
+# revise add the TEL effect (the mutability stays kel-irreversible, the frozen
+# vocabulary's irreversible class); only those two leaves take --capture-fd.
+# Init and provision pin the ordered anyOf of the whole P8-P result document
+# then the whole bulk result document; the two bulk revise leaves pin the
+# whole bulk result document.
 NODE_CUSTODY_PATHS = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
-                      ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+                      ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+                      ("node", "registrar", "revise"), ("node", "observer", "revise"))
 _KEL_EFFECTS = frozenset({"read", "local-write", "kel-irreversible"})
+_TEL_EFFECTS = frozenset({"read", "local-write", "kel-irreversible", "tel-irreversible"})
 _LOCAL_EFFECTS = frozenset({"read", "local-write"})
 _NODE_EFFECTS.update({
     ("node", "init"): ("kel-irreversible", _KEL_EFFECTS),
-    ("node", "provision"): ("kel-irreversible", _KEL_EFFECTS),
+    ("node", "provision"): ("kel-irreversible", _TEL_EFFECTS),
     ("node", "client", "provision"): ("local-write", _LOCAL_EFFECTS),
     ("node", "mailbox", "revise"): ("kel-irreversible", _KEL_EFFECTS),
     ("node", "mailbox", "deny"): ("local-write", _LOCAL_EFFECTS),
+    ("node", "registrar", "revise"): ("kel-irreversible", _TEL_EFFECTS),
+    ("node", "observer", "revise"): ("kel-irreversible", _KEL_EFFECTS),
 })
 _CUSTODY_FORBIDDEN_FLAGS = _NODE_FORBIDDEN_FLAGS | frozenset({
     "--node", "--lock-timeout", "--startup-timeout", "--passcode-file", "--passcode-fd", "--nopasscode",
     "--salt", "--seed", "--aeid", "--duration", "--ready-file", "--generation", "--non-interactive"})
 _CUSTODY_ROLE_PATHS = frozenset({("node", "init"), ("node", "provision")})
+_CUSTODY_CAPTURE_PATHS = frozenset({("node", "provision"), ("node", "registrar", "revise")})
+_BULK_REVISE_PATHS = frozenset({("node", "registrar", "revise"), ("node", "observer", "revise")})
 _CUSTODY_RESULT_ID = "urn:keri:kli:node-custody-result:1"
+_BULK_RESULT_ID = "urn:keri:kli:node-bulk-result:1"
 _CUSTODY_EXIT_CODES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 130]
 
 
@@ -363,14 +380,23 @@ def _check_custody_descriptor(d, path, flags):
     emits = ["2.0"] if path == ("node", "init") else []
     if d["protocol_versions"] != {"reads": ["2.0"], "emits": emits}:
         raise _invalid("custody protocol versions")
-    if flags & _CUSTODY_FORBIDDEN_FLAGS or ("--role" in flags) != (path in _CUSTODY_ROLE_PATHS):
+    if (flags & _CUSTODY_FORBIDDEN_FLAGS or ("--role" in flags) != (path in _CUSTODY_ROLE_PATHS)
+            or ("--capture-fd" in flags) != (path in _CUSTODY_CAPTURE_PATHS)):
         raise _invalid("custody controls")
     if any(p["env"] or len(p["flags"]) != 1 for p in d["parameters"]):
         raise _invalid("custody parameters")
     if set(d["input_schema"].get("properties", {})) != {p["name"] for p in d["parameters"]}:
         raise _invalid("custody input")
     result = d["result_schema"]
-    if not isinstance(result, dict) or result.get("$id") != _CUSTODY_RESULT_ID:
+    if not isinstance(result, dict):
+        raise _invalid("custody result")
+    if path in _CUSTODY_ROLE_PATHS:
+        branches = result.get("anyOf")
+        if (set(result) != {"anyOf"} or not isinstance(branches, list)
+                or [b.get("$id") if isinstance(b, dict) else None for b in branches]
+                != [_CUSTODY_RESULT_ID, _BULK_RESULT_ID]):
+            raise _invalid("custody result")
+    elif result.get("$id") != (_BULK_RESULT_ID if path in _BULK_REVISE_PATHS else _CUSTODY_RESULT_ID):
         raise _invalid("custody result")
 
 

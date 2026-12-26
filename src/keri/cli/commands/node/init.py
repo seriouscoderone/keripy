@@ -2,10 +2,11 @@
 """
 keri.cli.commands.node.init module
 
-``kli node init``: the offline custody adapter that creates a new witness, mailbox or watcher identity offline and exports its public enrollment evidence
-(P8-P at keripy-wt-arch 6b7dd218, sections A and E; W-128). The entrypoint's
+``kli node init``: the offline custody adapter that creates a new witness, mailbox, watcher, registrar or observer identity offline and exports its public enrollment evidence
+(P8-P at keripy-wt-arch 6b7dd218, sections A and E; W-128; the registrar and
+observer roles of P8-CHO at 8b64819a, section B; W-133). The entrypoint's
 custody branch has already made every input-free decision: S1 refusals and
-syntax, consent, the one passcode source, both frozen private schemas and
+syntax, consent, the one passcode source, the frozen private schemas and
 the descriptor's result schema. It has also made the 120 s budget and
 installed the flag-only SIGINT/SIGTERM observers.
 

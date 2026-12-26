@@ -71,6 +71,10 @@ setup(
             # private offline custody manifest and result documents.
             'node-custody-manifest-v1.schema.json',
             'node-custody-result-v1.schema.json',
+            # W-133 (P8-CHO section B, keripy-wt-arch 8b64819a): the frozen
+            # private hosted bulk custody manifest and result documents.
+            'node-bulk-manifest-v1.schema.json',
+            'node-bulk-result-v1.schema.json',
         ],
         **{
             name: ['*.spec.json']

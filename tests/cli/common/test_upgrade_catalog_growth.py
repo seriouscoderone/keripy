@@ -152,9 +152,11 @@ def test_is_upgraded_follows_the_compiled_tables(baseline, monkeypatch):
 _NODE_ALL = ["read", "local-write", "kel-irreversible", "tel-irreversible", "network-coord"]
 NODE_LEAVES = (("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop"))
 D_LEAVES = NODE_LEAVES[1:]
-# W-128 (P8-P sections A and E): the five offline custody leaves and their two subgroups.
+# W-128 (P8-P sections A and E): the five offline custody leaves and their two subgroups;
+# W-133 (P8-CHO section B): the registrar and observer revise leaves and their two subgroups.
 CUSTODY_LEAVES = (("node", "init"), ("node", "provision"), ("node", "client", "provision"),
-                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"))
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny"),
+                  ("node", "registrar", "revise"), ("node", "observer", "revise"))
 ALL_NODE_LEAVES = NODE_LEAVES + CUSTODY_LEAVES
 
 
@@ -193,8 +195,9 @@ def _refused_replacing(baseline, path, name, text):
 
 def test_the_installed_node_descriptors_are_the_only_node_leaves(baseline):
     node = sorted(p for p in baseline.upgraded if p[0] == "node")
-    assert node == sorted(ALL_NODE_LEAVES) and len(node) == 9 and ("node",) in baseline.tables.groups
-    assert {("node", "client"), ("node", "mailbox")} <= set(baseline.tables.groups)
+    assert node == sorted(ALL_NODE_LEAVES) and len(node) == 11 and ("node",) in baseline.tables.groups
+    assert {("node", "client"), ("node", "mailbox"), ("node", "registrar"), ("node", "observer")} <= \
+        set(baseline.tables.groups)
     assert not any(p[0] == "node" for p in baseline.seed_paths)
     for path in ALL_NODE_LEAVES:
         assert baseline.tables.by_path[path]["status"] == "upgraded"
@@ -323,9 +326,15 @@ def test_a_drifted_custody_descriptor_fails_closed(baseline, path, label, change
     (("node", "mailbox", "revise"), ["read", "local-write"]),
     (("node", "client", "provision"), ["read", "local-write", "kel-irreversible"]),
     (("node", "mailbox", "deny"), ["read", "local-write", "kel-irreversible"]),
-    (("node", "init"), ["read", "local-write", "kel-irreversible", "network-coord"])])
+    (("node", "init"), ["read", "local-write", "kel-irreversible", "network-coord"]),
+    # W-133: provision and registrar revise declare the TEL effect; init and observer revise never do
+    (("node", "provision"), ["read", "local-write", "kel-irreversible"]),
+    (("node", "registrar", "revise"), ["read", "local-write", "kel-irreversible"]),
+    (("node", "init"), ["read", "local-write", "kel-irreversible", "tel-irreversible"]),
+    (("node", "observer", "revise"), ["read", "local-write", "kel-irreversible", "tel-irreversible"]),
+    (("node", "mailbox", "revise"), ["read", "local-write", "kel-irreversible", "tel-irreversible"])])
 def test_custody_paths_with_other_effects_fail_closed(baseline, path, effects):
-    mutability = effects[-1]
+    mutability = "kel-irreversible" if effects[-1] == "tel-irreversible" else effects[-1]
     _refused_replacing(baseline, path, "node/e.spec.json",
                        _custody(baseline, path, lambda d: d.update(effects=effects, mutability=mutability)))
 
@@ -338,14 +347,48 @@ def test_custody_protocol_versions_are_exact(baseline, path, emits):
 
 
 @pytest.mark.parametrize("path,role", [(("node", "client", "provision"), "--role"),
-                                       (("node", "mailbox", "deny"), "--role")])
+                                       (("node", "mailbox", "deny"), "--role"),
+                                       (("node", "registrar", "revise"), "--role"),
+                                       (("node", "observer", "revise"), "--role")])
 def test_only_init_and_provision_take_a_role(baseline, path, role):
     _refused_replacing(baseline, path, "node/r.spec.json", _custody(baseline, path, _add_param("role", role)))
 
 
+@pytest.mark.parametrize("path", [("node", "init"), ("node", "client", "provision"), ("node", "mailbox", "revise"),
+                                  ("node", "mailbox", "deny"), ("node", "observer", "revise")])
+def test_only_provision_and_registrar_revise_take_a_capture_directory(baseline, path):
+    """W-133 (P8-CHO section B): --capture-fd belongs to provision and registrar revise alone."""
+    _refused_replacing(baseline, path, "node/k.spec.json",
+                       _custody(baseline, path, _add_param("capture_fd", "--capture-fd")))
+
+
+@pytest.mark.parametrize("path", [("node", "provision"), ("node", "registrar", "revise")])
+def test_the_capture_directory_cannot_be_dropped(baseline, path):
+    def drop(d):
+        d["parameters"] = [p for p in d["parameters"] if p["name"] != "capture_fd"]
+        d["input_schema"]["properties"].pop("capture_fd")
+        d["input_schema"]["required"] = [n for n in d["input_schema"]["required"] if n != "capture_fd"]
+        for key in ("if", "then", "else"):
+            d["input_schema"].pop(key, None)
+    _refused_replacing(baseline, path, "node/k.spec.json", _custody(baseline, path, drop))
+
+
+@pytest.mark.parametrize("path,change", [
+    (("node", "init"), lambda d: d.update(result_schema=d["result_schema"]["anyOf"][0])),
+    (("node", "provision"), lambda d: d["result_schema"]["anyOf"].reverse()),
+    (("node", "provision"), lambda d: d["result_schema"]["anyOf"].pop()),
+    (("node", "registrar", "revise"), lambda d: d["result_schema"].update({"$id": "urn:keri:kli:node-custody-result:1"})),
+    (("node", "mailbox", "deny"), lambda d: d["result_schema"].update({"$id": "urn:keri:kli:node-bulk-result:1"}))])
+def test_custody_result_schemas_pin_their_documents(baseline, path, change):
+    """W-133: init and provision pin [P8-P result, bulk result] in order, the bulk revise leaves the bulk result."""
+    _refused_replacing(baseline, path, "node/s.spec.json", _custody(baseline, path, change))
+
+
 @pytest.mark.parametrize("path", [("node", "client"), ("node", "mailbox"), ("node", "client", "list"),
                                   ("node", "mailbox", "clear"), ("node", "witness", "provision"),
-                                  ("node", "mailbox", "deny", "extra"), ("node", "Init")])
+                                  ("node", "mailbox", "deny", "extra"), ("node", "Init"),
+                                  ("node", "registrar"), ("node", "registrar", "provision"),
+                                  ("node", "observer", "deny"), ("node", "observer", "revise", "x")])
 def test_an_unreserved_custody_like_path_fails_closed(baseline, path):
     descriptor = json.loads(json.dumps(_installed(baseline, ("node", "mailbox", "deny"))))
     descriptor.update(path=list(path), command="kli " + " ".join(path))
