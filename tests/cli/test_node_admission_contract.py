@@ -74,6 +74,9 @@ from keri.cli.common import node_addressing  # noqa: E402
 from keri.cli.common.errors import KliError  # noqa: E402
 from keri.cli.common.runtime import installation_lock_root  # noqa: E402
 from keri.cli.services import node_admission, node_coordination, node_planning  # noqa: E402
+# P8-P Wave 3 (W-129): node_coordination.check_fence imports the fence predicate lazily on its first
+# probe; loading that code here keeps the spied chain below about store and data access, not code loading
+from keri.cli.services import node_custody  # noqa: E402,F401
 from keri.cli.services.locking import Lease, LeaseBusy  # noqa: E402
 from keri.cli.services.types import ServiceOutcome  # noqa: E402
 from keri.db.basing import Baser  # noqa: E402
@@ -85,10 +88,14 @@ KINDS = ("ks", "db", "cf", "reg", "mbx")
 STORE_KINDS = ("ks", "db", "reg", "mbx")
 CLASSES = {"ks": Keeper, "db": Baser, "reg": Reger, "mbx": Mailboxer}
 SENTINEL = "zzJoinSentinelW79"
-PARENT_CATALOG_REVISION = "ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46"  # W1 join: W-119 0840c7db
+# P8-P Wave 3 (W-129): the five custody leaves; the W-128 reviewed digest at cab2c0ad
+# (tests/cli/common/test_node_addressing.py), was the W1 join W-119 0840c7db digest ac09b47b
+PARENT_CATALOG_REVISION = "800c165dd06899f6dcab72e5feb0acaf430cdb1ba003c2d6550dc41435f00a66"
 # reviewed digest (tests/cli/common/test_node_addressing.py), was the M1 join W-104 f28b36e4 digest 4910cb62,
 # and before it the Wave D Join W-91 e9567bb2 digest 0b0e34a8
 NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
+CUSTODY_LEAVES = {("node", "init"), ("node", "provision"), ("node", "client", "provision"),   # P8-P Wave 3 (W-129)
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny")}
 SRC = pathlib.Path(node_planning.__file__).resolve().parents[3]           # .../src
 
 
@@ -945,12 +952,15 @@ def test_t5_catalog_and_routes_are_unchanged_with_poisoned_node_selectors(monkey
     held = {}
     for d in caps["commands"]:
         flags = {f for p in d["parameters"] for f in p["flags"]}
-        if tuple(d["path"]) not in NODE_LEAVES:                         # Wave D: the four node leaves
+        if tuple(d["path"]) in CUSTODY_LEAVES:                          # W-129: an explicit head, no selector
+            assert "--head-dir" in flags and "--node" not in flags
+        elif tuple(d["path"]) not in NODE_LEAVES:                       # Wave D: the four online node leaves
             assert "node" not in d["path"]
             assert not {"--node", "--head-dir", "--no-tcp"} & flags
         if {"--http", "--tcp"} & flags:
             held[tuple(d["path"])] = d["status"]
-    assert held == {("witness", "start"): "legacy", ("node", "run"): "upgraded", ("node", "start"): "upgraded"}
+    assert held == {("witness", "start"): "legacy", ("node", "run"): "upgraded", ("node", "start"): "upgraded",
+                    ("node", "init"): "upgraded"}                       # W-129: init chooses the new ports
 
 
 def test_t5_cli_entry_points_never_load_the_b2_modules():
@@ -1022,6 +1032,8 @@ def test_t7_exact_production_import_edges_after_the_merge():
         # Wave D Join (W-92): this scanner's targets omit node_runtime, so the
         # daemon's lazy node_runtime import is pinned only by the planning map
         "keri/cli/services/node_daemon.py": {"node_coordination", "node_planning"},
+        # P8-P Wave 3 (W-129): the custody session (lazily for node_admission)
+        "keri/cli/services/node_custody.py": {"node_admission", "node_coordination", "node_planning"},
     }
 
 

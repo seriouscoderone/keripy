@@ -448,6 +448,18 @@ T1_CASES = {
     ("node", "start"): (lambda ks: ("node", "start", "--head-dir", os.path.join(ks.work, "w92-t1-head"), "--alias",
                                     ALIAS, "--expected-aid", ks.aid), 8),
     ("node", "status"): (lambda ks: ("node", "status", "--head-dir", empty_run(ks)), 0),
+    # P8-P Wave 3 (W-129): each offline custody leaf refuses for missing consent (no --yes) before any
+    # descriptor, passcode, lock or store; the head is an absent path under this run's scratch work directory
+    ("node", "init"): (lambda ks: ("node", "init", *custody_address(ks, "w129-init"), "--role", "witness",
+                                   "--http", "5631", "--tcp", "5632", "--enrollment-fd", "9"), 8),
+    ("node", "provision"): (lambda ks: ("node", "provision", *custody_address(ks, "w129-provision"), "--role",
+                                        "witness", "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
+    ("node", "client", "provision"): (lambda ks: ("node", "client", "provision", *custody_address(ks, "w129-client"),
+                                                  "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
+    ("node", "mailbox", "revise"): (lambda ks: ("node", "mailbox", "revise", *custody_address(ks, "w129-revise"),
+                                                "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
+    ("node", "mailbox", "deny"): (lambda ks: ("node", "mailbox", "deny", *custody_address(ks, "w129-deny"),
+                                              "--expected-aid", ks.aid, "--manifest-fd", "9"), 8),
     ("node", "stop"): (lambda ks: ("node", "stop", "--head-dir", empty_run(ks), "--yes", "--generation",
                                    "0123456789abcdef" * 2), 3),
     ("notifications", "list"): (lambda ks: ("notifications", "list", *K, "--alias", ALIAS), 0),
@@ -527,6 +539,12 @@ def _remove_private_heads():
         path = _PRIVATE_HEADS.pop()
         shutil.rmtree(path)
         assert not os.path.lexists(path)
+
+
+def custody_address(ks, label):
+    """W-129: an absent head under this run's scratch work directory and the
+    explicit custody selection (no profile, no node selector)."""
+    return ("--head-dir", os.path.join(ks.work, label), "--name", NAME, "--base", "", "--alias", ALIAS)
 
 
 def empty_run(ks):
@@ -1011,9 +1029,16 @@ def test_t7_a_missing_required_input_is_2_before_any_effect(ks):
             cases.append((path, field, omit(path, flags, [field]), flags[field][0]))
         if len(required) > 1:
             several.append((path, "+".join(required), omit(path, flags, required), flags[required[0]][0]))
-    assert len(cases) == 22 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
+    # W-129: the five custody leaves add 7 + 7 + 6 + 6 + 6 published requirements to the 22
+    assert len(cases) == 22 + 32 and FORMERLY_UNPUBLISHED <= {(p, f) for p, f, *_ in cases}
     assert [(p, f, flag) for p, f, _, flag in several] == [
-        (("contacts", "replace"), "alias+prefix", "--alias"), (("node", "stop"), "head_dir+generation", "--head-dir"),
+        (("contacts", "replace"), "alias+prefix", "--alias"),
+        (("node", "client", "provision"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "init"), "head_dir+name+base+alias+role+http+enrollment_fd", "--head-dir"),
+        (("node", "mailbox", "deny"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "mailbox", "revise"), "head_dir+name+base+alias+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "provision"), "head_dir+name+base+alias+role+expected_aid+manifest_fd", "--head-dir"),
+        (("node", "stop"), "head_dir+generation", "--head-dir"),
         (("sign",), "alias+text", "--alias"), (("verify",), "prefix+text+signature", "--prefix")]
     cases += several
     poison = os.path.join(ks.work, "prompted")
@@ -1100,13 +1125,16 @@ def test_t8_library_modules_never_import_keri_cli():
     assert offenders == []
 
 
-def test_t8_held_commands_stay_legacy_and_the_node_commands_are_run_start_status_stop(ks):
+def test_t8_held_commands_stay_legacy_and_the_node_commands_are_the_nine_leaves(ks):
     caps = capabilities(ks)
     status = {tuple(c["path"]): c["status"] for c in caps["commands"]}
     for held in (("witness", "start"), ("witness", "demo"), ("multisig", "demo")):
         assert status[held] == "legacy"
-    node = sorted(p for p in status if p[0] == "node")                  # Wave D Join (W-92)
-    assert node == [("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")]
+    node = sorted(p for p in status if p[0] == "node")
+    # Wave D Join (W-92): run, start, status, stop; P8-P Wave 3 (W-129): the five offline custody leaves
+    assert node == [("node", "client", "provision"), ("node", "init"), ("node", "mailbox", "deny"),
+                    ("node", "mailbox", "revise"), ("node", "provision"), ("node", "run"), ("node", "start"),
+                    ("node", "status"), ("node", "stop")]
     assert {status[p] for p in node} == {"upgraded"}
     res = ks.run("--output", "json", "--head-dir", ks.primary, "version")
     assert res.rc == 2 and res.envelope()["error"]["category"] == "usage"

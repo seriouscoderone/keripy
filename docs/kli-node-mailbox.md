@@ -14,10 +14,24 @@ events.
 
 ## Before the first run: offline provisioning
 
-kli has no provisioning command. Provisioning is a one-time offline step,
-done with the library under your exclusive custody, while no node runs on
-the root. The node checks the result at every start and refuses anything
-incomplete; it never finishes provisioning for you.
+Provisioning is a one-time offline step, done while no node runs on the
+root. With kli it takes two commands, described in full in
+[kli-node-custody.md](kli-node-custody.md):
+
+```sh
+kli node init --head-dir R --name <name> --base <base> --alias <alias> --role mailbox \
+  --http <port> --no-tcp --enrollment-fd 4 4>enroll.json --yes --passcode-fd 3 3<passcode.txt
+kli node provision --head-dir R --name <name> --base <base> --alias <alias> --role mailbox \
+  --expected-aid <M> --manifest-fd 4 4<manifest.json --yes --passcode-fd 3 3<passcode.txt
+```
+
+`init` creates M and the stores below. It also writes the public enrollment
+evidence that each recipient needs in order to sign its grant. `provision`
+admits those signed grants and does everything described in the rest of
+this section. Between the two commands, R is fenced: `kli node run` and
+`kli node start` refuse it with `INVALID_STATE`. The node checks the result
+at every start and refuses anything incomplete; it never finishes
+provisioning for you.
 
 The root R must be new and dedicated: a fresh identity, no witness duties
 and no earlier service history. It holds exactly four stores:
@@ -29,8 +43,9 @@ and no earlier service history. It holds exactly four stores:
 | Configuration, exactly `{}` | `keri/cf/<base>/<name>.json` |
 | Mailbox | `keri/mbx/<base>/<alias>` |
 
-Before calling `keri.app.mailboxing.provisionMailbox`, the database must
-already hold:
+`kli node provision` checks and imports the following before it calls
+`keri.app.mailboxing.provisionMailbox`. If you use the library directly
+instead, under your own exclusive custody, the database must already hold:
 
 - M as the only local identifier, under the alias `<alias>`, with one key
   and no next keys;
@@ -145,17 +160,23 @@ transfer or truncation.
 
 ## Revoking a recipient
 
-To cut a recipient off immediately, publish a larger deny list for the
-current epoch with `keri.app.mailboxing.publishMailboxDeny(root=R, epoch=..., revoked=[...])`.
-It replaces the file atomically and only ever adds recipients. The running
+With the node stopped, `kli node mailbox deny` publishes a larger deny list
+for the current epoch (see [kli-node-custody.md](kli-node-custody.md)). It
+takes the node lock, so it returns `KEYSTORE_BUSY` while the node runs. To
+cut a recipient off while the node keeps running, publish the list with the
+library instead, using
+`keri.app.mailboxing.publishMailboxDeny(root=R, epoch=..., revoked=[...])`.
+Either way, the file is replaced atomically and recipients are only ever
+added. The running
 node rereads the control at every request and at each maintenance check
 (every 0.25 s): it then closes that recipient's open streams and refuses its
 reads and any further forwards to it with 403, while other recipients
 continue. The denial persists across restarts.
 
-To change grants, senders or topics, stop the node and run an offline
-revision: `provisionMailbox(..., expected_epoch=<current epoch>)` with a
-fresh epoch. A revision keeps every stored message, index and replay
+To change grants, senders or topics, stop the node and run
+`kli node mailbox revise` with the current epoch and the full new grant
+list. It calls `provisionMailbox(..., expected_epoch=<current epoch>)` with
+a fresh epoch. A revision keeps every stored message, index and replay
 marker, and carries existing denials unless you clear them explicitly. Root
 and identity fields cannot change.
 
@@ -168,7 +189,10 @@ and identity fields cannot change.
   later request answers 503 and the node stops. Restart only after the
   cause is fixed offline.
 - An interrupted provisioning is refused at start and left for offline
-  inspection; the node never completes or repairs it.
+  inspection; the node never completes or repairs it. An interrupted kli
+  custody command leaves the fence `R/run/.custody-v1` in place, and every
+  start refuses the root until it is resolved. Never delete the fence; see
+  [kli-node-custody.md](kli-node-custody.md).
 - The node trusts the operator and the local storage. It does not resist
   an owner restoring a backup of R, and it does not provide transport
   confidentiality or protect against a compromised local host.

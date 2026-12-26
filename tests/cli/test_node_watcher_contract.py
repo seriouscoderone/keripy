@@ -1289,7 +1289,8 @@ def test_doc_passcode_is_read_after_the_writable_reopen_as_the_runtime_orders_it
 def test_doc_commands_names_and_verdicts_exist():
     text = _guide()
     flags = set()
-    for name in ("run", "start"):
+    # P8-P Wave 3 (W-129): the offline custody leaves join run and start as the documented commands
+    for name in ("run", "start", "init", "provision", os.path.join("client", "provision")):
         with open(os.path.join(ROOT, "src", "keri", "cli", "commands", "node", f"{name}.spec.json")) as f:
             for param in json.load(f)["parameters"]:
                 flags.update(param["flags"])
@@ -1297,8 +1298,14 @@ def test_doc_commands_names_and_verdicts_exist():
     assert used <= flags | {"--passcode-fd", "--output", "--generation"}, used - flags
     assert {"--node", "--head-dir", "--name", "--base", "--alias", "--http", "--no-tcp", "--role",
             "--expected-aid", "--yes", "--duration"} <= used
-    (sh,) = _blocks(text, "sh")
+    custody, sh = _blocks(text, "sh")                       # W-129: the provisioning block comes first
     assert sh.split()[:4] == ["kli", "node", "run", "--role"] and "--passcode-fd 3 3<passcode.txt" in sh
+    steps = [line.split()[:3] for line in custody.splitlines() if line.startswith("kli ")]
+    assert steps == [["kli", "node", "init"], ["kli", "node", "provision"]]
+    flat = " ".join(custody.replace("\\\n", " ").split())
+    assert flat.count("--role watcher") == 2 and "--no-tcp" in flat and "--expected-aid <W>" in flat
+    assert "--enrollment-fd 4 4>enroll.json" in flat and "--manifest-fd 4 4<manifest.json" in flat
+    assert flat.count("--yes --passcode-fd 3 3<passcode.txt") == 2
     for module, name in ((watchserving, "provisionWatcher"), (watchclient, "provisionClient"),
                          (watchclient, "setWatch"), (watchclient, "requestState"),
                          (watchclient, "verifyStateReply")):

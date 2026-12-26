@@ -48,10 +48,14 @@ SENTINEL = "zzJoinSentinelW75"
 
 # Public catalog revision at the common parent 14ab4735 (and at the W-74 and
 # W-73 parents): Step (b) adds no command, flag, route or schema URN.
-PARENT_CATALOG_REVISION = "ac09b47b66b37a14503ecd1eaf4112980e6473a4f318d8872f83c642b1950d46"  # W1 join: W-119 0840c7db
+# P8-P Wave 3 (W-129): the five custody leaves; the W-128 reviewed digest at cab2c0ad
+# (tests/cli/common/test_node_addressing.py), was the W1 join W-119 0840c7db digest ac09b47b
+PARENT_CATALOG_REVISION = "800c165dd06899f6dcab72e5feb0acaf430cdb1ba003c2d6550dc41435f00a66"
 # reviewed digest (tests/cli/common/test_node_addressing.py), was the M1 join W-104 f28b36e4 digest 4910cb62,
 # and before it the Wave D Join W-91 e9567bb2 digest 0b0e34a8
 NODE_LEAVES = {("node", "run"), ("node", "start"), ("node", "status"), ("node", "stop")}   # Wave D Join (W-92)
+CUSTODY_LEAVES = {("node", "init"), ("node", "provision"), ("node", "client", "provision"),   # P8-P Wave 3 (W-129)
+                  ("node", "mailbox", "revise"), ("node", "mailbox", "deny")}
 
 
 # ---------------------------------------------------------------------------
@@ -531,7 +535,12 @@ def test_t5_catalog_revision_flags_and_routes_are_unchanged_with_poisoned_select
     for d in caps["commands"]:
         flags = {f for p in d["parameters"] for f in p["flags"]}
         env = {e for p in d["parameters"] for e in p["env"]}
-        if tuple(d["path"]) not in NODE_LEAVES:                         # Wave D: the four node leaves
+        if tuple(d["path"]) in CUSTODY_LEAVES:                          # W-129: an explicit head, no selector
+            assert "--head-dir" in flags and not {"--node"} & flags, d["path"]
+            assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
+            assert ({"--http", "--tcp", "--no-tcp"} & flags) == (
+                {"--http", "--tcp", "--no-tcp"} if d["path"] == ["node", "init"] else set()), d["path"]
+        elif tuple(d["path"]) not in NODE_LEAVES:                       # Wave D: the four online node leaves
             assert "node" not in d["path"], d["path"]
             assert not {"--node", "--head-dir", "--no-tcp"} & flags, d["path"]
             assert not {"KLI_NODE", "KLI_HEAD_DIR"} & env, d["path"]
@@ -541,7 +550,8 @@ def test_t5_catalog_revision_flags_and_routes_are_unchanged_with_poisoned_select
         if {"--http", "--tcp"} & flags:
             seen_flags[tuple(d["path"])] = d["status"]
     assert seen_flags == {("witness", "start"): "legacy", ("node", "run"): "upgraded",
-                          ("node", "start"): "upgraded"}                 # witness start still held
+                          ("node", "start"): "upgraded",                 # witness start still held
+                          ("node", "init"): "upgraded"}                  # W-129: init chooses the new ports
 
 
 def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import_each_other():
@@ -575,6 +585,9 @@ def test_t7_no_production_module_imports_either_part_and_the_parts_do_not_import
         "keri/cli/services/node_runtime.py": {"node_admission", "node_coordination", "node_witness"},
         "keri/cli/commands/node/run.py": {"node_runtime"},
         "keri/cli/services/node_daemon.py": {"node_coordination", "node_planning", "node_runtime"},
+        # P8-P Wave 3 (W-129): the custody session reuses the planning targets, the coordination
+        # session and (lazily) the admission inspection
+        "keri/cli/services/node_custody.py": {"node_admission", "node_coordination", "node_planning"},
     }, importers
 
 

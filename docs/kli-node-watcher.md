@@ -16,10 +16,24 @@ never receipts events and never resolves OOBIs.
 
 ## Before the first run: offline provisioning
 
-kli has no provisioning command. Provisioning is a one-time offline step,
-done with the library under your exclusive custody, while no node runs on
-the root. The node checks the result at every start and refuses anything
-incomplete; it never finishes provisioning for you.
+Provisioning is a one-time offline step, done while no node runs on the
+root. With kli it takes two commands, described in full in
+[kli-node-custody.md](kli-node-custody.md):
+
+```sh
+kli node init --head-dir R --name <name> --base <base> --alias <alias> --role watcher \
+  --http <port> --no-tcp --enrollment-fd 4 4>enroll.json --yes --passcode-fd 3 3<passcode.txt
+kli node provision --head-dir R --name <name> --base <base> --alias <alias> --role watcher \
+  --expected-aid <W> --manifest-fd 4 4<manifest.json --yes --passcode-fd 3 3<passcode.txt
+```
+
+`init` creates W and the stores below. It also writes the public enrollment
+evidence that C needs in order to sign its watcher grant. `provision` admits
+C's grant and the subjects' evidence, and does everything described in the
+rest of this section. Between the two commands, R is fenced: `kli node run`
+and `kli node start` refuse it with `INVALID_STATE`. The node checks the
+result at every start and refuses anything incomplete; it never finishes
+provisioning for you.
 
 The root R must be new and dedicated: a fresh identity, no witness or
 mailbox duties and no earlier service history. It holds exactly three
@@ -31,8 +45,11 @@ stores:
 | Database | `keri/db/<base>/<name>` |
 | Configuration, exactly `{}` | `keri/cf/<base>/<name>.json` |
 
-Before calling `keri.app.watchserving.provisionWatcher(db=..., binding=...)`,
-the database must already hold, imported through normal KERI processing:
+`kli node provision` checks and imports the following before it calls
+`keri.app.watchserving.provisionWatcher(db=..., binding=...)`. If you use
+the library directly instead, under your own exclusive custody, the
+database must already hold the following, imported through normal KERI
+processing:
 
 - W as the only local identifier, under the alias `<alias>`, with one key
   and no next keys;
@@ -63,8 +80,14 @@ witness or a mailbox, and a database carrying the mailbox reservation
 that already carries either reservation, so there is no in-place revision:
 to change the subjects, provision a new root.
 
-On C's side, `keri.app.watchclient.provisionClient(db=..., bindings=[...])`
-reserves `w1client.` in C's own database. Each binding names C, W, one
+On C's side, `kli node client provision` (see
+[kli-node-custody.md](kli-node-custody.md)) or the library call
+`keri.app.watchclient.provisionClient(db=..., bindings=[...])` reserves
+`w1client.` in C's own database. The kli command proves more than the
+library call does. Before it reads the passcode, it requires each subject's
+accepted witnessed inception, exactly one successfully resolved loopback
+witness OOBI for it, and that witness's accepted KEL, authorization and
+pinned location. Each binding names C, W, one
 subject, W's loopback port and the SAID of C's grant. C's database must
 already hold W's KEL, end role and location, C's own grant, the subject's
 KEL and exactly one pinned OOBI label for the subject, equal to the
