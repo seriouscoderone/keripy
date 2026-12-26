@@ -2,8 +2,11 @@
 """
 W-128 (P8-P at keripy-wt-arch 6b7dd218, sections A and E): the five offline
 node custody leaves through the real entrypoint, with the W-127 service
-seam replaced by a double (keri.cli.services.node_custody is never imported
-for real here).
+seam replaced by a double (this file never imports
+keri.cli.services.node_custody for real; the double is bound both in
+sys.modules and on the keri.cli.services package, because the adapter's
+"from ..services import node_custody" reads the package attribute first and
+another test module may already have imported the real service: W-129/D2).
 
 - Each leaf: one exact service call (CustodyRequest fields, canonical
   manifest bytes, a one-shot passcode, the installation lock-root selector,
@@ -125,17 +128,38 @@ class Fake:
         return self.behave(request, passcode, budget, select_root, export)
 
 
-@pytest.fixture
-def fake(monkeypatch):
-    double = Fake()
-    module = types.ModuleType("keri.cli.services.node_custody")
+SERVICE = "keri.cli.services.node_custody"
+
+
+def bind_service(monkeypatch, module):
+    """Bind a stand-in service module where the adapter will find it.
+
+    "from ..services import node_custody" returns the package attribute
+    keri.cli.services.node_custody whenever the package already has one, and
+    then never consults sys.modules. Binding only sys.modules is bypassed once
+    any earlier module has imported the real service (W-129/D2), so the
+    attribute is bound too, in the same monkeypatch scope (restored, or
+    removed if it was absent, at teardown)."""
+    import keri.cli.services as services
+    monkeypatch.setitem(sys.modules, SERVICE, module)
+    monkeypatch.setattr(services, "node_custody", module, raising=False)
+
+
+def install_fake(monkeypatch, double=None):
+    double = Fake() if double is None else double
+    module = types.ModuleType(SERVICE)
     module.CustodyRequest = FakeRequest
     module.execute = double.execute
-    monkeypatch.setitem(sys.modules, "keri.cli.services.node_custody", module)
+    bind_service(monkeypatch, module)
     for name in list(os.environ):
         if name.startswith("KLI_") or name == "DEBUG_KLI":
             monkeypatch.delenv(name)
     return double
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    return install_fake(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +267,77 @@ def setup_case(inputs, path, role):
         fd = inputs.manifest(doc)
         argv = argv_for(path, inputs.head, fd=fd, role=role if path == nco.PROVISION_PATH else None)
     return argv + ["--yes", "--passcode-fd", str(inputs.passcode_pipe())], doc
+
+
+# ---------------------------------------------------------------------------
+# W-129/D2 regression: the double holds when the package already binds a
+# node_custody attribute (as it does once the real service has been imported)
+# ---------------------------------------------------------------------------
+
+class Decoy:
+    """Stands in for an already imported real service: any call is a failure."""
+    def __init__(self):
+        self.calls = []
+        self.module = types.ModuleType(SERVICE)
+        self.module.CustodyRequest = FakeRequest
+        self.module.execute = self.execute
+
+    def execute(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        raise AssertionError("the pre-bound service was called instead of the double")
+
+
+def prebind(monkeypatch):
+    """Simulate a prior real import: the module is both in sys.modules and an
+    attribute of the keri.cli.services package, exactly as the import system
+    leaves it."""
+    import keri.cli.services as services
+    decoy = Decoy()
+    monkeypatch.setitem(sys.modules, SERVICE, decoy.module)
+    monkeypatch.setattr(services, "node_custody", decoy.module, raising=False)
+    return decoy
+
+
+def test_d2_a_sys_modules_only_double_is_bypassed_by_a_prebound_package_attribute(monkeypatch):
+    # The control: the W-128 fixture's former install, which must lose here,
+    # so the next tests would fail if bind_service bound sys.modules alone.
+    decoy = prebind(monkeypatch)
+    module = types.ModuleType(SERVICE)
+    module.CustodyRequest, module.execute = FakeRequest, Fake().execute
+    monkeypatch.setitem(sys.modules, SERVICE, module)
+    execute, klass = nco.load_service()
+    assert execute == decoy.module.execute and execute != module.execute
+
+
+def test_d2_bind_service_wins_over_a_prebound_package_attribute(monkeypatch):
+    import keri.cli.services as services
+    decoy = prebind(monkeypatch)
+    double = install_fake(monkeypatch)
+    execute, klass = nco.load_service()
+    assert execute == double.execute and klass is FakeRequest
+    assert sys.modules[SERVICE] is services.node_custody is not decoy.module
+
+
+@pytest.mark.parametrize("path,role", CASES)
+def test_d2_each_leaf_calls_the_double_not_a_prebound_service(capsys, inputs, monkeypatch, path, role):
+    decoy = prebind(monkeypatch)
+    double = install_fake(monkeypatch)
+    argv, doc = setup_case(inputs, path, role)
+    code, out, err = main(capsys, argv)
+    assert code == 0 and err == "" and record(out)["ok"] is True
+    assert len(double.calls) == 1 and decoy.calls == []
+
+
+def test_d2_teardown_restores_the_package_attribute(monkeypatch):
+    # bind_service runs in a nested monkeypatch scope; on undo the package and
+    # sys.modules are exactly as before (an absent attribute stays absent).
+    import keri.cli.services as services
+    missing = object()
+    before = (getattr(services, "node_custody", missing), sys.modules.get(SERVICE, missing))
+    with monkeypatch.context() as inner:
+        install_fake(inner)
+        assert getattr(services, "node_custody") is sys.modules[SERVICE]
+    assert (getattr(services, "node_custody", missing), sys.modules.get(SERVICE, missing)) == before
 
 
 # ---------------------------------------------------------------------------
