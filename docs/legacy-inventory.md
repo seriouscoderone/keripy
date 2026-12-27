@@ -8,6 +8,12 @@ per store owner: whether the checks ran, why not if they did not, and how
 many gaps, dangling references, orphans, digest mismatches and pending
 escrows were found.
 
+It can also take part of a Habery's other stores into account without
+reading them: the database (`keri/db`), the keystore (`keri/ks`) and the
+ACDC registry (`keri/acdc/reg`). For these it only finds the store, checks
+its files and reports which owners share it. It never opens them (see
+[Metadata-only stores](#metadata-only-stores)).
+
 It is a standalone library, not a `kli` command, and nothing imports it.
 It is an inventory only. It does not migrate, repair, renumber, back up,
 move, delete or cut anything over, and it gives no migration-readiness
@@ -70,10 +76,54 @@ finally:
 The call returns a tuple of `Summary`, one per owner, in input order. An
 empty or non-sequence `owners` returns an empty tuple.
 
-The module exports `inventory`, `Owner`, `Evidence`, `Budget` and `Summary`,
-and four frozen tables you can check against this guide: `LIMITS` (the
-maximum limits), `REASONS` (the reason codes), `STATUSES` and `MANIFEST`
-(the pinned tables).
+### The checked wrapper
+
+An empty tuple cannot tell you that the owner list itself was wrong. To
+get that refusal explicitly, call `checked_inventory_v1` with the same
+keywords:
+
+```python
+from legacy_inventory import checked_inventory_v1
+
+result = checked_inventory_v1(snapshot_fd=fd, owners=[Owner(...), ...],
+                              budget=Budget(evidence=Evidence(shutdown=True, image=True, backup=True)))
+if result.reason is not None:
+    ...   # the whole run was refused; result.summaries is ()
+```
+
+It returns a frozen `CheckedInventory` with exactly two fields:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | `None` if the owner list was accepted. Otherwise the whole-run refusal code (one of `WHOLE_RUN`). |
+| `summaries` | One `Summary` per owner, in input order, when `reason` is `None`. Empty otherwise. |
+
+Before it reads any entry, the wrapper checks the collection itself:
+
+- `owners` must be exactly a `list` or `tuple`, so subclasses and other
+  iterables are refused. It must also be non-empty. Otherwise the reason is
+  `owners-invalid`.
+- It must have at most 32 entries (the `owners` maximum), or the reason is
+  `owners-over-limit`.
+
+It then copies the list once and runs exactly as `inventory` does. The
+remaining whole-run checks below run in the same order, and each one
+appears as `reason` with no summaries. Per-owner refusals, such as
+`owner-invalid` and `duplicate-slot`, stay inside an accepted run's
+summaries, with `reason` `None`. So `owners-invalid`, `owners-over-limit`,
+`duplicate-slot` and `owner-invalid` are always distinct.
+
+`inventory` itself is unchanged and still returns a tuple.
+
+The module exports `inventory`, `checked_inventory_v1`, `Owner`,
+`Evidence`, `Budget`, `Summary` and `CheckedInventory`. It also exports
+six frozen tables you can check against this guide:
+- `LIMITS`: the maximum limits;
+- `REASONS`: the reason codes;
+- `STATUSES`;
+- `MANIFEST`: the pinned tables;
+- `TAILS`: the metadata-only store tails;
+- `WHOLE_RUN`: the whole-run refusals, in check order.
 
 Supported platforms are macOS and Linux. On any other platform the run is
 refused with `unsupported-platform`.
@@ -91,7 +141,7 @@ Each `Owner` is exactly these ten fields:
 | `haberyName` | The Habery name. |
 | `habName` | The habitat's actual `hab.name`. |
 | `alias` | The habitat's alias. |
-| `kind` | One of `default-reger`, `default-mailboxer`, `explicit-reger`, `explicit-mailboxer`. |
+| `kind` | One of `default-reger`, `default-mailboxer`, `explicit-reger`, `explicit-mailboxer`, or one of the metadata-only kinds `metadata-db`, `metadata-ks`, `metadata-acdc`. |
 | `actualRelativePath` | Where the store really is, relative to `headSlot`. |
 | `originIdentity` | `(device, inode)` of the original store directory, recorded at capture. Snapshot copies can have different inodes, so this is what links them back. Two non-negative integers. |
 
@@ -112,6 +162,9 @@ uses:
 | `default-reger` | `keri/reg/<habName>` | The base is not part of the path. The same `hab.name` under different bases or owners, or an issuer using the same registry, shares one store. |
 | `default-mailboxer` | `keri/mbx/<base>/<alias>`, or `keri/mbx/<alias>` when `base` is empty | The same base and alias across different Haberies or roles share one store. |
 | `explicit-reger`, `explicit-mailboxer` | Only the declared location | Different path strings can still reach the same directory. |
+| `metadata-db` | `keri/db/<base>/<haberyName>`, or `keri/db/<haberyName>` when `base` is empty | The same base and Habery name under different roles or owners share one database. |
+| `metadata-ks` | `keri/ks/<base>/<haberyName>`, or `keri/ks/<haberyName>` when `base` is empty | As for `metadata-db`, for the keystore. |
+| `metadata-acdc` | `keri/acdc/reg/<base>/<haberyName>`, or `keri/acdc/reg/<haberyName>` when `base` is empty | As for `metadata-db`, for the ACDC registry. |
 
 If a default owner declares a different path, the owner is `ambiguous`
 with `path-mismatch`, and the store is not opened. Map alternative roots,
@@ -152,9 +205,43 @@ it. What each one reports depends on how far it got:
 Entries are never assigned to one claimant. Disjoint keys, empty tables or
 matching AIDs are not treated as proof of ownership.
 
-Only Reger and Mailboxer stores are accepted. At this commit there is no
-owner kind for `keri/db`, `keri/ks` or `keri/acdc/reg` stores, so they
-cannot be declared and take no part in collision grouping.
+### Metadata-only stores
+
+The three metadata-only kinds declare a Habery's database (`metadata-db`,
+the Baser), keystore (`metadata-ks`, the Keeper) and ACDC registry
+(`metadata-acdc`, the RegBaser). Their paths come from `TAILS` plus the
+optional `base` and the `haberyName`, as in the table above. `habName` and
+`alias` must still be valid names, but these kinds do not use them.
+
+A metadata-only owner goes through every step a legacy owner does, short of
+opening the store:
+
+- the same no-follow walk and on-disk checks (see
+  [What the library checks on disk](#what-the-library-checks-on-disk));
+- the same grouping by declared path, original `(device, inode)` and
+  snapshot `(device, inode)`, compared separately;
+- the same re-check, after grouping, that the directory's, `data.mdb`'s and
+  `lock.mdb`'s identity and the directory's entry names have not changed.
+
+It is never opened. No LMDB call of any kind, `lmdb.open` or its alias
+`lmdb.Environment`, is made for these kinds. `data.mdb` and `lock.mdb` are
+examined with `stat` through the directory descriptor, and are themselves
+never opened. A metadata-only owner that passes every check is `complete`
+with the informational reason `metadata-only`, no `tables` and no counts.
+
+Sharing is reported, never resolved. Owners of one store, whatever their
+kinds, are each `ambiguous` with `shared-store` and a common `group`. That
+includes a Reger or Mailboxer owner that claims a metadata-only store's
+original identity. No owner in such a group is opened, legacy owners
+included.
+
+A Reger or Mailboxer owner whose `headSlot` and `actualRelativePath`
+together name a metadata-only tree is refused with `metadata-store` before
+its path is walked. A tree is named when a `keri` or `.keri` segment is
+followed by `db`, `ks`, `acdc` or `clean`. This covers the alternate
+`.keri` trees and the `keri/clean/db` copies, so none of those stores can
+be opened as a registry or mailbox. A metadata-only owner declared at
+another path is `ambiguous` with `path-mismatch`, like a default kind.
 
 ## What the library checks on disk
 
@@ -188,8 +275,9 @@ owner is `incomplete` with `changed-during-read`.
 ## How stores are read
 
 The library never instantiates Reger, Mailboxer, LMDBer, Baser, Habery,
-Keeper or node admission. It opens one environment at a time, only after
-all the checks above, with:
+Keeper, RegBaser or node admission. It opens only Reger and Mailboxer
+environments, never a metadata-only store, one at a time, only after all
+the checks above, with:
 
 ```python
 lmdb.open(path, subdir=True, readonly=True, create=False, lock=False,
@@ -237,7 +325,7 @@ Credentials are never extracted, and issuer authority is not revalidated.
 | `status` | `complete`, `incomplete`, `ambiguous` or `refused`. |
 | `reasons` | A sorted tuple of the fixed reason codes below. |
 | `tables` | `(table name, entry count)` for every manifest table of the store's kind. The count is `None` when the table is absent, which is different from `0`. Empty unless the store was read to the end. |
-| `unsupported` | The number of named tables not in the manifest. |
+| `unsupported` | The number of named tables not in the manifest. `None` for a metadata-only owner. |
 | `gaps`, `dangling`, `orphans`, `mismatches`, `pending` | Integers once a store is read to the end; otherwise `None`. |
 | `group` | The collision group number. Owners sharing a store share a number. It is `None` for the owners that take no part in grouping: refused before their store was found, unreadable while walked, or whose walk was stopped before their store was found, or never started, by cancellation or a limit. |
 
@@ -266,7 +354,10 @@ may already hold a later ordinal, and resetting can hide new mail.
 
 - **`complete`**: every declared check ran. It is not a health verdict. A
   complete summary can still report gaps, dangling references, orphans and
-  mismatches, or carry `lock-missing` or `topic-nonzero-start`.
+  mismatches, or carry `lock-missing` or `topic-nonzero-start`. For a
+  metadata-only owner it means only that the store was found, its files
+  passed the on-disk checks, it shares with no other owner and it did not
+  change; it then carries `metadata-only` and no counts.
 - **`incomplete`**: data was missing, corrupt, unreadable, interrupted or
   over budget, so the checks did not all run. A store with an expected
   table absent, or with an unknown table, is also incomplete, even though
@@ -299,7 +390,7 @@ touched. The checks run in this order:
 
 | Code | Cause |
 | --- | --- |
-| `owners-invalid` | Reserved. An empty or non-sequence `owners` returns an empty tuple, so this code does not appear in a summary. |
+| `owners-invalid` | `owners` is empty or not a list or tuple. `inventory` then returns an empty tuple, so this code never appears in a summary; `checked_inventory_v1` reports it as `reason`, and also refuses list and tuple subclasses. |
 | `budget-invalid` | The budget is not a `Budget`, its evidence is not an `Evidence`, a limit is out of range, or `cancelled` or `clock` is not callable. |
 | `owners-over-limit` | More owners than the budget allows. |
 | `unsupported-platform` | Neither macOS nor Linux. |
@@ -320,6 +411,7 @@ Per-owner refusals:
 | `foreign-writable` | A group- or world-writable directory owned by someone else. |
 | `unexpected-entry` | The store directory holds more than `data.mdb` and `lock.mdb`. |
 | `multiple-links` | A store file has more than one hard link. |
+| `metadata-store` | A Reger or Mailboxer owner's head and path name a metadata-only tree (`keri` or `.keri` followed by `db`, `ks`, `acdc` or `clean`). Refused before the walk. |
 
 Ambiguous:
 
@@ -350,6 +442,7 @@ Informational, carried with any status that reaches them:
 | --- | --- |
 | `lock-missing` | The store has no `lock.mdb`. Nothing is created. |
 | `topic-nonzero-start` | A mailbox topic's lowest ordinal is not 0. |
+| `metadata-only` | A metadata-only owner passed every check. Its store was not opened and has no counts. |
 
 ## Limits and cancellation
 
@@ -375,9 +468,15 @@ type refuses the run with `budget-invalid`.
 integers; `True` and `False` are refused.
 
 Cancellation and the time limit are checked before each owner's walk,
-before each store is opened and before each entry. Entry, key and value
+before each store is opened, before each metadata-only owner's re-check
+and before each entry. Entry, key and value
 limits are checked on each raw entry before anything is copied. The first
 limit hit or cancellation ends the run.
+
+Metadata-only owners count toward `owners` and `seconds` only: they open
+no store, so `environments`, `tables`, `file_bytes`, `total_bytes`,
+`entries`, `key_bytes`, `value_bytes` and `memory_bytes` never apply to
+them.
 
 Memory is a declared accounting, not a process measurement. It counts
 retained digest keys and event keys, each payload only while it is being
