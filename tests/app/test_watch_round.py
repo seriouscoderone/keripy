@@ -2027,3 +2027,596 @@ def test_r_missing_sources_are_sorted():
         assert out["missing"] == tuple(sorted(w.pre for w in c.Ws))   # a set's order would pass 1 time in 24
     finally:
         c.close()
+
+
+# ==============================================================================================
+# P8-W joined gate: live V0-V11 for a version 2 watcher. setupWatcher opted in, over a store
+# converted offline by prepareRotation; every pin of S (B1-B4) is a loopback peer on its pinned
+# port (the real witness query endpoint, or scripted bytes where a real witness could not hold
+# the frame); C is the real client in its own store. Library edges (every V2/V3 variation, each
+# limit, the crash windows) are proven in tests/app/test_watch_{rotation,evidence,precedence}.py.
+# ==============================================================================================
+
+from keri.app import watchrotation
+from keri.help import helping
+from keri.core.signing import Signer
+from tests.app.test_watch_evidence import (H, KEYS, RotWorld, ScriptedPeer, response, S1, cutB1addB3, _a1,
+                                           _badR2, fetched)  # noqa: F401  (fetched: fixture)
+
+
+class RotNet(Net):
+    """One watcher W over RotWorld. provisioned as version 1, then (v2) converted
+    offline so S pins B3 and B4 beside B1 and B2; started with the opt-in given
+    by rotation. C's store holds W, its grant and S's KEL to the baseline."""
+
+    def __init__(self, tmp, *, v2=True, rotation=True, baseline=1):
+        _wc()._rounds.clear()
+        _wc()._issued.clear()
+        tmp.mkdir(parents=True)
+        self.w = w = RotWorld(tmp)
+        self.worlds = [w]
+        self.rotation = rotation
+        w.provision()
+        if v2:
+            prior = watchserving.readWatcherPolicy(w.hby.db)
+            pins = [dict(aid=getattr(w, t), port=w.ports[t]) for t in ("B3", "B4")]
+            watchrotation.prepareRotation(db=w.hby.db, priorBinding=prior, budget=10000,
+                                          subjects={s.oid: (pins if s.oid == w.S else []) for s in prior.subjects})
+        self.cHby, self.C = w.remotes["C"]
+        self.O = w.S
+        self.x1 = S1(w)
+        cdb = self.cHby.db
+        _feed(cdb, w.sicp)
+        if baseline >= 1:
+            _feed(cdb, self.x1[1])
+        _feed(cdb, bytes(w.hab.msgOwnInception(framed=True)))
+        _feed(cdb, bytes(w.hab.makeEndRole(eid=w.W, role=Roles.controller)))
+        _feed(cdb, bytes(w.hab.makeLocScheme(url=f"http://127.0.0.1:{w.port}/")))
+        _feed(cdb, _storedReply(w.hby.db, w.grantSaid()), local=True)
+        cdb.roobi.pin(keys=(w.label(w.S),), val=OobiRecord(cid=w.S, date="2026-12-25T00:00:00.000000+00:00"))
+        self.owned, self.codes, self.seen, self.peers, self.made = [], [], [], [], []
+        self.doist = None
+
+    def provisionClient(self):
+        w = self.w
+        return watchclient.provisionClient(db=self.cHby.db, bindings=[
+            dict(controller=self.C.pre, watcher=w.W, watched=w.S, port=w.port, grant_said=w.grantSaid())])
+
+    def serve(self, **tags):
+        """Each tag in B1-B4 serves a real witness history of S (a list of
+        messages after S's inception; None: a witness that does not know S),
+        scripted bytes (bytes) or a ScriptedPeer script (callable). A tag
+        left out has no listener at all."""
+        for p in self.peers:
+            p.close()
+        self.peers = []
+        w = self.w
+        for tag, msgs in tags.items():
+            if isinstance(msgs, bytes) or callable(msgs):
+                script = msgs if callable(msgs) else (lambda head, data=msgs: [response(data)])
+                self.peers.append(ScriptedPeer(w.ports[tag], script))
+                continue
+            h = History(w, f"{tag}-{len(self.made)}", *(() if msgs is None else (w.sicp, *msgs)))
+            self.made.append(h)
+            self.peers.append(RealPeer(w.ports[tag], h))
+
+    def start(self):
+        self.graphs = []
+        world = self.w
+        gd = watching.setupWatcher(hby=world.hby, hab=world.hab, httpHost="127.0.0.1", httpPort=world.port,
+                                   owner=self.owned.append, diagnostic=self.codes.append, rotation=self.rotation)
+        svc = gd[1].service
+        real = svc.handle
+
+        def record(real=real, **kw):
+            self.seen.append((world.W, kw))
+            return real(**kw)
+        svc.handle = record
+        self.graphs.append(svc)
+        net = self
+
+        class PeerDoer(doing.Doer):
+            def recur(self, tyme):
+                for p in net.peers:
+                    p.tick()
+                return False
+        self.doist = doing.Doist(tock=0.03125, real=True, limit=60.0,
+                                 doers=[PeerDoer(tock=0.0), habbing.HaberyDoer(habery=world.hby), *gd])
+        self.doist.enter()
+
+    def restart(self):
+        """W stops (its graph and connections closed) and starts again on the same root."""
+        self.stop()
+        self.start()
+
+    @property
+    def eng(self):
+        return self.graphs[0].evidence
+
+    def settled(self, status, limit=30.0):
+        self.until(lambda: self.eng.status(self.O) == status, limit=limit)
+
+    def tip(self):
+        return kel(self.w, "S")
+
+    def close(self):
+        super().close()
+        for h in self.made:
+            h.close()
+
+
+@pytest.fixture
+def rnet(tmp_path):
+    made = []
+
+    def make(**kw):
+        n = RotNet(tmp_path / f"r{len(made)}", **kw)
+        made.append(n)
+        return n
+    yield make
+    for n in made:
+        n.close()
+
+
+class _Live:
+    """The service-side seams of tests.app.test_watch_service.Served over a
+    live graph: W's world and service, stamped with the real clock."""
+    put = tws.Served.put
+    cut = tws.Served.cut
+
+    def __init__(self, n):
+        self.world, self.svc = n.w, n.graphs[0]
+
+    def stamp(self, offset=0.0):
+        return helping.nowIso8601()
+
+
+def _rows(n, prefix):
+    return {k for k in n.w.rows() if k.startswith(prefix)}
+
+
+def _live(n):
+    """C's real requestState to W; returns (result, the POSTed query bytes)."""
+    sent = len(n.seen)
+    res, = n.ask(n.w)
+    posts = [kw for w, kw in n.seen[sent:] if kw["method"] == "POST"]
+    qry = None
+    if posts:
+        attachment = dict((k.lower(), v) for k, v in posts[-1]["headers"])["cesr-attachment"].encode()
+        qry = posts[-1]["body"] + attachment
+    return res, qry
+
+
+def _ixn(w, prior, sn, key, wits=(("B1", 0), ("B2", 1)), data=None):
+    return w.ixn("S", sn=sn, prior=prior, key=key, receipts=wits, data=data)
+
+
+# --- V0, V1 and V11 (valid new KSN through the direct client, stale local view) -----------------
+
+@pytest.mark.parametrize("baseline", [0, 1])
+def test_j_v0_a_rotation_is_followed_live_and_c_verifies_the_new_key_state(rnet, fetched, baseline):
+    n = rnet(baseline=baseline)
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = cutB1addB3(w, x1.said)
+    x3, m3 = _ixn(w, r2.said, 3, 1, wits=(("B2", 0), ("B3", 1)))
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2, m3], B3=[m1, m2, m3], B4=None)        # B1 ends at its cut, B4 never knew S
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 3)
+    assert fetched[w.S][:4] == [w.B1, w.B2, w.B3, w.B4]                    # each pin once, in binding order
+    assert n.tip() == (3, x3.said)
+    before = _cState(n)
+    res, qry = _live(n)
+    assert res.status == "observed", (res.status, n.codes)
+    serder, a = verifyKsn(_RigLike(n.w), res.frame, qry)
+    assert a == w.hby.db.kevers[w.S].state()._asdict()
+    assert (a["s"], a["d"], a["b"], a["ee"]["s"], a["ee"]["d"]) == ("3", x3.said, [w.B2, w.B3], "2", r2.said)
+    assert a["k"] == [KEYS[1].verfer.qb64] and a["n"] == [r2.ked["n"][0]]
+    out = n.adjudicate([res])
+    assert out["kind"] == "keyStateUpdate" and out["responding"] == (w.W,)
+    assert _cState(n) == before                                            # C's own KEL never replaced
+    assert not _rows(n, b"hold:") and not _rows(n, b"conflict:")
+    n.restart()                                                            # reopen: freshness needs a new round
+    assert n.fresh() is None
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 3)
+    assert n.adjudicate([_live(n)[0]])["kind"] == "keyStateUpdate"
+
+
+def test_j_v1_two_rotations_keep_each_events_own_receipt_order_live(rnet):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), toad=1,
+                   receipts=(("B1", 0), ("B2", 1)))
+    r3, m3 = w.rot(sn=3, prior=r2.said, key=2, nxt=3, wits=("B1", "B2"), cuts=("B2",), adds=("B4", "B3"),
+                   receipts=(("B1", 0), ("B3", 2)))
+    n.provisionClient()
+    n.serve(B1=[m1, m2, m3], B2=[m1, m2], B3=[m1, m2, m3], B4=[m1, m2, m3])
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 3)
+    res, qry = _live(n)
+    _, a = verifyKsn(_RigLike(n.w), res.frame, qry)
+    assert a["b"] == [w.B1, w.B4, w.B3] and a["bt"] == "2" and a["ee"]["s"] == "3"
+    assert n.adjudicate([res])["kind"] == "keyStateUpdate"
+
+
+def _chain3(n):
+    """X1 X2 X3 accepted live from B1 and B2, C enrolled and answered once."""
+    w = n.w
+    x1, m1 = n.x1
+    x2, m2 = _ixn(w, x1.said, 2, 0)
+    x3, m3 = _ixn(w, x2.said, 3, 0)
+    n.provisionClient()
+    n.serve(B1=[m1, m2, m3], B2=[m1, m2, m3], B3=None, B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 3)
+    assert _live(n)[0].status == "observed"
+    return (x1, m1), (x2, m2), (x3, m3)
+
+
+def _unavailable(n):
+    """C's real round about S: 503 (unavailable), no signed frame, and a
+    missing adjudication that changes nothing in C's store."""
+    before = _cState(n)
+    res, qry = _live(n)
+    assert qry is not None and res.status == "unavailable" and res.frame == b"", (res.status, n.codes)
+    out = n.adjudicate([res])
+    assert out["kind"] == "missing" and out["missing"] == (n.w.W,)
+    assert _cState(n) == before
+    return res
+
+
+# --- V2-V4: invalid frames, unsupported transitions and incomplete acquisition ------------------
+
+@pytest.mark.parametrize("fault", ["an invalid extra receipt", "a duplicate receipt index", "no ondex"])
+def test_j_v2_an_invalid_rotation_frame_is_unavailable_live_and_promotes_nothing(rnet, fault):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    bad = _badR2(w, x1, fault)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=b"".join((w.sicp, m1, bad)), B3=b"".join((w.sicp, m1, bad)), B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.eng.cause(w.S) is not None)
+    assert n.eng.cause(w.S).startswith("source:") and n.tip()[0] == 0
+    assert not _rows(n, b"hold:") and not _rows(n, b"conflict:") and not _rows(n, b"event:")
+    _unavailable(n)
+
+
+def test_j_v3_an_unpinned_addition_pauses_live_with_no_request_to_it(rnet, fetched):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), cuts=("B1",), adds=("X",),
+                   receipts=(("B2", 0), ("X", 1)))
+    n.provisionClient()
+    n.serve(B1=[m1, m2], B2=[m1, m2], B3=[m1, m2], B4=[m1, m2])
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.settled("paused")
+    assert n.eng.cause(w.S) == "paused:unpinned witness"
+    assert w.X not in fetched[w.S] and set(fetched[w.S]) <= {w.B1, w.B2, w.B3, w.B4}
+    _unavailable(n)
+    assert not _rows(n, b"hold:") and not _rows(n, b"conflict:")
+
+
+@pytest.mark.parametrize("v2", [True, False], ids=["v2", "v1"])
+def test_j_v11_a_group_rotation_gives_no_answer_live_as_under_v1(rnet, v2):
+    """A rotation to two current keys at threshold two (a group-shaped
+    subject), accepted by both real witnesses, is a frame W does not take:
+    with or without the conversion, the round fails at the source on the
+    controller signature count. S stays unavailable to C and nothing is
+    promoted, held or latched."""
+    n = rnet(v2=v2)
+    w = n.w
+    x1, m1 = n.x1
+    serder = eventing.rotate(pre=w.S, keys=[KEYS[1].verfer.qb64, KEYS[2].verfer.qb64], dig=x1.said, sn=2,
+                             isith="2", ndigs=[H(3)], nsith="1", toad=2, wits=[w.B1, w.B2], kind=Kinds.json)
+    sigers = [KEYS[1].sign(serder.raw, index=0), KEYS[2].sign(serder.raw, index=1, only=True)]
+    wigers = [w.rhab(t).sign(ser=serder.raw, indexed=True, indices=[i])[0] for t, i in (("B1", 0), ("B2", 1))]
+    m2 = bytes(eventing.messagize(serder, sigers=sigers, wigers=wigers))
+    n.provisionClient()
+    n.serve(B1=[m1, m2], B2=[m1, m2], B3=None, B4=None)
+    assert all(h.hby.db.kevers[w.S].sn == 2 for h in n.made if w.S in h.hby.db.kevers)   # real KERI accepts it
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.eng.cause(w.S) is not None)
+    assert (n.eng.status(w.S), n.eng.cause(w.S)) == ("failed", "source:attachment count")
+    assert n.tip()[0] == 0 and not _rows(n, b"hold:") and not _rows(n, b"conflict:")
+    assert watchserving.readWatcherPolicy(w.hby.db, rotation=True).v == (2 if v2 else 1)
+    _unavailable(n)
+
+
+def test_j_v4_an_unreachable_added_witness_gives_no_positive_answer_live(rnet):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = cutB1addB3(w, x1.said)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2], B4=None)                                 # D (B3) has no listener
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.eng.cause(w.S) is not None)
+    assert n.eng.cause(w.S).startswith("fetch:") and n.tip()[0] == 0
+    _unavailable(n)
+
+
+def test_j_v4_a_fifth_pin_j_on_6105_is_refused_before_any_service_or_request(rnet):
+    """#6290: a fifth distinct disposable nontransferable J on 6105 beside the
+    four pins of S is refused by the offline conversion before activation."""
+    n = rnet(v2=False)
+    w = n.w
+    j = Signer(raw=bytes(range(32)), transferable=False).verfer.qb64
+    prior = watchserving.readWatcherPolicy(w.hby.db)
+    before = w.rows()
+    pins = [dict(aid=w.B3, port=w.ports["B3"]), dict(aid=w.B4, port=w.ports["B4"]), dict(aid=j, port=6105)]
+    with pytest.raises(watchserving.WatcherPolicyError, match="too many pins"):
+        watchrotation.prepareRotation(db=w.hby.db, priorBinding=prior, budget=10000,
+                                      subjects={s.oid: (pins if s.oid == w.S else []) for s in prior.subjects})
+    assert w.rows() == before and watchserving.readWatcherPolicy(w.hby.db).v == 1
+    assert watchserving.readWatcherPolicy(w.hby.db, rotation=True).v == 1
+    assert n.peers == [] and n.seen == [] and not _wc()._rounds             # no client, peer or request
+
+
+# --- V5-V9: competing histories, held (503) or latched (409), across restart, cut and re-add ----
+
+def _swap(n, **tags):
+    """W stops, the peers change, and W starts again (a new round at once)."""
+    n.stop()
+    n.serve(**tags)
+    n.start()
+
+
+@pytest.fixture
+def renew(monkeypatch):
+    """A running W renews a fresh subject after 0.25 s instead of 60 s."""
+    monkeypatch.setattr(watchevidence, "Renew", 0.25)
+
+
+def _next(n, **tags):
+    """The peers change under a running W that holds a fresh observation of S;
+    the next scheduled round meets them."""
+    assert n.fresh() is not None
+    n.serve(**tags)
+
+
+def _durable(n, status, *, cut=True):
+    """The record survives a restart and a cut followed by C's re-add."""
+    n.restart()
+    assert n.eng.status(n.O) == status                                  # loaded from the store, before any round
+    if cut:
+        assert n.set(n.w, enabled=False).status == "confirmed"
+        assert n.set(n.w).status == "confirmed"
+        n.restart()
+        assert n.eng.status(n.O) == status
+
+
+@pytest.mark.parametrize("vector", ["V5", "V6"])
+def test_j_v5_v6_a_recovery_is_held_live_and_the_live_tip_never_switches(rnet, fetched, renew, vector):
+    n = rnet()
+    w = n.w
+    (x1, m1), (x2, m2), (x3, m3) = _chain3(n)
+    if vector == "V5":                                                  # unchanged [B1, B2] at threshold two
+        r2, mr = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), receipts=(("B1", 0), ("B2", 1)))
+        peers = dict(B1=[m1, m2, m3], B2=b"".join((w.sicp, m1, mr)), B3=None, B4=None)
+    else:                                                               # R2: cut B1, add B3
+        r2, mr = cutB1addB3(w, x1.said)
+        peers = dict(B1=[m1, m2, m3], B2=[m1, mr], B3=[m1, mr], B4=None)
+    _next(n, **peers)
+    n.settled("held")
+    assert n.fresh() is None                                            # the earlier observation is gone
+    hold = n.eng.hold(w.S)
+    assert (hold.sn, hold.reason) == (2, "recovery") and {hold.left, hold.right} == {x2.said, r2.said}
+    assert n.tip() == (3, x3.said) and n.eng.conflict(w.S) is None
+    assert any(c.startswith("watcher.evidence.recovery.") for c in n.codes)
+    _unavailable(n)
+    seen = len(fetched[w.S])
+    _durable(n, "held")
+    assert n.tip() == (3, x3.said) and len(fetched[w.S]) == seen        # a held subject is never fetched again
+    _unavailable(n)
+
+
+@pytest.mark.parametrize("order", ["R2 first", "R'2 first"])
+def test_j_v8_two_complete_rotations_latch_a_conflict_live_that_c_reads_as_409(rnet, order):
+    n = rnet()
+    w = n.w
+    (x1, m1), (r2, m2), (rr2, mm2) = _a1(w)
+    left, right = ((m2, mm2) if order == "R2 first" else (mm2, m2))
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, left], B3=[m1, right], B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.settled("conflict")
+    c = n.eng.conflict(w.S)
+    assert c.sn == 2 and {c.left, c.right} == {r2.said, rr2.said} and n.eng.hold(w.S) is None
+    assert n.tip()[0] <= 1 and _rows(n, b"conflict:") and not _rows(n, b"hold:")
+    before = _cState(n)
+    res, _ = _live(n)
+    assert res.status == "conflict" and res.frame == b""
+    assert n.adjudicate([res])["kind"] == "missing" and _cState(n) == before
+    _durable(n, "conflict")
+    assert _live(n)[0].status == "conflict"
+
+
+def test_j_v8_a_partial_rotation_pair_is_held_incomplete_live(rnet):
+    n = rnet()
+    w = n.w
+    (x1, m1), (r2, m2), (rr2, mm2) = _a1(w, partial=True)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2], B3=b"".join((w.sicp, m1, mm2)), B4=None)   # R'2 lacks B3's receipt
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.settled("held")
+    assert n.eng.hold(w.S).reason == "incomplete" and n.eng.conflict(w.S) is None
+    _unavailable(n)
+    _durable(n, "held", cut=False)
+    _unavailable(n)
+
+
+def test_j_v7_a_stale_rotation_below_an_accepted_rotation_is_held_live(rnet, renew):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    x2, m2 = _ixn(w, x1.said, 2, 0)
+    r3, m3 = cutB1addB3(w, x2.said, sn=3)
+    n.provisionClient()
+    n.serve(B1=[m1, m2], B2=[m1, m2, m3], B3=[m1, m2, m3], B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 3)
+    stale, ms = cutB1addB3(w, x1.said)                                  # a competing rotation at 2 after X1
+    _next(n, B1=[m1, m2], B2=b"".join((w.sicp, m1, ms)), B3=[m1, m2, m3], B4=None)
+    n.settled("held")
+    assert n.fresh() is None and n.eng.hold(w.S).reason == "precedence" and n.eng.conflict(w.S) is None
+    assert n.tip() == (3, r3.said)
+    _unavailable(n)
+
+
+@pytest.mark.parametrize("pair", ["X2 then R2", "R2 then X2", "two interactions", "identical"])
+def test_j_v9_competing_interactions_are_held_live_and_a_duplicate_is_idempotent(rnet, pair):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    x2, mx = _ixn(w, x1.said, 2, 0)
+    if pair == "two interactions":
+        other, mo = _ixn(w, x1.said, 2, 0, data=[dict(branch="other")])
+    elif pair == "identical":
+        other, mo = x2, mx
+    else:
+        other, mo = cutB1addB3(w, x1.said)
+    first, second = (mx, mo) if pair != "R2 then X2" else (mo, mx)
+    n.provisionClient()
+    n.serve(B1=b"".join((w.sicp, m1, first)), B2=b"".join((w.sicp, m1, second)),
+            B3=b"".join((w.sicp, m1, mo)) if pair in ("X2 then R2", "R2 then X2") else None, B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    if pair == "identical":
+        n.until(lambda: n.fresh() is not None and n.fresh().sn == 2)
+        assert _live(n)[0].status == "observed" and not _rows(n, b"hold:")
+        return
+    n.settled("held")
+    assert n.eng.hold(w.S).reason == "precedence" and n.eng.conflict(w.S) is None
+    assert n.tip()[0] <= 1 and not _rows(n, b"conflict:")
+    _unavailable(n)
+    _durable(n, "held", cut=False)
+
+
+# --- V10: a change of G during acquisition; v1 and v2 reopened independently -------------------
+
+def test_j_v10_a_cut_during_a_slow_round_publishes_nothing_and_a_re_add_needs_a_new_round(rnet):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = cutB1addB3(w, x1.said)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2], B3=lambda head: [("wait", 10 ** 6)], B4=None)   # B3 never answers
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.eng.status(w.S) == "fetching")
+    assert n.set(n.w, enabled=False).status == "confirmed"              # G changes mid-acquisition
+    sent = len(n.seen)
+    res, _ = _live(n)
+    assert res.status == "denied" and not [kw for _, kw in n.seen[sent:] if kw["method"] == "POST"]
+    for _ in range(40):
+        n.doist.recur()
+    assert n.fresh() is None and n.tip()[0] == 0
+    assert not _rows(n, b"hold:") and not _rows(n, b"conflict:") and not _rows(n, b"event:")
+    _swap(n, B1=[m1], B2=[m1, m2], B3=[m1, m2], B4=None)
+    assert n.fresh() is None
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 2)
+    assert _live(n)[0].status == "observed"
+
+
+def test_j_v10_a_v1_root_opted_in_keeps_the_w1_pause_and_is_never_migrated(rnet):
+    n = rnet(v2=False)
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = cutB1addB3(w, x1.said)
+    raw = watchserving.readWatcherPolicy(w.hby.db)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2], B3=[m1, m2], B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.settled("paused")
+    assert n.eng.cause(w.S) == "paused:rot" and n.tip()[0] == 0          # the round that met R2 promotes nothing
+    _unavailable(n)
+    n.restart()
+    assert watchserving.readWatcherPolicy(w.hby.db) == raw and raw.v == 1
+    assert not _rows(n, b"hold:") and not _rows(n, b"conflict:")
+
+
+def test_j_v10_a_v2_root_without_the_opt_in_is_refused_before_any_request(rnet):
+    n = rnet(rotation=False)
+    w = n.w
+    n.provisionClient()
+    n.serve(B1=[n.x1[1]], B2=[n.x1[1]], B3=None, B4=None)
+    with pytest.raises(watchserving.WatcherPolicyError):
+        n.start()
+    assert watchserving.readWatcherPolicy(w.hby.db, rotation=True).v == 2       # no downgrade, no migration
+    for p in n.peers:
+        p.tick()
+    assert n.seen == [] and n.owned == []
+
+
+# --- V11: the existing client and custody protections remain ----------------------------------
+
+def test_j_v11_an_unauthorized_query_is_403_live(rnet):
+    n = rnet()
+    w = n.w
+    n.provisionClient()
+    n.serve(B1=[n.x1[1]], B2=[n.x1[1]], B3=None, B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None)
+    live = _Live(n)
+    floors = _rows(n, b"query:")
+    _is(post(live, ksnQuery(live, tag="X", oid=w.S, stamp=helping.nowIso8601())), 403)
+    assert _rows(n, b"query:") == floors
+
+
+def test_j_v11_a_rolled_back_client_clock_gets_no_observation_and_moves_no_floor(rnet, monkeypatch):
+    n = rnet()
+    w = n.w
+    n.provisionClient()
+    n.serve(B1=[n.x1[1]], B2=[n.x1[1]], B3=None, B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None)
+    assert _live(n)[0].status == "observed"
+    row = _wc()._row(n.cHby.db, n.C.pre, w.W, w.S)
+    assert row["dt"] is not None
+    monkeypatch.setattr(_wc(), "_clock", lambda: 1_000_000)               # 1970: below C's stored clock floor
+    res, qry = _live(n)
+    assert qry is not None and res.status == "unavailable" and res.frame == b""   # W's signed reply is refused
+    assert _wc()._row(n.cHby.db, n.C.pre, w.W, w.S) == row                         # and C's floor never moves
+
+
+def test_j_v11_a_controller_cut_while_a_reply_is_pending_turns_it_into_503(rnet):
+    n = rnet()
+    w = n.w
+    x1, m1 = n.x1
+    r2, m2 = cutB1addB3(w, x1.said)
+    n.provisionClient()
+    n.serve(B1=[m1], B2=[m1, m2], B3=[m1, m2], B4=None)
+    n.start()
+    assert n.set(n.w).status == "confirmed"
+    n.until(lambda: n.fresh() is not None and n.fresh().sn == 2)
+    svc = n.graphs[0]
+    inner = svc.handle
+    cuts = []
+
+    def handle(**kw):
+        reply = inner(**kw)
+        if kw["method"] == "POST" and not cuts:                       # accepted, its signed reply still pending
+            cuts.append(_Live(n).cut(oid=w.S)[0])
+        return reply
+    svc.handle = handle
+    _unavailable(n)
+    _is(cuts[0], 204)
+    assert json.loads(w.rows()[w.watchKey(w.S)])["enabled"] is False

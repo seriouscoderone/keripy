@@ -53,7 +53,7 @@ from hio.core import http as hiohttp
 from jsonschema import Draft202012Validator
 from referencing import Registry
 
-from keri.app import habbing, indirecting, watchclient, watching, watchserving
+from keri.app import habbing, indirecting, watchclient, watching, watchrotation, watchserving
 from keri.app.configing import Configer
 from keri.app.keeping import Keeper
 from keri.cli.services.node_planning import NodeAddress, plan as make_plan
@@ -1168,6 +1168,102 @@ def test_f9_a_second_run_on_a_live_root_is_refused_and_no_fourth_claim_appears(w
         assert claim_files(w) == expected_claims(w)
     finally:
         node.stop()
+
+
+# ---------------------------------------------------------------------------
+# P8-W joined gate: subject rotation over the real kli chain. kli has no
+# rotation opt-in (tests/cli/test_node_watcher_rotation.py proves its options,
+# outputs and messages are the parent's), so through kli a version 1 root keeps
+# the W1 pause on a rotation and a root converted offline to version 2 is
+# refused before any claim, write or request. The live V0-V11 engine vectors
+# under the library opt-in are tests/app/test_watch_round.py::test_j_*.
+# ---------------------------------------------------------------------------
+
+def _witnessed_rotation(w):
+    """O's rotation at sn 1 after D0 (same witnesses, threshold two), signed
+    by O's committed next key and receipted by B1 and B2. O's own Hab rotates
+    in the remotes' store only; W and C never see that store."""
+    o = w.hab["O"]
+    dom = _dom(bytes(o.rotate()))
+    serder = dom.serder
+    wigers = [w.hab[b].sign(ser=serder.raw, indexed=True, indices=[o.kever.wits.index(w.hab[b].pre)])[0]
+              for b in ("B1", "B2")]
+    return serder, bytes(eventing.messagize(serder, sigers=dom.sigers, wigers=wigers))
+
+
+def _binding_row(w):
+    db = read_w(w)
+    try:
+        with db.env.begin() as txn:
+            return bytes(txn.get(watchserving.BindingKey, db=db.env.open_db(watchserving.PolicyDb, txn=txn,
+                                                                             create=False)))
+    finally:
+        db.close()
+
+
+def test_j_live_a_version_1_root_under_kli_pauses_on_a_rotation_and_stays_version_1(sandbox):
+    w = make_world(sandbox, served=("D0",), c_at="D0")
+    try:
+        r1, msg = _witnessed_rotation(w)
+        assert r1.ilk == "rot" and r1.sn == 1
+        for h in w.histories:
+            _ingest(h.hby.db, msg)
+            assert h.hby.db.kevers[w.O].sn == 1                     # both real witnesses hold R1
+        binding = _binding_row(w)
+        assert json.loads(binding)["v"] == 1
+        before = [bytes(m) for m in w.chby.db.clonePreIter(pre=w.O)]
+        node = Node(w)
+        try:
+            assert w.set(True)[0].status == "confirmed"
+            assert w.set(True, watched=w.O2)[0].status == "confirmed"
+            observed, post = w.observed(watched=w.O2)              # O2 keeps being served
+            verify_exchange_for(w, observed, w.O2)
+            assert watchclient.consume(observed)
+            result, request = w.ask()
+            assert request is not None and result.status == "unavailable" and result.frame == b""
+            assert w.adjudicate([result])["kind"] == "missing"
+        finally:
+            node.stop()
+        assert [bytes(m) for m in w.chby.db.clonePreIter(pre=w.O)] == before    # C's KEL unchanged
+        rows, receipts, sns = w_rows(w)
+        assert sns[w.O] == 0 and all(v == [] for v in receipts.values())
+        assert not [k for k in rows if k.startswith((b"hold:", b"conflict:", b"pending:"))]
+        assert _binding_row(w) == binding                         # never migrated by a run
+    finally:
+        w.close()
+
+
+def test_j_live_kli_refuses_a_root_converted_offline_to_version_2_before_any_request(world):
+    w = world
+    b3 = w.rhby.makeHab(name="b3", transferable=False)
+    port = _free_port()
+    db = Baser(name=NAME, base=BASE, headDirPath=w.head, temp=False, reopen=False)
+    db.reopen(exact="existing")
+    try:
+        _ingest(db, b3.msgOwnInception(framed=True))
+        _ingest(db, b3.makeLocScheme(url=f"http://127.0.0.1:{port}/"))
+        prior = watchserving.readWatcherPolicy(db)
+        watchrotation.prepareRotation(db=db, priorBinding=prior, budget=10000,
+                                      subjects={s.oid: ([dict(aid=b3.pre, port=port)] if s.oid == w.O else [])
+                                                for s in prior.subjects})
+    finally:
+        db.close()
+    binding = _binding_row(w)
+    assert json.loads(binding)["v"] == 2
+    _refused(w, run_argv(w, *by_profile(w), duration="1"), "INVALID_STATE")
+    _refused(w, run_argv(w, *explicit(w), duration="1"), "INVALID_STATE")
+    status, rest, err = kli(w, "node", "start", "--role", "watcher", *by_profile(w), "--expected-aid", w.W,
+                            "--yes", "--output", "json", passcode=PASSCODE)
+    clean(err)
+    assert status != 0 and rest and rest[-1]["ok"] is False and rest[-1]["error"]["code"] == "INVALID_STATE"
+    run = os.path.join(w.head, "run")
+    assert set(os.listdir(run)) <= {"node.lock", "node.log"}      # as for any start (test_f9 above)
+    if os.path.exists(os.path.join(run, "node.log")):
+        with open(os.path.join(run, "node.log"), "rb") as f:
+            assert PASSCODE.encode() not in f.read()
+    assert bindable(w.http)
+    assert all(h.requests == 0 for h in w.histories)
+    assert _binding_row(w) == binding                             # no downgrade, no migration
 
 
 # ---------------------------------------------------------------------------
