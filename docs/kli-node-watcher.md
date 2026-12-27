@@ -69,16 +69,21 @@ Each subject names its identifier, the SAID of its inception, one loopback
 witness OOBI and up to 4 witnesses, each with its identifier and loopback
 port.
 
-The first scope is narrow: a version 2 transferable subject with one key,
-threshold one, a fixed witness list and a positive witness threshold. W
-observes its inception and the interaction events that follow; a rotation
-or any other event pauses that subject without skipping past it.
+This binding is version 1 (`v` is 1), and its scope is narrow: a KERI 2.0
+transferable subject with one key, threshold one, a fixed witness list and
+a positive witness threshold. W observes its inception and the interaction
+events that follow; a rotation or any other event pauses that subject
+without skipping past it, and queries about it then answer 503. A version 1
+binding keeps exactly this behaviour. Following rotations needs the offline
+conversion to version 2 described in
+[Subject rotation](#subject-rotation-binding-version-2).
 
 A database carrying `w1.`, even an empty or corrupt one, can never run as a
 witness or a mailbox, and a database carrying the mailbox reservation
 `m1policy.` can never run as a watcher. `provisionWatcher` refuses a root
 that already carries either reservation, so there is no in-place revision:
-to change the subjects, provision a new root.
+to change the subjects, provision a new root. The one in-place change is the
+offline conversion to version 2, and it keeps the subject list.
 
 On C's side, `kli node client provision` (see
 [kli-node-custody.md](kli-node-custody.md)) or the library call
@@ -166,13 +171,17 @@ OOBI than the binding's, answers 403; malformed framing answers 400; an
 update or query no newer than the last accepted one answers 409, so the
 same signed bytes sent twice are refused even after a restart. A query
 about a subject C has cut answers 403. A query answers 503 while W has no
-current observation of the subject, and 409 once the subject is latched in
-conflict.
+current observation of the subject, including while the subject is paused,
+held or quarantined, and 409 only once the subject is latched in conflict.
 
 To get the state from the controller's side, use the library client:
 `watchclient.setWatch(hab=C, watcher=W, watched=O, enabled=True, ...)` sends
 the add, and `watchclient.requestState(...)` sends the query and checks the
-reply independently with `watchclient.verifyStateReply`. One round of such
+reply independently with `watchclient.verifyStateReply`. Its result status
+is `observed`; `unavailable` for a 503 or any other refusal but 403 and 409,
+a timeout, a broken exchange or a reply that fails verification; `conflict`
+for a 409; `denied` for a 403 or a tuple C has not authorized; or `missing`
+when C does not hold the subject's KEL. One round of such
 results, one per selected watcher, goes to
 `watching.Adjudicator(hby=..., hab=C).adjudicateRound(watched=O, observations=..., toad=...)`,
 which returns one of `keyStateConsistent`, `keyStateUpdate`,
@@ -188,12 +197,97 @@ declared witness returns the same valid chain and each event carries the
 witness threshold of distinct verified witness signatures. W then answers
 queries from that state for as long as the round is fresh.
 
-If W ever sees two different controller-signed events at the same sequence
-number, it records both and latches the subject in conflict for good:
+Under a version 1 binding, if W ever sees two different controller-signed
+events at the same sequence number, it records both and latches the subject
+in conflict for good:
 nothing is erased or chosen, collection for that subject stops, and every
 later query about it answers 409, across restarts, cuts and re-adds.
 Freshness is kept only in memory, so after a restart W answers 503 until a
 new round completes.
+
+## Subject rotation (binding version 2)
+
+A version 2 binding lets W follow a subject's forward rotations and the
+witness changes they make. It is an opt-in for a stopped node, and there is
+no kli command, flag, profile, schema or daemon mode for it:
+`kli node run --role watcher` and `kli node start --role watcher` keep every
+option and default above and still report the version 3 ready and stopped
+documents, which say nothing about the binding's version. W gains no
+controller authority: C stays the single pinned nontransferable controller,
+and W still never signs for a subject, receipts its events or contacts it.
+
+The conversion is the library operation
+`prepareRotation(*, db, priorBinding, subjects, budget)`. Only a separately
+approved offline caller that holds the exclusive watcher lease and the full
+custody fence may call it; kli has no such caller. The node never migrates
+a binding at startup: a version 1 root stays version 1, with the pause
+described above, until it is converted offline.
+
+The conversion requires the original version 1 binding, every subscription
+cut or never enabled, and no active client or pending work. It stages a
+version 2 binding with the same fields, a fresh epoch and unchanged
+identity, grant and subject list. Each subject keeps its inception
+witnesses in their original order and gains one required field, `extra`:
+zero or more `{aid, port}` pins, sorted by identifier. A subject has 1 to 4
+distinct pins in all, its inception witnesses included, each with its own
+`http://127.0.0.1:<port>/` taken from independently accepted offline
+evidence. The inception OOBI stays a label even after that witness leaves.
+
+Before activating, the conversion revalidates from zero the grant, every
+stored enrollment, the clock and query floors, and every inception,
+candidate, signature and receipt. Pending work, a quarantine, a conflict, a
+gap, unsupported history, an unknown row, missing evidence, a noncanonical
+encoding or a quota failure refuses it and leaves the old binding and all
+evidence intact. On success it replaces the binding in one transaction and
+revalidates it on reopen; old cuts, latches and floors are kept. C must
+then send a fresh signed add, and W must complete a full round, before W
+answers about the subject again. Pins cannot be edited online and a binding
+cannot be downgraded. An older reader refuses a version 2 binding.
+
+Under version 2, W follows:
+
+- interaction events, as before;
+- forward `rot` events that expose the key the prior establishment event
+  committed to, with one key, threshold one and one next commitment;
+- witness cuts and additions, only to witnesses already pinned for that
+  subject. W never follows a URL found in an event.
+
+A round then needs, for each stretch of constant witness membership, the
+same event bytes from every witness of that stretch, the same final tip
+from every final witness, and at least one pinned witness whose verified
+response covers both the rotation and the event before it. Anything short
+of that gives no positive answer. Delegated events, groups and multisig, an
+empty next key set and any other unsupported event still pause the
+subject.
+
+### Holds and conflicts
+
+When W sees competing histories for a version 2 subject, it stores the
+first competing pair with its verified evidence and records either
+`hold:<O>`, with a reason of `recovery`, `precedence` or `incomplete`, or
+`conflict:<O>`. Neither changes W's accepted history, and arrival order
+never decides between the candidates:
+
+| Competing candidates | Record |
+| --- | --- |
+| A rotation against an accepted interaction at a height recovery could reach (A0) | hold |
+| An interaction against a rotation, a concurrent rotation and interaction, or two different interactions (A2) | hold |
+| Two different rotations from the same predecessor, signed but not both independently accepted and fully witnessed (A1) | hold |
+| Two different rotations from the same predecessor, each independently accepted and fully witnessed (A1) | conflict |
+
+A recovery that changes witnesses is always held, and even a complete
+recovery proof never switches W's history. A stale rotation, an invalid
+candidate, missing receipts or an escrowed event alone never records a
+conflict. Conflicts latched under version 1 stay latched, and two
+interaction events alone never latch a conflict under version 2.
+
+A hold is a durable quarantine. W acquires nothing more for that subject,
+nothing clears the hold automatically, and a cut followed by a re-add does
+not clear it: it waits for separate offline adjudication. While a subject
+is held or quarantined, a query about it answers 503, as when W has no
+current observation, and C's `requestState` reports `unavailable`. Only
+`conflict:<O>` answers 409, which `requestState` reports as `conflict`.
+Other subjects keep being served.
 
 ## Limits
 
@@ -229,6 +323,8 @@ Nothing is evicted.
 - A transition into W's copy of a subject's KEL that did not finish leaves
   a pending marker; the subject is quarantined for offline review and never
   repaired automatically.
+- A held subject is never resolved, rolled back or switched to another
+  branch automatically; deciding a hold is an offline step outside kli.
 - The node trusts the operator and the local storage. It does not resist an
   owner restoring a backup of R. A state reply signs an observation without
   a request nonce over plain loopback HTTP: it provides no channel binding
