@@ -197,11 +197,26 @@ def test_b1_c1_live_registrar_and_observer_init_provision_and_revise_through_kli
     pin, recs = records(P)
     assert pin == bulk.pin1 and recs == {1: br.encodeRecord(bulk.published[0])}
     assert br.decodeRecord(recs[1]).stream == bulk.published[0].stream            # byte for byte
-    # read-only: verifying the publication twice leaves the registry bytes unchanged
+    # read-only: verifying the publication again returns the same records and leaves the registry
+    # unchanged. W-101 P7-R1:159 lets a read-only reader touch lock.mdb (LMDB locking stays on: the
+    # open records its reader slot), so only svc/lock.mdb's digest is exempt; the file set, every
+    # mode, data.mdb's digest and lock.mdb's own identity (device, inode, mode) must not change.
     reg = os.path.join(P, "keri", "acdc", "reg")
-    before = fingerprint(reg)
-    records(P)
-    assert fingerprint(reg) == before
+    lock = os.path.join(reg, "svc", "lock.mdb")
+
+    def identity(path):
+        st = os.lstat(path)
+        return st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode)
+
+    before, held = fingerprint(reg), identity(lock)
+    assert "svc/data.mdb" in before and "svc/lock.mdb" in before
+    assert records(P) == (pin, recs)
+    after = fingerprint(reg)
+    assert sorted(after) == sorted(before)                                          # the same files
+    assert {k: m for k, (m, _d) in after.items()} == {k: m for k, (m, _d) in before.items()}
+    assert {k: v for k, v in after.items() if k != "svc/lock.mdb"} == {
+        k: v for k, v in before.items() if k != "svc/lock.mdb"}                   # data.mdb byte for byte
+    assert identity(lock) == held
 
     # O provision: P as its one peer, one reader; an exact empty mirror until sync
     res = bulk_kli(box, PROVISION, O1, tc.bulk_doc("provision", "observer", oaid, bulk, peers=[pentry],
