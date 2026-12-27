@@ -14,7 +14,7 @@ from keri.app import watchrotation as wr
 from keri.core import Parser
 from keri.kering import Version
 
-from tests.app.test_watch_precedence import (A, B, D, F, H, I0, KEYS, O, BUILDERS, WITS)
+from tests.app.test_watch_precedence import (A, B, D, F, H, I0, KEYS, O, BUILDERS)
 
 PINS = frozenset((A, B, D, F))
 

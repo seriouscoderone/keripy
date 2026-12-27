@@ -338,6 +338,7 @@ class _Round:
         self.snaps = {}              # v2: said -> Snapshot verified this round
         self.pair = None             # v2: (sn, left, right) of the first divergence
         self.replays = None          # v2: scratch Replayers deciding a rotation pair
+        self.dual = None             # v2: the mandatory tip and prefix runs of an A0 recovery
 
     def close(self):
         if self.fetch is not None:
@@ -1218,8 +1219,10 @@ class EvidenceEngine:
 
     def _diverge(self, rnd, sn, left, right):
         """Stops all acquisition for the round and classifies the pair. Two
-        rotations go to independent scratch replay; everything else, every
-        recovery included, is held at once."""
+        rotations go to independent scratch replay. An A0 recovery first runs
+        the mandatory tip and prefix replays, whose comparison is reported
+        but never decides anything: recovery is always held. Everything else
+        is held at once."""
         sub = rnd.sub
         sub.observation = None
         if rnd.fetch is not None:
@@ -1236,6 +1239,11 @@ class EvidenceEngine:
             return
         kind, reason = wr.classify(accepted=ilks[0], candidate=ilks[1], n=sn, est=kever.lastEst.s,
                                    tip=kever.sn, intervening=kever.lastEst.s >= sn, complete=False)
+        if reason == "recovery":
+            accepted = self._branch(rnd, kever.sn, kever.serder.said)
+            rnd.dual = wr.DualReplay(accepted, self._branch(rnd, sn, right)[-1], n=sn)
+            rnd.replays = [rnd.dual.tip, rnd.dual.prefix]
+            return
         self._persistPair(rnd, kind, reason)
 
     def _branch(self, rnd, sn, said):
@@ -1255,7 +1263,19 @@ class EvidenceEngine:
         return out[::-1]
 
     def _stepPair(self, rnd):
-        """One scratch replay event; with both done, latches the pair."""
+        """One scratch replay event; with every replay done, latches the pair."""
+        if rnd.dual is not None:
+            if not rnd.dual.done:
+                try:
+                    rnd.dual.step()
+                except wr.Invalid:
+                    pass
+                return
+            d = rnd.dual
+            split = (d.tipDerived != d.prefixDerived
+                     or (d.tip.error is None) != (d.prefix.error is None))
+            self._diagnose("watcher.evidence.recovery.split" if split else "watcher.evidence.recovery.same")
+            return self._persistPair(rnd, "hold", "recovery")
         for replay in rnd.replays or ():
             if not replay.done:
                 try:

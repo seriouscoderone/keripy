@@ -19,15 +19,19 @@ Outcomes other than a verified snapshot are typed: Invalid (proves nothing,
 reject the source), Incomplete (verified so far, not enough yet), Unsupported
 (outside the trial: pause) and Unresolved (two branches cannot be decided).
 """
+import json
+import secrets
 from collections import namedtuple
 from dataclasses import dataclass
 
+import lmdb
 from hio.help import decking
 
 from ..kering import Ilks, Kinds, Version
-from ..core import Kevery, Parser, SerderKERI, Tholder, Verfer
+from ..core import Kevery, Parser, SerderKERI, Siger, Tholder, Verfer
 from ..core.coring import Diger
 from ..db import basing
+from . import watchserving as ws
 
 FrameMax = 8192                  # bytes per event frame (W-100)
 ControllerSigsMax = 1
@@ -474,10 +478,6 @@ def prepareRotation(*, db, priorBinding, subjects, budget):
 
     Returns:
         binding (Binding): the stored v2 binding"""
-    import secrets
-    import lmdb
-    from . import watchserving as ws
-
     if type(budget) is not int or budget < 1:
         raise ws.WatcherPolicyError("invalid budget")
     if not isinstance(priorBinding, ws.Binding) or priorBinding.v != 1:
@@ -493,7 +493,7 @@ def prepareRotation(*, db, priorBinding, subjects, budget):
     if stored != priorRaw or ws.readWatcherPolicy(db) != priorBinding:
         raise ws.WatcherPolicyError("prior binding is not the stored binding")
 
-    doc = json_loads(priorRaw)
+    doc = json.loads(priorRaw)
     doc["v"] = 2
     doc["epoch"] = secrets.token_hex(16)
     for s in doc["subjects"]:
@@ -566,24 +566,16 @@ def prepareRotation(*, db, priorBinding, subjects, budget):
     return binding
 
 
-def json_loads(raw):
-    import json
-    return json.loads(raw)
-
-
 class _Shim:
     """The binding and limits WatchService's own row and update verifiers read."""
 
     def __init__(self, binding):
-        from . import watchserving as ws
         self.binding = binding
         self.BodyMax = ws.WatchService.BodyMax
         self.JsonDepth = ws.WatchService.JsonDepth
 
 
 def _rows(db):
-    import lmdb
-    from . import watchserving as ws
     try:
         with db.env.begin() as txn:
             wdb = db.env.open_db(ws.PolicyDb, txn=txn, create=False)
@@ -601,7 +593,6 @@ def history(db, subject, *, spend=None, rotations=False, escrows=True):
 
     Raises:
         WatcherPolicyError: the accepted history does not verify"""
-    from . import watchserving as ws
     oid = subject.oid
     kever = db.kevers.get(oid)
     if kever is None:
@@ -639,7 +630,6 @@ def history(db, subject, *, spend=None, rotations=False, escrows=True):
 def _retained(db, binding, snaps, key, value):
     """A retained W1 event row: canonical, for an accepted interaction, its
     signatures and receipts valid under that event's own snapshot."""
-    from . import watchserving as ws
     try:
         _, oid, sn, said = key.decode("ascii").split(":")
         sn = int(sn)
@@ -653,7 +643,6 @@ def _retained(db, binding, snaps, key, value):
     serder = db.evts.get(keys=(oid, said))
     if serder is None or ws._unb64(doc["raw"]) != bytes(serder.raw):
         raise ws.WatcherPolicyError("unaccepted evidence")
-    from ..core import Siger
     try:
         sigers = [Siger(qb64=t) for t in doc["sigers"]]
         wigers = [Siger(qb64=t) for t in doc["wigers"]]

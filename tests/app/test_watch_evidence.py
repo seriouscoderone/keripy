@@ -1695,7 +1695,6 @@ from keri.core.coring import MtrDex                                        # noq
 from keri.core.signing import Salter                                       # noqa: E402
 from keri.kering import Ilks                                               # noqa: E402
 from tests.app.test_watch_precedence import H, KEYS                        # noqa: E402
-from tests.app.test_watch_service import Served, _is                       # noqa: E402
 
 
 class RotWorld(EvWorld):
@@ -2047,6 +2046,8 @@ def test_w2_v6_a0_recovery_is_held_durably_and_live_history_never_switches(rrig,
     rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
     assert held(rrig) == watchevidence.Hold(2, x2.said, r2.said, "recovery")
     assert rrig.eng.cause(w.S) == "hold:recovery" and rrig.eng.conflict(w.S) is None
+    # the mandatory tip and prefix runs disagree on the witnesses (H-30); the hold does not depend on it
+    assert rrig.codes.count("watcher.evidence.recovery.split") == 1 and "watcher.evidence.hold" in rrig.codes
     assert kel(w, "S") == (3, x3.said) and fresh(rrig, "S") is None
     hold = rows(w, b"hold:")[f"hold:{w.S}".encode()]
     assert sorted(hold) == ["dt", "left", "reason", "right", "sn"]
@@ -2080,6 +2081,7 @@ def test_w2_v5_a0_with_unchanged_witnesses_is_held_too(rrig, chain3):
     again(rrig, "B1", m1, mr)
     rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
     assert held(rrig).reason == "recovery" and kel(w, "S") == (3, x3.said)
+    assert "watcher.evidence.recovery.same" in rrig.codes and "watcher.evidence.recovery.split" not in rrig.codes
 
 
 def test_w2_v7_a_stale_rotation_below_the_last_establishment_is_held_for_review(rrig, rhist):
@@ -2103,9 +2105,12 @@ def _a1(w, partial=False):
     return (x1, m1), (r2, m2), (rr2, mm2)
 
 
-def test_w2_v8_two_complete_rotations_latch_a_conflict_after_scratch_acceptance(rrig, rhist):
+@pytest.mark.parametrize("order", ["R2 first", "R'2 first"])
+def test_w2_v8_two_complete_rotations_latch_a_conflict_after_scratch_acceptance(rrig, rhist, order):
     w = rrig.world
     (x1, m1), (r2, m2), (rr2, mm2) = _a1(w)
+    if order == "R'2 first":
+        (r2, m2), (rr2, mm2) = (rr2, mm2), (r2, m2)
     _accepted(rrig, w, m1, sn=1)
     again(rrig, "B1", w.sicp, m1, m2, scripted=True)
     again(rrig, "B2", w.sicp, m1, mm2, scripted=True)
@@ -2374,3 +2379,20 @@ def test_w2_v2_a_rotation_below_its_own_receipt_threshold_never_advances(rrig, r
     rrig.enroll("S")
     rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
     assert rrig.eng.cause(w.S) == "threshold" and kel(w, "S")[0] == 0 and not rows(w, b"event:")
+
+
+@pytest.mark.parametrize("order", ["ixn first", "rot first"])
+def test_w2_v9_an_interaction_against_a_rotation_is_held_in_either_order(rrig, rhist, order):
+    w = rrig.world
+    x1, m1 = S1(w)
+    x2, mx = w.ixn("S", sn=2, prior=x1.said, key=0, receipts=(("B1", 0), ("B2", 1)))
+    r2, mr = cutB1addB3(w, x1.said)
+    first, second = ((x2, mx), (r2, mr)) if order == "ixn first" else ((r2, mr), (x2, mx))
+    rrig.scripted("B1", lambda head: body(w.sicp, m1, first[1]))
+    rrig.scripted("B2", lambda head: body(w.sicp, m1, second[1]))
+    rrig.real("B3", rhist())
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig) == watchevidence.Hold(2, first[0].said, second[0].said, "precedence")
+    assert rrig.eng.conflict(w.S) is None and kel(w, "S")[0] == 0
