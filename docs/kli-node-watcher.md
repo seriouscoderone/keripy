@@ -73,9 +73,14 @@ This binding is version 1 (`v` is 1), and its scope is narrow: a KERI 2.0
 transferable subject with one key, threshold one, a fixed witness list and
 a positive witness threshold. W observes its inception and the interaction
 events that follow; a rotation or any other event pauses that subject
-without skipping past it, and queries about it then answer 503. A version 1
-binding keeps exactly this behaviour. Following rotations needs the offline
-conversion to version 2 described in
+without skipping past it, and queries about it then answer 503. An event
+that carries more than one controller signature, such as a group rotation
+to two keys at threshold two, does not pause the subject: the source that
+returns it fails the whole round, and W keeps retrying after the
+failed-round wait (see [Limits](#limits)). Clients see the same thing
+either way: nothing past the last observed event is promoted, and queries
+answer 503. A version 1 binding keeps exactly this behaviour. Following
+rotations needs the offline conversion to version 2 described in
 [Subject rotation](#subject-rotation-binding-version-2).
 
 A database carrying `w1.`, even an empty or corrupt one, can never run as a
@@ -256,9 +261,13 @@ A round then needs, for each stretch of constant witness membership, the
 same event bytes from every witness of that stretch, the same final tip
 from every final witness, and at least one pinned witness whose verified
 response covers both the rotation and the event before it. Anything short
-of that gives no positive answer. Delegated events, groups and multisig, an
-empty next key set and any other unsupported event still pause the
-subject.
+of that gives no positive answer. Delegated events, an empty next key set
+and any other unsupported event still pause the subject. A group or
+multisig event does not pause it: it carries more than one controller
+signature or a key threshold other than one, so the source that returns
+it fails the whole round, and W keeps retrying after the failed-round
+wait. Either way nothing past the last observed event is promoted, and
+queries answer 503.
 
 ### Holds and conflicts
 
