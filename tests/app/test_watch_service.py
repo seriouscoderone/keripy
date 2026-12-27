@@ -1456,3 +1456,64 @@ def test_s_watchserving_imports_no_cli_tel_receipt_or_mailbox_engine():
 def test_s_the_mailbox_marker_name_matches_the_mailbox_library():
     from keri.app import mailboxing
     assert watchserving._M1PolicyDb == mailboxing.PolicyDb
+
+
+# --- P8-W v2: the explicit rotation opt-in (W-142) -----------------------------------------------
+
+def _stageV2(world, provision=True):
+    from keri.app import watchrotation
+    if provision:
+        world.provision()
+    prior = watchserving.readWatcherPolicy(world.hby.db)
+    return watchrotation.prepareRotation(db=world.hby.db, priorBinding=prior, budget=1000,
+                                         subjects={s.oid: [] for s in prior.subjects})
+
+
+def test_r_a_v2_store_needs_the_opt_in_and_a_v1_store_is_unchanged_by_it(world):
+    world.provision()
+    v1 = WatchService(hby=world.hby, hab=world.hab, diagnostic=lambda c: None, rotation=True)
+    assert v1.binding.v == 1 and v1.evidence.v2 is False and v1.rotation is True
+    v1.evidence.close()
+    _stageV2(world, provision=False)
+    with pytest.raises(WatcherPolicyError, match="unsupported binding version"):
+        WatchService(hby=world.hby, hab=world.hab, diagnostic=lambda c: None)
+    for bad in (1, "yes", None):
+        with pytest.raises(TypeError):
+            WatchService(hby=world.hby, hab=world.hab, diagnostic=lambda c: None, rotation=bad)
+    v2 = WatchService(hby=world.hby, hab=world.hab, diagnostic=lambda c: None, rotation=True)
+    assert v2.binding.v == 2 and v2.evidence.v2 is True
+    assert [s.extra for s in v2.binding.subjects] == [(), ()]
+    v2.evidence.close()
+
+
+def test_r_setup_watcher_threads_the_opt_in_and_defaults_it_off(world):
+    _stageV2(world)
+    kw = dict(hby=world.hby, hab=world.hab, httpHost="127.0.0.1", httpPort=world.port,
+              owner=lambda r: None, diagnostic=lambda c: None)
+    with pytest.raises(WatcherPolicyError, match="unsupported binding version"):
+        watching.setupWatcher(**kw)
+    owned = []
+    doers = watching.setupWatcher(**dict(kw, owner=owned.append, rotation=True))
+    evidence = [d for d in doers if isinstance(d, EvidenceDoer)][0]
+    assert evidence.service.rotation is True and evidence.service.evidence.v2 is True
+    for o in reversed(owned):
+        o.close()
+    evidence.service.evidence.close()
+
+
+def test_r_held_is_503_and_a_conflict_is_still_409(world, monkeypatch):
+    from tests.app.test_watch_round import ksnQuery, post
+    _stageV2(world)
+
+    class V2Served(Served):
+        def start(self):
+            self.svc = WatchService(hby=self.world.hby, hab=self.world.hab, diagnostic=self.codes.append,
+                                    clock=self.clock.now, monotonic=self.clock.monotonic, rotation=True)
+    served = V2Served(world, provision=False)
+    assert served.add()[0].status == 204
+    eng = served.svc.evidence
+    eng.subjects[world.O].status = "held"
+    _is(post(served, ksnQuery(served, oid=world.O, offset=1.0)), 503)
+    monkeypatch.setattr(type(eng), "conflict", lambda self, oid: object())
+    _is(post(served, ksnQuery(served, oid=world.O, offset=2.0)), 409)
+    eng.close()

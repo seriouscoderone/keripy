@@ -121,7 +121,7 @@ def _distinct(items, reason):
         raise Invalid(reason)
 
 
-def _controller(serder, sigers, keys, kt):
+def verifyControllers(serder, sigers, keys, kt):
     """Verifies every controller signature against keys; returns the sorted
     distinct indices. A duplicate or invalid signature is Invalid; too few
     is Incomplete."""
@@ -178,7 +178,7 @@ def snapshotOf(serder, sigers, wigers, *, pins=None):
         raise Unsupported("witnesses")
     if pins is not None and not set(wits) <= set(pins):
         raise Unsupported("unpinned witness")
-    _controller(serder, sigers, ked["k"], ked["kt"])
+    verifyControllers(serder, sigers, ked["k"], ked["kt"])
     wigers = _receipts(serder, wigers, wits)
     if len(wigers) < bt:
         raise Incomplete("receipts")
@@ -207,7 +207,7 @@ def verifyEvent(prior, serder, sigers, wigers, *, pins):
     if ked.get("p") != prior.said:
         raise Invalid("prior")
     if serder.ilk == Ilks.ixn:
-        _controller(serder, sigers, prior.keys, prior.kt)
+        verifyControllers(serder, sigers, prior.keys, prior.kt)
         snap = Snapshot(oid=prior.oid, sn=serder.sn, said=serder.said, ilk=Ilks.ixn, lastEst=prior.lastEst,
                         keys=prior.keys, kt=prior.kt, ndigs=prior.ndigs, nt=prior.nt, wits=prior.wits,
                         bt=prior.bt, cuts=prior.cuts, adds=prior.adds)
@@ -218,7 +218,7 @@ def verifyEvent(prior, serder, sigers, wigers, *, pins):
         raise Unsupported("exhausted next")
     _thresholds(ked)
     keys = tuple(ked["k"])
-    indices = _controller(serder, sigers, keys, ked["kt"])
+    indices = verifyControllers(serder, sigers, keys, ked["kt"])
     ondices = []
     for siger in sigers:
         if siger.ondex is None:
@@ -383,6 +383,12 @@ class Replayer:
         self._close()
         self.done = True
 
+    def close(self):
+        """Closes and removes the scratch store; the replay ends unaccepted."""
+        if not self.done:
+            self.done = True
+        self._close()
+
     def _close(self):
         if self.db is not None:
             db, self.db, self.kvy = self.db, None, None
@@ -512,7 +518,7 @@ def prepareRotation(*, db, priorBinding, subjects, budget):
     for s in binding.subjects:
         ws._checkSubject(db, binding, s)
     shim = _Shim(binding)
-    snaps = {s.oid: _history(db, s, spend) for s in binding.subjects}
+    snaps = {s.oid: history(db, s, spend=spend) for s in binding.subjects}
     usage = 0
     for key, value in items:
         spend()
@@ -586,22 +592,29 @@ def _rows(db):
         raise ws.WatcherPolicyError("reservation unreadable") from None
 
 
-def _history(db, subject, spend):
+def history(db, subject, *, spend=None, rotations=False, escrows=True):
     """The verified snapshots of one subject's accepted KEL from its pinned
-    inception: one event per sequence number, FEL in KEL order, inception and
-    interactions only (all a v1 watcher advances), no escrowed event."""
+    inception, by height: one event per sequence number, FEL in KEL order,
+    each event verified with transition under the subject's pins. Only the
+    inception and interactions (all a v1 watcher advances) unless rotations;
+    with escrows, any escrowed event of the subject refuses.
+
+    Raises:
+        WatcherPolicyError: the accepted history does not verify"""
     from . import watchserving as ws
     oid = subject.oid
     kever = db.kevers.get(oid)
     if kever is None:
         raise ws.WatcherPolicyError("subject not accepted")
-    for name in _Escrows:
-        if any(True for _ in getattr(db, name).getTopItemIter(keys=(oid,))):
-            raise ws.WatcherPolicyError("escrowed subject events")
+    if escrows:
+        for name in _Escrows:
+            if any(True for _ in getattr(db, name).getTopItemIter(keys=(oid,))):
+                raise ws.WatcherPolicyError("escrowed subject events")
     pins = {x.aid for x in subject.pins}
     snaps = []
     for sn in range(kever.sn + 1):
-        spend()
+        if spend is not None:
+            spend()
         digs = [d.decode() if isinstance(d, bytes) else d for d in db.kels.getIter(keys=oid, on=sn)]
         if len(digs) != 1 or db.fels.get(keys=oid, on=sn) != digs[0]:
             raise ws.WatcherPolicyError("unsupported history")
@@ -614,7 +627,7 @@ def _history(db, subject, spend):
                 if serder.said != subject.inception_said:
                     raise Invalid("inception")
                 snaps.append(snapshotOf(serder, sigers, wigers, pins=pins).snapshot)
-            elif serder.ilk != Ilks.ixn:
+            elif serder.ilk != Ilks.ixn and not (rotations and serder.ilk == Ilks.rot):
                 raise Unsupported(serder.ilk)
             else:
                 snaps.append(transition(snaps[-1], serder, sigers, wigers, pins=pins).snapshot)

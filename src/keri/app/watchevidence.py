@@ -38,6 +38,28 @@ or an inconsistency quarantines O for offline review. Freshness is in memory
 only: restart invalidates it.
 
 No receipt, TEL, mailbox, OOBI resolution, query cue or CLI path is used.
+
+P8-W (docs/decisions/work-packets/P8-W-watcher-rotation.md) adds subject
+rotation for a v2 binding only, which decodes only under the service's
+explicit rotation opt-in; a v1 binding keeps every W1 rule above exactly.
+Under v2 each subject's accepted history is a chain of verified
+watchrotation Snapshots. A round fetches every pin of O at most once: the
+stable union of its accepted witness sets, members of newly verified
+rotations, then any remaining enrolled pin. Each source is one contiguous
+verified segment. Adjudication requires every member of each maximal
+constant membership and threshold interval to cover it, every final member
+to end at the same tip, a bridge source across each rotation and the
+receipt threshold per event under that event's own witnesses. The first
+competing authenticated candidate stops the round: a rotation pair is
+replayed in private scratch stores and latches ``conflict:O`` only when
+both branches are independently accepted; every other ambiguity, recovery
+included, is held:
+
+    hold:O              {dt,left,right,reason,sn} durable quarantine, reason
+                        recovery, precedence or incomplete
+
+A held subject is never fetched again and answers 503; nothing switches
+live history.
 """
 import errno
 import socket
@@ -49,6 +71,7 @@ from hio.help import decking
 
 from ..kering import Ilks, Kinds, Version
 from ..core import Kevery, Parser, SerderKERI, Siger, Tholder, Verfer
+from . import watchrotation as wr
 from . import watchserving as ws
 
 # Limits (P7-W1 Limits table), inclusive.
@@ -70,6 +93,8 @@ GlobalDataMax = 4 * 1024 * 1024
 
 Observation = namedtuple("Observation", "generation sn said end")
 Conflict = namedtuple("Conflict", "sn left right witnessed")
+Hold = namedtuple("Hold", "sn left right reason")
+HoldReasons = ("recovery", "precedence", "incomplete")
 
 _Status = re.compile(rb"\AHTTP/1\.[01] ([0-9]{3})(?: [\x20-\x7e]*)?\Z")
 _Field = re.compile(rb"\A([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?)?[ \t]*\Z")
@@ -86,6 +111,10 @@ class _SourceError(Exception):
 
 class _Unsupported(Exception):
     """An event outside the first observation scope."""
+
+
+class _Defer(Exception):
+    """A v2 segment whose first predecessor is not verified yet."""
 
 
 def _canonicalTime(text):
@@ -165,10 +194,15 @@ class WitnessClient(clienting.Client):
 
 
 class _Fetch:
-    """One GET of one subject's history from one declared witness."""
+    """One GET of one subject's history from one declared witness. Only a v2
+    round admits an empty body: a pin that does not hold O yet is no evidence,
+    and coverage, not the fetch, decides what it means."""
 
-    def __init__(self, oid, witness, now):
+    empty = False                    # the class default keeps every subclass's W1 head rule
+
+    def __init__(self, oid, witness, now, empty=False):
         self.witness = witness
+        self.empty = empty
         self.request = (f"GET /query?typ=kel&pre={oid} HTTP/1.1\r\n"
                         f"Host: 127.0.0.1:{witness.port}\r\n"
                         f"Accept: application/cesr\r\n"
@@ -266,7 +300,7 @@ class _Fetch:
         if seen.get(b"content-type", b"").lower() != b"application/cesr":
             return "media"
         length = seen.get(b"content-length")
-        if length is None or not _Length.match(length) or not 0 < int(length) <= SourceMax:
+        if length is None or not _Length.match(length) or not (not self.empty) <= int(length) <= SourceMax:
             return "length"
         self.length = int(length)
         return None
@@ -282,6 +316,7 @@ class _Source:
         self.prior = None
         self.done = False
         self.paused = False
+        self.waiting = False         # v2: deferred for an unverified predecessor
 
 
 class _Round:
@@ -297,11 +332,19 @@ class _Round:
         self.advance = None          # verified events to accept, in order
         self.reserved = 0
         self.closed = False
+        self.pins = None             # v2: aid -> pinned Witness
+        self.attempted = set()       # v2: aids queued or fetched, never twice
+        self.extras = False          # v2: remaining enrolled pins queued
+        self.snaps = {}              # v2: said -> Snapshot verified this round
+        self.pair = None             # v2: (sn, left, right) of the first divergence
+        self.replays = None          # v2: scratch Replayers deciding a rotation pair
 
     def close(self):
         if self.fetch is not None:
             self.fetch.close()
             self.fetch = None
+        for replay in self.replays or ():
+            replay.close()
         self.closed = True
 
 
@@ -348,7 +391,16 @@ class EvidenceEngine:
                                   list(icp.ked["b"]), int(icp.ked["bt"], 16))
         self.rows = {}               # oid -> {sn: {said: doc}}
         self.conflicts = {}          # oid -> conflict document
-        self._load(service.evidenceRows)
+        self.v2 = self.binding.v == 2
+        self.holds = {}              # v2: oid -> hold document
+        self.snaps = {}              # v2: oid -> accepted Snapshots by height
+        self.pairSnaps = {}          # v2: oid -> {said: Snapshot} of a retained pair
+        if self.v2:
+            for s in self.binding.subjects:
+                self.snaps[s.oid] = wr.history(self.db, s, rotations=True, escrows=False)
+            self._loadV2(service.evidenceRows)
+        else:
+            self._load(service.evidenceRows)
 
     # --- retained evidence ------------------------------------------------------------
 
@@ -415,7 +467,7 @@ class EvidenceEngine:
             raise ws.WatcherPolicyError("unrecognized row") from None
         if parts[0] == "event" and len(parts) == 4 and _Sn.match(parts[2]) and ws._Qb64.match(parts[3]):
             rest = (int(parts[2]), parts[3])
-        elif parts[0] in ("conflict", "pending") and len(parts) == 2:
+        elif parts[0] in ("conflict", "pending") + (("hold",) if self.v2 else ()) and len(parts) == 2:
             rest = None
         else:
             raise ws.WatcherPolicyError("unrecognized row")
@@ -468,7 +520,7 @@ class EvidenceEngine:
 
     def status(self, oid):
         """idle, queued, fetching, verifying, fresh, failed, capacity, paused,
-        conflict or quarantined."""
+        conflict, quarantined or (v2) held."""
         return self.subjects[oid].status
 
     def conflicted(self, oid):
@@ -478,7 +530,8 @@ class EvidenceEngine:
         """Why oid's last round ended other than fresh, or why it is held:
         fetch:<reason>, source:<reason>, round deadline, disagree, lagging,
         threshold, kel, capacity, paused:<ilk>, paused:witnesses, conflict,
-        or quarantine:<reason>. None after a fresh round."""
+        or quarantine:<reason>; under v2 also short, gap, bridge, source:detached
+        and hold:<reason>. None after a fresh round."""
         return self.subjects[oid].cause
 
     def conflict(self, oid):
@@ -488,17 +541,27 @@ class EvidenceEngine:
         c = self.conflicts.get(oid)
         if c is None:
             return None
-        toad = self.pinned[oid][4]
         slot = self.rows[oid][c["sn"]]
-        witnessed = all(len(slot[said]["wigers"]) >= toad for said in (c["left"], c["right"]))
+        if self.v2:
+            snaps = self.pairSnaps[oid]
+            witnessed = all(len(slot[said]["wigers"]) >= snaps[said].bt for said in (c["left"], c["right"]))
+        else:
+            toad = self.pinned[oid][4]
+            witnessed = all(len(slot[said]["wigers"]) >= toad for said in (c["left"], c["right"]))
         return Conflict(c["sn"], c["left"], c["right"], witnessed)
+
+    def hold(self, oid):
+        """The durable v2 Hold of oid or None: a competing authenticated pair
+        kept for offline review. A held subject is not fetched again."""
+        h = self.holds.get(oid)
+        return None if h is None else Hold(h["sn"], h["left"], h["right"], h["reason"])
 
     def observation(self, oid):
         """The Observation of oid's last complete round under its current
         generation, if no failure, conflict or pause followed it and it is at
         most FreshAge old; otherwise None."""
         sub = self.subjects.get(oid)
-        if sub is None or sub.status in ("conflict", "quarantined", "paused", "failed", "capacity"):
+        if sub is None or sub.status in ("conflict", "held", "quarantined", "paused", "failed", "capacity"):
             return None
         obs = sub.observation
         if (obs is None or obs.generation != self.service.active(oid)
@@ -546,7 +609,7 @@ class EvidenceEngine:
                     self._end(sub.round)
                 if oid in self.queue:
                     self.queue.remove(oid)
-                if sub.status not in ("conflict", "quarantined"):
+                if sub.status not in ("conflict", "held", "quarantined"):
                     sub.cause = None
                     sub.status, sub.due = ("idle", None) if gen is None else ("queued", now)
                     if gen is not None:
@@ -561,17 +624,21 @@ class EvidenceEngine:
         while self.queue and len(self.active) < RoundsMax:
             sub = self.subjects[self.queue.popleft()]
             rnd = _Round(sub, now)
+            if self.v2:
+                self._begin(rnd)
             sub.round, sub.status = rnd, "fetching"
             self.active.append(rnd)
             self.rounds += 1
 
     def _drive(self, rnd, now):
-        if now > rnd.deadline:
+        if now > rnd.deadline and rnd.pair is None:          # a found pair is never dropped by the clock
             return self._finish(rnd, "failed", "round deadline")
         if rnd.fetch is None:
+            if self.v2 and rnd.pair is None:
+                self._discover(rnd)
             if not rnd.witnesses:
                 return
-            rnd.fetch = _Fetch(rnd.sub.oid, rnd.witnesses.popleft(), now)
+            rnd.fetch = _Fetch(rnd.sub.oid, rnd.witnesses.popleft(), now, empty=self.v2)
         fetch = rnd.fetch
         fetch.step(now, lambda length: self._reserve(rnd, length))
         if fetch.state == "failed":
@@ -633,20 +700,31 @@ class EvidenceEngine:
                 return self._unit(rnd, now)
 
     def _unit(self, rnd, now):
+        if rnd.pair is not None:
+            return self._stepPair(rnd)
         if rnd.queue:
             src = rnd.queue[0]
             try:
-                self._verifyNext(rnd, src)
+                (self._verifyNextV2 if self.v2 else self._verifyNext)(rnd, src)
+            except _Defer:
+                rnd.queue.rotate(-1)
+                return
             except _SourceError as ex:
                 return self._finish(rnd, "failed", f"source:{ex}")
             except _Unsupported as ex:
                 src.paused = str(ex)
+            if rnd.pair is not None or rnd.closed:
+                return
             if src.done or src.paused:
                 rnd.queue.popleft()
             return
         if rnd.advance is None:
             if rnd.witnesses or rnd.fetch is not None:
                 return
+            if self.v2:
+                if self._discover(rnd):
+                    return
+                return self._adjudicateV2(rnd)
             return self._adjudicate(rnd)
         if not rnd.advance:
             tip = rnd.tip
@@ -847,7 +925,11 @@ class EvidenceEngine:
             return self._quarantine(sub, "witness cue")
         if not self._accepted(oid, serder, sigers, wigers):
             return self._quarantine(sub, "acceptance")
+        if self.v2 and wr.kevSnapshot(self.db.kevers[oid]) != rnd.snaps[said]:
+            return self._quarantine(sub, "snapshot")
         self._settle(oid)
+        if self.v2:
+            self.snaps[oid].append(rnd.snaps[said])
 
     def _accepted(self, oid, serder, sigers, wigers):
         db, sn, said = self.db, serder.sn, serder.said
@@ -868,3 +950,420 @@ class EvidenceEngine:
                                         reserve=True)
         except ws._Refusal:
             raise ws._Fault("pending marker could not be settled") from None
+
+    # --- P8-W v2: retained evidence ---------------------------------------------------
+
+    def _loadV2(self, items):
+        """Validates every retained v2 row under its historical branch
+        snapshot and refuses the store on anything it cannot account for.
+        A competing pair needs exactly one marker (hold or conflict) naming it,
+        and only the agreed chain from the accepted tip to the pair may lie
+        between; a pending marker or an unaccepted row without a marker
+        quarantines its subject."""
+        markers, pendings = {}, {}
+        for key, raw in items:
+            kind, oid, rest = self._parseKey(key)
+            doc = ws._strictJson(raw, ws.RowMax)
+            if ws._canonical(doc) != raw:
+                raise ws.WatcherPolicyError("evidence row not canonical")
+            if kind == "event":
+                sn, said = rest
+                ws._keys(doc, ("first_dt", "raw", "sigers", "sources", "wigers"))
+                if not _canonicalTime(doc["first_dt"]) or sn >= HistoryMax:
+                    raise ws.WatcherPolicyError("invalid event row")
+                slot = self.rows.setdefault(oid, {}).setdefault(sn, {})
+                slot[said] = doc
+                if len(slot) > 2:
+                    raise ws.WatcherPolicyError("third candidate")
+            elif kind in ("conflict", "hold"):
+                ws._keys(doc, ("dt", "left", "right", "sn") + (("reason",) if kind == "hold" else ()))
+                try:
+                    ws._int(doc["sn"], 1, HistoryMax - 1)
+                    valid = (_canonicalTime(doc["dt"])
+                             and ws._str(doc["left"], ws._Qb64) != ws._str(doc["right"], ws._Qb64)
+                             and (kind == "conflict" or doc["reason"] in HoldReasons))
+                except ws.WatcherPolicyError:
+                    valid = False
+                if not valid:
+                    raise ws.WatcherPolicyError(f"invalid {kind}")
+                if oid in markers:
+                    raise ws.WatcherPolicyError("two markers")
+                markers[oid] = (kind, doc)
+            else:
+                ws._keys(doc, ("said", "sn"))
+                ws._int(doc["sn"], 1, HistoryMax - 1)
+                ws._str(doc["said"], ws._Qb64)
+                pendings[oid] = doc
+        for oid, sub in self.subjects.items():
+            slots = self.rows.get(oid, {})
+            pins = {x.aid for x in sub.spec.pins}
+            chain = {snap.said: snap for snap in self.snaps[oid]}
+            priors = {}
+            for sn in sorted(slots):
+                for said, doc in slots[sn].items():
+                    snap, prior = self._checkRowV2(oid, sn, said, doc, chain, pins)
+                    chain[said], priors[said] = snap, prior
+            kever = self.db.kevers[oid]
+            pairs = [sn for sn, slot in slots.items() if len(slot) > 1]
+            m = markers.get(oid)
+            if m is not None:
+                kind, doc = m
+                n, left, right = doc["sn"], doc["left"], doc["right"]
+                if set(slots.get(n, {})) != {left, right} or priors[left] != priors[right]:
+                    raise ws.WatcherPolicyError(f"{kind} does not name its candidates")
+                if pairs != [n]:
+                    raise ws.WatcherPolicyError("two candidates without a marker")
+                anchor, p = set(), priors[left]
+                for h in range(n - 1, kever.sn, -1):
+                    anchor.add((h, p))
+                    p = priors.get(p)
+                for sn, slot in slots.items():
+                    for said in slot:
+                        if not (sn == n or (sn, said) in anchor
+                                or (sn <= kever.sn and self.db.kels.getLast(keys=oid, on=sn) == said)):
+                            raise ws.WatcherPolicyError("orphan evidence row")
+                self.pairSnaps[oid] = {left: chain[left], right: chain[right]}
+                if kind == "conflict":
+                    sub.status, sub.cause = "conflict", "conflict"
+                    self.conflicts[oid] = doc
+                else:
+                    sub.status, sub.cause = "held", f"hold:{doc['reason']}"
+                    self.holds[oid] = doc
+            elif pairs:
+                raise ws.WatcherPolicyError("two candidates without a marker")
+            p = pendings.get(oid)
+            if p is not None:
+                if p["said"] not in slots.get(p["sn"], {}):
+                    raise ws.WatcherPolicyError("pending marker without its event")
+                sub.status, sub.cause = "quarantined", "quarantine:pending"
+            elif m is None:
+                for sn, slot in slots.items():
+                    for said in slot:
+                        if sn > kever.sn or self.db.kels.getLast(keys=oid, on=sn) != said:
+                            sub.status, sub.cause = "quarantined", "quarantine:unaccepted row"
+
+    def _checkRowV2(self, oid, sn, said, doc, chain, pins):
+        """One retained interaction or rotation, verified as the event after
+        its predecessor's snapshot: controller signatures under that branch's
+        keys, the transition, every receipt under the event's own witnesses
+        and pinned sources. Returns (Snapshot, prior SAID)."""
+        raw = ws._unb64(doc["raw"])
+        try:
+            serder = SerderKERI(raw=raw)
+        except Exception:
+            raise ws.WatcherPolicyError("invalid event row") from None
+        if (serder.raw != raw or serder.pvrsn.major != 2 or serder.kind != Kinds.json or serder.pre != oid
+                or serder.sn != sn or serder.said != said or serder.ilk not in (Ilks.ixn, Ilks.rot)):
+            raise ws.WatcherPolicyError("invalid event row")
+        p = serder.ked.get("p")
+        prior = chain.get(p)
+        if prior is None or prior.sn != sn - 1:
+            raise ws.WatcherPolicyError("orphan evidence row")
+        keys = serder.ked["k"] if serder.ilk == Ilks.rot else prior.keys
+        sigers = self._sigs(doc["sigers"], [Verfer(qb64=k) for k in keys], raw)
+        try:
+            snap = wr.verifyEvent(prior, serder, sigers, [], pins=pins).snapshot
+        except wr.Outcome:
+            raise ws.WatcherPolicyError("event row signatures invalid") from None
+        self._sigs(doc["wigers"], [Verfer(qb64=w) for w in snap.wits], raw)
+        sources = doc["sources"]
+        if (not isinstance(sources, list) or sources != sorted(set(sources))
+                or not all(isinstance(x, str) and x in pins for x in sources)):
+            raise ws.WatcherPolicyError("invalid event sources")
+        return snap, p
+
+    # --- P8-W v2: acquisition -----------------------------------------------------------
+
+    def _begin(self, rnd):
+        """Freezes the round's pins and queues the stable union of the
+        accepted witness sets, first occurrence of each."""
+        spec = rnd.sub.spec
+        rnd.pins = {x.aid: x for x in spec.pins}
+        rnd.witnesses = deque()
+        for snap in self.snaps[rnd.sub.oid]:
+            for aid in snap.wits:
+                if aid not in rnd.attempted:
+                    rnd.attempted.add(aid)
+                    rnd.witnesses.append(rnd.pins[aid])
+
+    def _discover(self, rnd):
+        """Once the queue is drained, queues every remaining enrolled pin once
+        in binding order. Returns True when it queued any."""
+        if rnd.extras or rnd.witnesses or rnd.fetch is not None:
+            return False
+        rnd.extras = True
+        for x in rnd.sub.spec.pins:
+            if x.aid not in rnd.attempted:
+                rnd.attempted.add(x.aid)
+                rnd.witnesses.append(x)
+        return bool(rnd.witnesses)
+
+    def _blocked(self, rnd, src):
+        """True when nothing else in the round can still verify src's anchor."""
+        return (rnd.fetch is None and not rnd.witnesses and rnd.extras
+                and all(other.waiting for other in rnd.queue if other is not src))
+
+    def _verifyNextV2(self, rnd, src):
+        """Verifies the next event of one v2 source as one contiguous segment:
+        from the pinned inception, or for a member joining at a rotation from
+        a predecessor already verified in this round. Each transition is
+        checked against the source's own predecessor snapshot."""
+        if src.off >= len(src.body):
+            src.done = True                     # coverage, not this source, decides
+            return
+        oid = rnd.sub.oid
+        dom, used = _parseFrame(src.body[src.off:src.off + FrameMax])
+        serder = dom.serder
+        if (not isinstance(serder, SerderKERI) or serder.pvrsn.major != 2 or serder.kind != Kinds.json
+                or serder.pre != oid):
+            raise _SourceError("unrelated event")
+        for name, value in vars(dom).items():
+            if isinstance(value, list) and value and name not in _Groups:
+                raise _SourceError("attachment class")
+        if (len(dom.frcs) > 1 or not 1 <= len(dom.sigers) <= ControllerSigsMax
+                or len(dom.wigers) > WitnessSigsMax):
+            raise _SourceError("attachment count")
+        sn, sigers = serder.sn, list(dom.sigers)
+        if sn >= HistoryMax:
+            raise _SourceError("history overflow")
+        if src.events:
+            if sn != src.events[-1][0].sn + 1:
+                raise _SourceError("unrelated event")
+            if serder.ked.get("p") != src.prior:
+                raise _SourceError("invalid prior")
+            prior = rnd.snaps[src.prior]
+        elif sn == 0:
+            prior = None
+        else:
+            prior = rnd.snaps.get(serder.ked.get("p"))
+            if prior is None or prior.sn != sn - 1:
+                if self._blocked(rnd, src):
+                    raise _SourceError("detached")
+                src.waiting = True
+                raise _Defer()
+        if sn == 0:
+            snap = self.snaps[oid][0]
+            if serder.raw != self.pinned[oid][0].raw:
+                raise _SourceError("not the pinned inception")
+            try:
+                wr.verifyControllers(serder, sigers, snap.keys, snap.kt)
+            except wr.Outcome:
+                raise _SourceError("controller signature") from None
+        else:
+            try:
+                snap = wr.verifyEvent(prior, serder, sigers, [], pins=set(rnd.pins)).snapshot
+            except wr.Unsupported as ex:
+                raise _Unsupported(ex.reason) from None
+            except wr.Outcome as ex:
+                raise _SourceError(ex.reason) from None
+            if not src.events and not (snap.ilk == Ilks.rot and src.aid in snap.wits
+                                       and src.aid not in prior.wits):
+                raise _SourceError("detached")
+        wigers, windices, bad = [], set(), False
+        for wiger in dom.wigers:
+            if (wiger.index in windices or not wiger.index < len(snap.wits)
+                    or not Verfer(qb64=snap.wits[wiger.index]).verify(wiger.raw, serder.raw)):
+                bad = True
+                continue
+            windices.add(wiger.index)
+            wigers.append(wiger)
+        rnd.snaps.setdefault(serder.said, snap)
+        if sn > 0:
+            self._candidateV2(rnd, src, serder, sigers, wigers)
+            if rnd.closed or rnd.pair is not None:
+                return
+        if bad:
+            raise _SourceError("witness signature")
+        if not src.events:
+            src.start = sn
+        src.events.append((serder, sigers, wigers))
+        src.prior = serder.said
+        src.off += used
+        for other in rnd.queue:
+            other.waiting = False
+        if serder.ilk == Ilks.rot:                  # discovery: survivors, then additions, all pinned
+            for aid in snap.wits:
+                if aid not in rnd.attempted:
+                    rnd.attempted.add(aid)
+                    rnd.witnesses.append(rnd.pins[aid])
+
+    def _candidateV2(self, rnd, src, serder, sigers, wigers):
+        """Merges an authenticated candidate at (O, sn); a distinct one against
+        the accepted KEL, a retained row or this round stops the round at the
+        first divergence."""
+        oid, sn, said = rnd.sub.oid, serder.sn, serder.said
+        known = []
+        accepted = self.db.kels.getLast(keys=oid, on=sn)
+        if accepted is not None:
+            known.append(accepted)
+        for other in list(self.rows.get(oid, {}).get(sn, {})) + list(rnd.cands.get(sn, {})):
+            if other not in known:
+                known.append(other)
+        cand = rnd.cands.setdefault(sn, {}).setdefault(said, [serder, {}, {}, set()])
+        cand[1].update({s.index: s for s in sigers})
+        cand[2].update({w.index: w for w in wigers})
+        cand[3].add(src.aid)
+        if known and said not in known:
+            self._diverge(rnd, sn, known[0], said)
+
+    def _serder(self, rnd, sn, said):
+        cand = rnd.cands.get(sn, {}).get(said)
+        return cand[0] if cand is not None else self.db.evts.get(keys=(rnd.sub.oid, said))
+
+    def _snapshot(self, rnd, sn, said):
+        snap = rnd.snaps.get(said)
+        if snap is None:
+            snap = self.snaps[rnd.sub.oid][sn]
+        return snap
+
+    def _diverge(self, rnd, sn, left, right):
+        """Stops all acquisition for the round and classifies the pair. Two
+        rotations go to independent scratch replay; everything else, every
+        recovery included, is held at once."""
+        sub = rnd.sub
+        sub.observation = None
+        if rnd.fetch is not None:
+            rnd.fetch.close()
+            rnd.fetch = None
+        rnd.queue.clear()
+        rnd.witnesses.clear()
+        rnd.extras = True
+        rnd.pair = (sn, left, right)
+        kever = self.db.kevers[sub.oid]
+        ilks = [self._serder(rnd, sn, said).ilk for said in (left, right)]
+        if ilks == [Ilks.rot, Ilks.rot]:
+            rnd.replays = [wr.Replayer(self._branch(rnd, sn, said)) for said in (left, right)]
+            return
+        kind, reason = wr.classify(accepted=ilks[0], candidate=ilks[1], n=sn, est=kever.lastEst.s,
+                                   tip=kever.sn, intervening=kever.lastEst.s >= sn, complete=False)
+        self._persistPair(rnd, kind, reason)
+
+    def _branch(self, rnd, sn, said):
+        """The branch ending in candidate said at sn, from the inception, each
+        event with every verified signature and receipt known for it."""
+        oid, out = rnd.sub.oid, []
+        for h in range(sn, -1, -1):
+            serder = self._serder(rnd, h, said)
+            cand = rnd.cands.get(h, {}).get(said)
+            sigs = {s.index: s for s in self.db.sigs.get(keys=(oid, said))}
+            wigs = {w.index: w for w in self.db.wigs.get(keys=(oid, said))}
+            if cand is not None:
+                sigs.update(cand[1])
+                wigs.update(cand[2])
+            out.append((serder, [sigs[i] for i in sorted(sigs)], [wigs[i] for i in sorted(wigs)]))
+            said = serder.ked.get("p")
+        return out[::-1]
+
+    def _stepPair(self, rnd):
+        """One scratch replay event; with both done, latches the pair."""
+        for replay in rnd.replays or ():
+            if not replay.done:
+                try:
+                    replay.step()
+                except wr.Invalid:
+                    pass                               # an unaccepted branch
+                return
+        complete = all(replay.accepted for replay in rnd.replays)
+        kind, reason = wr.classify(accepted=Ilks.rot, candidate=Ilks.rot, n=rnd.pair[0], est=0, tip=0,
+                                   intervening=False, complete=complete)
+        self._persistPair(rnd, kind, reason)
+
+    def _persistPair(self, rnd, kind, reason):
+        """Writes both candidates, the agreed chain from the accepted tip to
+        their predecessor, and exactly one marker in one transaction that
+        rechecks G and may use the reserve. Losing it faults the service."""
+        sub = rnd.sub
+        oid = sub.oid
+        sn, left, right = rnd.pair
+        tip = self.db.kevers[oid].sn
+        docs = {(sn, said): self._evidence(rnd, sn, said) for said in (left, right)}
+        p = self._serder(rnd, sn, right).ked.get("p")
+        for h in range(sn - 1, tip, -1):
+            docs[(h, p)] = self._evidence(rnd, h, p)
+            p = self._serder(rnd, h, p).ked.get("p")
+        marker = dict(dt=ws._iso(self.service._now()), left=left, right=right, sn=sn)
+        if kind == "hold":
+            marker["reason"] = reason
+        puts = [(self._key("event", oid, h, said), ws._canonical(doc)) for (h, said), doc in docs.items()]
+        puts.append((self._key(kind, oid), ws._canonical(marker)))
+        snaps = {said: self._snapshot(rnd, sn, said) for said in (left, right)}
+        try:
+            done = self.service.commitEvidence(oid=oid, generation=rnd.generation, puts=puts, reserve=True)
+        except ws._Refusal:
+            raise ws._Fault(f"{kind} latch lost") from None
+        self._end(rnd)
+        if not done:
+            return
+        for (h, said), doc in docs.items():
+            self.rows.setdefault(oid, {}).setdefault(h, {})[said] = doc
+        self.pairSnaps[oid] = snaps
+        sub.observation = None
+        if kind == "conflict":
+            self.conflicts[oid] = marker
+            sub.status, sub.cause = "conflict", "conflict"
+            self._diagnose("watcher.evidence.conflict")
+        else:
+            self.holds[oid] = marker
+            sub.status, sub.cause = "held", f"hold:{reason}"
+            self._diagnose("watcher.evidence.hold")
+
+    # --- P8-W v2: adjudication ----------------------------------------------------------
+
+    def _adjudicateV2(self, rnd):
+        """Every pin answered: advance only a complete common chain whose every
+        constant membership and threshold interval is covered by each of its
+        members, whose final members all end at the same tip, whose every
+        rotation is bridged by one source and whose every event meets its own
+        receipt threshold by distinct verified indices."""
+        sub = rnd.sub
+        oid = sub.oid
+        paused = [src.paused for src in rnd.sources if src.paused]
+        if paused:
+            return self._finish(rnd, "paused", f"paused:{paused[0]}")
+        heights, cover = {}, {}
+        for src in rnd.sources:
+            if not src.events:
+                continue
+            cover[src.aid] = (src.start, src.start + len(src.events) - 1)
+            for serder, _, _ in src.events:
+                if heights.setdefault(serder.sn, serder.said) != serder.said:
+                    return self._finish(rnd, "failed", "disagree")
+        if 0 not in heights:
+            return self._finish(rnd, "failed", "short")
+        tip = max(heights)
+        if len(heights) != tip + 1:
+            return self._finish(rnd, "failed", "gap")
+        kever = self.db.kevers.get(oid)
+        if kever is None or tip < kever.sn:
+            return self._finish(rnd, "failed", "lagging")
+        snaps = [rnd.snaps[heights[h]] for h in range(tip + 1)]
+        start = 0
+        for h in range(1, tip + 2):
+            if h <= tip and (snaps[h].wits, snaps[h].bt) == (snaps[start].wits, snaps[start].bt):
+                continue
+            for aid in snaps[start].wits:
+                c = cover.get(aid)
+                if c is None or c[0] > start or c[1] < h - 1 or (h > tip and c[1] != tip):
+                    return self._finish(rnd, "failed", "short")
+            start = h
+        for h in range(1, tip + 1):
+            if snaps[h].ilk == Ilks.rot and not any(a <= h - 1 and b >= h for a, b in cover.values()):
+                return self._finish(rnd, "failed", "bridge")
+        merged = []
+        for h in range(tip + 1):
+            said = heights[h]
+            sigs, wigs, sources = {}, {}, set()
+            for src in rnd.sources:
+                if src.events and src.start <= h < src.start + len(src.events):
+                    serder, sigers, wigers = src.events[h - src.start]
+                    sigs.update({s.index: s for s in sigers})
+                    wigs.update({w.index: w for w in wigers})
+                    sources.add(src.aid)
+                    first = serder
+            if len(wigs) < snaps[h].bt:
+                return self._finish(rnd, "failed", "threshold")
+            if h <= kever.sn and self.db.kels.getLast(keys=oid, on=h) != said:
+                return self._finish(rnd, "failed", "kel")
+            merged.append((first, [sigs[i] for i in sorted(sigs)], [wigs[i] for i in sorted(wigs)], sources))
+        rnd.tip = merged[-1][0]
+        rnd.advance = deque(merged[kever.sn + 1:])

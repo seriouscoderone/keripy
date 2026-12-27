@@ -675,7 +675,8 @@ class WatchService:
                     raise WatcherPolicyError("binding changed")
             elif key == ClockKey:
                 floor = self._decodeClock(raw)
-            elif key.startswith((b"event:", b"conflict:", b"pending:")):
+            elif key.startswith((b"event:", b"conflict:", b"pending:")) or (
+                    self.binding.v == 2 and key.startswith(b"hold:")):
                 self.evidenceRows.append((key, raw))      # validated by the evidence engine
             elif key.startswith(b"query:"):
                 self.queries[self._watchOid(key, b"query")] = self._decodeQuery(raw)

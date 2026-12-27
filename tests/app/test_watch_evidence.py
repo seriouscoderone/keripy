@@ -1686,3 +1686,691 @@ def test_v_the_witness_client_connect_step_never_reconnects(monkeypatch, stub, a
     client.cs = _StubSocket(**stub)
     assert client.accept() is accepted
     assert client.failed is failed and client.cs.connects == connects and not opened
+
+
+# --- P8-W v2: subject rotation under the explicit opt-in (W-142) ---------------------------------
+
+from keri.app import watchrotation                                         # noqa: E402
+from keri.core.coring import MtrDex                                        # noqa: E402
+from keri.core.signing import Salter                                       # noqa: E402
+from keri.kering import Ilks                                               # noqa: E402
+from tests.app.test_watch_precedence import H, KEYS                        # noqa: E402
+from tests.app.test_watch_service import Served, _is                       # noqa: E402
+
+
+class RotWorld(EvWorld):
+    """EvWorld plus extra witnesses B3 and B4, accepted with exact loopback
+    locations, and a third subject S on the disposable G-2 keys K0-K3:
+    inception witnesses B1 and B2 at threshold two. Every event of S is built
+    and receipted here by the real witness habs, never by S's own Hab."""
+
+    def __init__(self, tmp):
+        super().__init__(tmp)
+        for n, tag in enumerate(("B3", "B4")):
+            rhby = habbing.Habery(name=f"r{tag}", temp=True, salt=Salter(raw=b"w142-witness-%03d" % n).qb64)
+            self.remotes[tag] = (rhby, rhby.makeHab(name=tag, transferable=False))
+            self.ports[tag] = freePort()
+            _ingest(self.hby.db, self.rhab(tag).msgOwnInception(framed=True))
+            _ingest(self.hby.db, self.rhab(tag).makeLocScheme(url=f"http://127.0.0.1:{self.ports[tag]}/"))
+        self.B3, self.B4 = self.rhab("B3").pre, self.rhab("B4").pre
+        icp = eventing.incept(keys=[KEYS[0].verfer.qb64], isith="1", ndigs=[H(1)], nsith="1", toad=2,
+                              wits=[self.B1, self.B2], kind=Kinds.json, code=MtrDex.Blake3_256)
+        self.S, self.s0 = icp.pre, icp
+        self.sicp = self.msg(icp, 0, ("B1", 0), ("B2", 1))
+        _ingest(self.hby.db, self.sicp)
+
+    def subject(self, tag):
+        if tag != "S":
+            return super().subject(tag)
+        return dict(oid=self.S, inception_said=self.S, oobi=self.label(self.S),
+                    witnesses=[dict(aid=self.B1, port=self.ports["B1"]), dict(aid=self.B2, port=self.ports["B2"])])
+
+    def binding(self, **kw):
+        doc = super().binding(**kw)
+        if "subjects" not in kw:
+            doc["subjects"] = sorted(doc["subjects"] + [self.subject("S")], key=lambda s: s["oid"])
+        return doc
+
+    def msg(self, serder, key, *receipts, ondex=True):
+        """serder signed by Kkey at index 0 (with ondex 0 unless ondex is False)
+        and receipted by each (witness tag, index)."""
+        sigers = [KEYS[key].sign(serder.raw, index=0) if ondex else KEYS[key].sign(serder.raw, index=0, only=True)]
+        wigers = [self.rhab(tag).sign(ser=serder.raw, indexed=True, indices=[idx])[0] for tag, idx in receipts]
+        return bytes(eventing.messagize(serder, sigers=sigers, wigers=wigers))
+
+    def ixn(self, tag="O", *, sn, prior, data=None, wits=("B1", "B2"), ctrl=True, extra=None, key=None,
+            receipts=None):
+        if tag != "S":
+            return super().ixn(tag, sn=sn, prior=prior, data=data, wits=wits, ctrl=ctrl, extra=extra)
+        serder = interact(pre=self.S, dig=prior, sn=sn, data=data if data is not None else [dict(n=sn)])
+        return serder, self.msg(serder, key, *receipts)
+
+    def rot(self, *, sn, prior, key, nxt, wits, cuts=(), adds=(), toad=2, receipts=()):
+        """A rotation of S at sn exposing Kkey and committing H(Knxt)."""
+        tags = {getattr(self, t): t for t in ("B1", "B2", "B3", "B4", "X")}
+        serder = eventing.rotate(pre=self.S, keys=[KEYS[key].verfer.qb64], dig=prior, sn=sn, isith="1",
+                                 ndigs=[H(nxt)], nsith="1", toad=toad, wits=[getattr(self, t) for t in wits],
+                                 cuts=[getattr(self, t) for t in cuts], adds=[getattr(self, t) for t in adds],
+                                 kind=Kinds.json)
+        assert all(w in tags for w in serder.ked.get("ba", []))
+        return serder, self.msg(serder, key, *receipts)
+
+
+class RotRig(Rig):
+    """Rig over a v2 binding staged by prepareRotation, the service opted in."""
+
+    def __init__(self, world, extras=("B3", "B4")):
+        world.provision()
+        prior = watchserving.readWatcherPolicy(world.hby.db)
+        pins = {world.S: [dict(aid=getattr(world, t), port=world.ports[t]) for t in extras]}
+        watchrotation.prepareRotation(db=world.hby.db, priorBinding=prior, budget=10000,
+                                      subjects={s.oid: pins.get(s.oid, []) for s in prior.subjects})
+        self.peers = {}
+        Served.__init__(self, world, provision=False)
+
+    def start(self):
+        self.svc = WatchService(hby=self.world.hby, hab=self.world.hab, diagnostic=self.codes.append,
+                                clock=self.clock.now, monotonic=self.clock.monotonic, rotation=True)
+        self.eng = self.svc.evidence
+
+
+@pytest.fixture
+def rworld(tmp_path):
+    w = RotWorld(tmp_path)
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def rrig(rworld):
+    r = RotRig(rworld)
+    yield r
+    r.close()
+
+
+@pytest.fixture
+def rhist(rworld):
+    made = []
+
+    def make(*msgs, name=None):
+        h = History(rworld, name or f"r{len(made)}", *msgs)
+        made.append(h)
+        return h
+    yield make
+    for h in made:
+        h.close()
+
+
+@pytest.fixture
+def fetched(monkeypatch):
+    """The witness AIDs fetched, in order, per subject."""
+    out = {}
+    init = watchevidence._Fetch.__init__
+
+    def spy(self, oid, witness, now, empty=False):
+        out.setdefault(oid, []).append(witness.aid)
+        init(self, oid, witness, now, empty)
+    monkeypatch.setattr(watchevidence._Fetch, "__init__", spy)
+    return out
+
+
+def body(*msgs):
+    return [response(b"".join(msgs))]
+
+
+def S1(w):
+    """X1 after the pinned inception, receipted by B1 and B2."""
+    return w.ixn("S", sn=1, prior=w.S, key=0, receipts=(("B1", 0), ("B2", 1)))
+
+
+def cutB1addB3(w, prior, sn=2, nxt=2, receipts=(("B2", 0), ("B3", 1))):
+    return w.rot(sn=sn, prior=prior, key=1, nxt=nxt, wits=("B1", "B2"), cuts=("B1",), adds=("B3",),
+                 receipts=receipts)
+
+
+def held(rig, tag="S"):
+    return rig.eng.hold(getattr(rig.world, tag))
+
+
+def ksnStatus(rig, oid):
+    """The status of C's ksn query about oid (test_watch_round imports this module)."""
+    from tests.app.test_watch_round import ksnQuery, post
+    return post(rig, ksnQuery(rig, oid=oid))
+
+
+def test_w2_v0_a_rotation_is_followed_across_segments_and_each_pin_is_fetched_once(rrig, rhist, fetched):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said)
+    x3, m3 = w.ixn("S", sn=3, prior=r2.said, key=1, receipts=(("B2", 0), ("B3", 1)))
+    full = rhist(w.sicp, m1, m2, m3)
+    rrig.real("B1", rhist(w.sicp, m1))          # B1 leaves at R2 and stops before it
+    rrig.real("B2", full)
+    rrig.real("B3", full)
+    rrig.real("B4", rhist())                    # an enrolled pin that holds nothing of S
+    rrig.enroll("S")
+    assert rrig.until(lambda: fresh(rrig, "S") is not None)
+    obs = fresh(rrig, "S")
+    assert (obs.sn, obs.said) == (3, x3.said) and kel(w, "S") == (3, x3.said)
+    kever = w.hby.db.kevers[w.S]
+    assert (kever.lastEst.s, kever.lastEst.d) == (2, r2.said) and list(kever.wits) == [w.B2, w.B3]
+    assert [v.qb64 for v in kever.verfers] == [KEYS[1].verfer.qb64]
+    assert sorted(fetched[w.S]) == sorted([w.B1, w.B2, w.B3, w.B4])      # one attempt per pin
+    assert {k for k in rows(w, b"event:")} == {evkey(w, w.S, n, d.said) for n, d in ((1, x1), (2, r2), (3, x3))}
+    r2row = rows(w, b"event:")[evkey(w, w.S, 2, r2.said)]
+    assert r2row["sources"] == sorted([w.B2, w.B3]) and len(r2row["wigers"]) == 2
+    assert not rows(w, b"pending:") and not rows(w, b"hold:")
+    rrig.restart()                                    # freshness is memory only: a new round is required
+    assert fresh(rrig, "S") is None and rrig.eng.rounds == 0
+    assert rrig.until(lambda: fresh(rrig, "S") is not None)
+    assert rrig.eng.observation(w.S).sn == 3
+
+
+def test_w2_v1_historical_receipts_keep_their_original_order(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), toad=1, receipts=(("B1", 0),))
+    r3, m3 = w.rot(sn=3, prior=r2.said, key=2, nxt=3, wits=("B1", "B2"), cuts=("B2",), adds=("B4", "B3"),
+                   receipts=(("B1", 0), ("B3", 2)))
+    full = rhist(w.sicp, m1, m2, m3)
+    for tag in ("B1", "B2", "B3", "B4"):
+        rrig.real(tag, full)
+    rrig.enroll("S")
+    assert rrig.until(lambda: fresh(rrig, "S") is not None)
+    kever = w.hby.db.kevers[w.S]
+    assert list(kever.wits) == [w.B1, w.B4, w.B3] and kever.toader.num == 2 and kel(w, "S") == (3, r3.said)
+    assert [s.index for s in w.hby.db.wigs.get(keys=(w.S, r3.said))] == [0, 2]
+    assert [s.index for s in w.hby.db.wigs.get(keys=(w.S, x1.said))] == [0, 1]
+
+
+def test_w2_v1_a_v1_binding_keeps_the_w1_pause_even_with_the_opt_in(world, histories):
+    rig = Rig(world)
+    try:
+        rig.svc = WatchService(hby=world.hby, hab=world.hab, diagnostic=rig.codes.append, clock=rig.clock.now,
+                               monotonic=rig.clock.monotonic, rotation=True)
+        rig.eng = rig.svc.evidence
+        o = world.rhab("O")
+        rot = _dom(bytes(o.rotate()))
+        msg = bytes(eventing.messagize(rot.serder, sigers=rot.sigers, wigers=_dom(world.sign("O", rot.serder)).wigers))
+        h = histories(msg)
+        rig.real("B1", h)
+        rig.real("B2", h)
+        rig.enroll("O")
+        rig.until(lambda: rig.eng.status(world.O) == "paused", limit=1000)
+        assert rig.eng.cause(world.O) == "paused:rot" and kel(world)[0] == 0
+    finally:
+        rig.close()
+
+
+def _replacement(w):
+    x1, m1 = S1(w)
+    r2, m2 = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), cuts=("B1", "B2"), adds=("B3", "B4"),
+                   receipts=(("B3", 0), ("B4", 1)))
+    x3, m3 = w.ixn("S", sn=3, prior=r2.said, key=1, receipts=(("B3", 0), ("B4", 1)))
+    return (x1, m1), (r2, m2), (x3, m3)
+
+
+def test_w2_v4_full_replacement_without_a_bridge_blocks_the_round(rrig, rhist):
+    w = rrig.world
+    (x1, m1), (r2, m2), (x3, m3) = _replacement(w)
+    old = rhist(w.sicp, m1)
+    rrig.real("B1", old)
+    rrig.real("B2", old)
+    rrig.scripted("B3", lambda head: body(m2, m3))        # each new member starts at its joining rotation
+    rrig.scripted("B4", lambda head: body(m2, m3))
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.status(w.S) == "failed" and rrig.eng.cause(w.S) == "bridge"
+    assert kel(w, "S")[0] == 0 and fresh(rrig, "S") is None and not rows(w, b"event:")
+
+
+def test_w2_v4_a_removed_members_suffix_supplies_the_bridge(rrig, rhist):
+    w = rrig.world
+    (x1, m1), (r2, m2), (x3, m3) = _replacement(w)
+    rrig.real("B1", rhist(w.sicp, m1))
+    rrig.scripted("B2", lambda head: body(w.sicp, m1, m2, m3))     # B2 leaves at R2 but reports through X3
+    rrig.scripted("B3", lambda head: body(m2, m3))
+    rrig.scripted("B4", lambda head: body(m2, m3))
+    rrig.enroll("S")
+    assert rrig.until(lambda: fresh(rrig, "S") is not None)
+    assert kel(w, "S") == (3, x3.said) and list(w.hby.db.kevers[w.S].wits) == [w.B3, w.B4]
+
+
+def test_w2_v4_a_detached_segment_never_anchored_fails(rrig, rhist):
+    w = rrig.world
+    (x1, m1), (r2, m2), (x3, m3) = _replacement(w)
+    rrig.real("B1", rhist(w.sicp))                  # nobody verifies X1, so R2 has no anchor
+    rrig.real("B2", rhist(w.sicp))
+    rrig.scripted("B3", lambda head: body(m2, m3))
+    rrig.scripted("B4", lambda head: body(m2, m3))
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S) == "source:detached" and kel(w, "S")[0] == 0
+
+
+def test_w2_v4_a_new_member_that_does_not_join_there_may_not_start_late(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    x2, m2 = w.ixn("S", sn=2, prior=x1.said, key=0, receipts=(("B1", 0), ("B2", 1)))
+    rrig.real("B1", rhist(w.sicp, m1, m2))
+    rrig.scripted("B2", lambda head: body(m2))          # a member's response must start at the inception
+    rrig.real("B3", rhist())
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S) == "source:detached" and kel(w, "S")[0] == 0
+
+
+@pytest.mark.parametrize("missing", ["B3", "B2"])
+def test_w2_v4_a_missing_member_is_short_coverage(rrig, rhist, missing):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said)
+    full = rhist(w.sicp, m1, m2)
+    for tag in ("B1", "B2", "B3"):
+        rrig.real(tag, rhist(w.sicp, m1) if tag == missing else full)
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S) == "short" and kel(w, "S")[0] == 0 and not rows(w, b"event:")
+
+
+def test_w2_v4_an_unreachable_enrolled_pin_fails_the_round(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    h = rhist(w.sicp, m1)
+    rrig.real("B1", h)
+    rrig.real("B2", h)
+    rrig.real("B3", rhist())                        # B4 is not served at all
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S).startswith("fetch:") and kel(w, "S")[0] == 0
+
+
+def test_w2_v3_an_unpinned_witness_pauses_with_no_request_to_it(rrig, rhist, fetched):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), cuts=("B1",), adds=("X",),
+                   receipts=(("B2", 0), ("X", 1)))
+    h = rhist(w.sicp, m1, m2)
+    for tag in ("B1", "B2", "B3", "B4"):
+        rrig.real(tag, h)
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.status(w.S) == "paused", limit=2000)
+    assert rrig.eng.cause(w.S) == "paused:unpinned witness" and kel(w, "S")[0] == 0
+    assert w.X not in fetched[w.S] and set(fetched[w.S]) <= {w.B1, w.B2, w.B3, w.B4}
+
+
+def _accepted(rig, w, *msgs, sn):
+    """Rounds over full histories at every pin until S is fresh at sn."""
+    h = histories_for(rig, w, *msgs)
+    for tag in ("B1", "B2", "B3", "B4"):
+        rig.real(tag, h)
+    rig.enroll("S")
+    assert rig.until(lambda: fresh(rig, "S") is not None and fresh(rig, "S").sn == sn)
+
+
+def histories_for(rig, w, *msgs):
+    h = History(w, f"acc{len(rig.peers)}{len(msgs)}", w.sicp, *msgs)
+    rig.__dict__.setdefault("made", []).append(h)
+    return h
+
+
+@pytest.fixture
+def chain3(rrig):
+    """S accepted through X1 X2 X3 by ordinary rounds."""
+    w = rrig.world
+    x1, m1 = S1(w)
+    x2, m2 = w.ixn("S", sn=2, prior=x1.said, key=0, receipts=(("B1", 0), ("B2", 1)))
+    x3, m3 = w.ixn("S", sn=3, prior=x2.said, key=0, receipts=(("B1", 0), ("B2", 1)))
+    _accepted(rrig, w, m1, m2, m3, sn=3)
+    yield (x1, m1), (x2, m2), (x3, m3)
+    for h in rrig.__dict__.get("made", []):
+        h.close()
+
+
+def again(rig, tag, *msgs, scripted=False):
+    """Serves tag anew and lets the next round start."""
+    w = rig.world
+    if scripted:
+        rig.scripted(tag, lambda head: body(*msgs))
+    else:
+        rig.real(tag, histories_for(rig, w, *msgs))
+    rig.clock.advance(61)
+
+
+def test_w2_v6_a0_recovery_is_held_durably_and_live_history_never_switches(rrig, chain3):
+    w = rrig.world
+    (x1, m1), (x2, m2), (x3, m3) = chain3
+    r2, mr = cutB1addB3(w, x1.said)
+    again(rrig, "B2", m1, mr)
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig) == watchevidence.Hold(2, x2.said, r2.said, "recovery")
+    assert rrig.eng.cause(w.S) == "hold:recovery" and rrig.eng.conflict(w.S) is None
+    assert kel(w, "S") == (3, x3.said) and fresh(rrig, "S") is None
+    hold = rows(w, b"hold:")[f"hold:{w.S}".encode()]
+    assert sorted(hold) == ["dt", "left", "reason", "right", "sn"]
+    assert (hold["sn"], hold["left"], hold["right"], hold["reason"]) == (2, x2.said, r2.said, "recovery")
+    ev = rows(w, b"event:")
+    assert evkey(w, w.S, 2, r2.said) in ev and evkey(w, w.S, 2, x2.said) in ev
+    assert watchserving._unb64(ev[evkey(w, w.S, 2, r2.said)]["raw"]) == r2.raw
+    _is(ksnStatus(rrig, w.S), 503)                  # held: empty 503, never 409
+    before = rrig.eng.rounds
+    rrig.clock.advance(300)
+    rrig.tick(100)
+    assert rrig.eng.rounds == before and rrig.eng.status(w.S) == "held"
+    snapshot = {k: v for k, v in w.rows().items() if not k.startswith((b"clock", b"watch:", b"query:"))}
+    rrig.restart()
+    assert rrig.eng.status(w.S) == "held" and held(rrig) == watchevidence.Hold(2, x2.said, r2.said, "recovery")
+    rrig.clock.advance(1)
+    rrig.drop("S")
+    rrig.clock.advance(1)
+    rrig.enroll("S")
+    rrig.tick(200)
+    assert rrig.eng.status(w.S) == "held" and kel(w, "S") == (3, x3.said) and fresh(rrig, "S") is None
+    assert {k: v for k, v in w.rows().items() if not k.startswith((b"clock", b"watch:", b"query:"))} == snapshot
+    with w.hby.db.env.begin() as txn:                               # nothing reached the KEL escrows
+        assert txn.stat(w.hby.db.ldes.sdb)["entries"] == 0
+
+
+def test_w2_v5_a0_with_unchanged_witnesses_is_held_too(rrig, chain3):
+    w = rrig.world
+    (x1, m1), (x2, m2), (x3, m3) = chain3
+    r2, mr = w.rot(sn=2, prior=x1.said, key=1, nxt=2, wits=("B1", "B2"), receipts=(("B1", 0), ("B2", 1)))
+    again(rrig, "B1", m1, mr)
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig).reason == "recovery" and kel(w, "S") == (3, x3.said)
+
+
+def test_w2_v7_a_stale_rotation_below_the_last_establishment_is_held_for_review(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    x2, m2 = w.ixn("S", sn=2, prior=x1.said, key=0, receipts=(("B1", 0), ("B2", 1)))
+    r3, m3 = cutB1addB3(w, x2.said, sn=3)
+    _accepted(rrig, w, m1, m2, m3, sn=3)
+    stale, ms = cutB1addB3(w, x1.said, nxt=3)
+    again(rrig, "B2", w.sicp, m1, ms, scripted=True)
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig) == watchevidence.Hold(2, x2.said, stale.said, "precedence") and kel(w, "S") == (3, r3.said)
+    for h in rrig.__dict__.get("made", []):
+        h.close()
+
+
+def _a1(w, partial=False):
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said)
+    rr2, mm2 = cutB1addB3(w, x1.said, nxt=3, receipts=(("B2", 0),) if partial else (("B2", 0), ("B3", 1)))
+    return (x1, m1), (r2, m2), (rr2, mm2)
+
+
+def test_w2_v8_two_complete_rotations_latch_a_conflict_after_scratch_acceptance(rrig, rhist):
+    w = rrig.world
+    (x1, m1), (r2, m2), (rr2, mm2) = _a1(w)
+    _accepted(rrig, w, m1, sn=1)
+    again(rrig, "B1", w.sicp, m1, m2, scripted=True)
+    again(rrig, "B2", w.sicp, m1, mm2, scripted=True)
+    rrig.until(lambda: rrig.eng.status(w.S) == "conflict", limit=3000)
+    c = rrig.eng.conflict(w.S)
+    assert c == watchevidence.Conflict(2, r2.said, rr2.said, True) and held(rrig) is None
+    assert set(rows(w, b"conflict:")) == {f"conflict:{w.S}".encode()} and not rows(w, b"hold:")
+    assert kel(w, "S") == (1, x1.said)
+    _is(ksnStatus(rrig, w.S), 409)
+    rrig.restart()
+    assert rrig.eng.conflict(w.S) == watchevidence.Conflict(2, r2.said, rr2.said, True)
+    for h in rrig.__dict__.get("made", []):
+        h.close()
+
+
+def test_w2_v8_a_partial_rotation_pair_stays_held_incomplete(rrig, rhist):
+    w = rrig.world
+    (x1, m1), (r2, m2), (rr2, mm2) = _a1(w, partial=True)
+    _accepted(rrig, w, m1, sn=1)
+    again(rrig, "B1", w.sicp, m1, m2, scripted=True)
+    again(rrig, "B2", w.sicp, m1, mm2, scripted=True)
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig) == watchevidence.Hold(2, r2.said, rr2.said, "incomplete") and rrig.eng.conflict(w.S) is None
+    _is(ksnStatus(rrig, w.S), 503)
+    for h in rrig.__dict__.get("made", []):
+        h.close()
+
+
+def test_w2_v9_two_interactions_are_held_not_latched_as_a_conflict(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    xa, ma = w.ixn("S", sn=2, prior=x1.said, key=0, data=[dict(branch="left")], receipts=(("B1", 0), ("B2", 1)))
+    xb, mb = w.ixn("S", sn=2, prior=x1.said, key=0, data=[dict(branch="right")], receipts=(("B1", 0), ("B2", 1)))
+    rrig.real("B1", rhist(w.sicp, m1, ma))
+    rrig.real("B2", rhist(w.sicp, m1, mb))
+    rrig.real("B3", rhist())
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig) == watchevidence.Hold(2, xa.said, xb.said, "precedence")
+    assert not rows(w, b"conflict:") and kel(w, "S")[0] == 0
+    ev = rows(w, b"event:")                       # the agreed X1 above the accepted tip anchors the pair
+    assert set(ev) == {evkey(w, w.S, 1, x1.said), evkey(w, w.S, 2, xa.said), evkey(w, w.S, 2, xb.said)}
+    rrig.restart()
+    assert held(rrig) == watchevidence.Hold(2, xa.said, xb.said, "precedence")
+
+
+def test_w2_v9_an_identical_duplicate_is_idempotent(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    h = rhist(w.sicp, m1)
+    for tag in ("B1", "B2", "B3"):
+        rrig.real(tag, h)
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    assert rrig.until(lambda: fresh(rrig, "S") is not None)
+    rrig.clock.advance(61)
+    assert rrig.until(lambda: rrig.eng.rounds == 2 and fresh(rrig, "S") is not None)
+    assert kel(w, "S") == (1, x1.said) and not rows(w, b"hold:") and not rows(w, b"conflict:")
+
+
+def test_w2_v10_a_cut_during_the_scratch_replay_writes_nothing_and_closes_it(rrig, rhist, monkeypatch):
+    w = rrig.world
+    (x1, m1), (r2, m2), (rr2, mm2) = _a1(w)
+    _accepted(rrig, w, m1, sn=1)
+    replays = []
+    init = watchrotation.Replayer.__init__
+
+    def spy(self, *pa, **kw):
+        init(self, *pa, **kw)
+        replays.append(self)
+    monkeypatch.setattr(watchrotation.Replayer, "__init__", spy)
+    again(rrig, "B1", w.sicp, m1, m2, scripted=True)
+    again(rrig, "B2", w.sicp, m1, mm2, scripted=True)
+    rrig.until(lambda: len(replays) == 2, limit=3000)
+    rrig.tick()
+    assert not all(r.done for r in replays)
+    rrig.clock.advance(1)
+    rrig.drop("S")
+    rrig.tick()
+    assert all(r.closed for r in replays) and rrig.eng.clients(w.S) == 0
+    assert not rows(w, b"hold:") and not rows(w, b"conflict:") and rrig.eng.status(w.S) == "idle"
+    for h in rrig.__dict__.get("made", []):
+        h.close()
+
+
+def test_w2_v10_a_crash_before_the_hold_commit_leaves_nothing_and_is_found_again(rrig, chain3, monkeypatch):
+    w = rrig.world
+    (x1, m1), (x2, m2), (x3, m3) = chain3
+    r2, mr = cutB1addB3(w, x1.said)
+    again(rrig, "B2", m1, mr)
+    _crashAt(monkeypatch, EvidenceEngine, "_persistPair")
+    with pytest.raises(Crash):
+        rrig.tick(3000)
+    assert not rows(w, b"hold:") and evkey(w, w.S, 2, r2.said) not in rows(w, b"event:")
+    monkeypatch.undo()
+    rrig.restart()
+    assert rrig.eng.status(w.S) != "held"
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    assert held(rrig).reason == "recovery"
+
+
+def test_w2_v10_a_crash_after_the_rotation_pending_commit_quarantines_on_restart(rrig, rhist, monkeypatch):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said)
+    full = rhist(w.sicp, m1, m2)
+    for tag in ("B1", "B2", "B3"):
+        rrig.real(tag, full)
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    real = Kevery.processEvent
+
+    def crashing(self, serder, *pa, **kw):
+        if serder.ilk == Ilks.rot:
+            raise Crash("rot")
+        return real(self, serder, *pa, **kw)
+    monkeypatch.setattr(Kevery, "processEvent", crashing)
+    with pytest.raises(Crash):
+        rrig.tick(3000)
+    assert rows(w, b"pending:") == {f"pending:{w.S}".encode(): dict(said=r2.said, sn=2)}
+    monkeypatch.undo()
+    rrig.restart()
+    assert rrig.eng.status(w.S) == "quarantined" and kel(w, "S") == (1, x1.said)
+
+
+def test_w2_v10_an_acceptance_that_does_not_match_the_snapshot_quarantines(rrig, rhist, monkeypatch):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said)
+    full = rhist(w.sicp, m1, m2)
+    for tag in ("B1", "B2", "B3"):
+        rrig.real(tag, full)
+    rrig.real("B4", rhist())
+    real = watchrotation.kevSnapshot
+    monkeypatch.setattr(watchrotation, "kevSnapshot",                   # the library state disagrees in bt
+                        lambda kever: watchrotation.Snapshot(**{**real(kever).__dict__, "bt": 1}))
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.status(w.S) == "quarantined", limit=3000)
+    assert rrig.eng.cause(w.S) == "quarantine:snapshot" and rows(w, b"pending:")
+
+
+def _heldStore(rrig, chain3):
+    w = rrig.world
+    (x1, m1), (x2, m2), (x3, m3) = chain3
+    r2, mr = cutB1addB3(w, x1.said)
+    again(rrig, "B2", m1, mr)
+    rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
+    return r2
+
+
+def _put(w, key, value):
+    env = w.hby.db.env
+    with env.begin(write=True) as txn:
+        wdb = env.open_db(b"w1.", txn=txn, create=False)
+        if value is None:
+            txn.delete(key, db=wdb)
+        else:
+            txn.put(key, value, db=wdb)
+
+
+def _doc(w, key):
+    return json.loads(w.rows()[key])
+
+
+V2_TAMPER = {                         # name -> (tamper, the refusal it must cause)
+    "unknown reason": lambda w, r2: _put(w, f"hold:{w.S}".encode(), watchserving._canonical(
+        {**_doc(w, f"hold:{w.S}".encode()), "reason": "other"})),
+    "a candidate row removed": lambda w, r2: _put(w, evkey(w, w.S, 2, r2.said), None),
+    "a second marker": lambda w, r2: _put(w, f"conflict:{w.S}".encode(), watchserving._canonical(
+        {k: v for k, v in _doc(w, f"hold:{w.S}".encode()).items() if k != "reason"})),
+    "the marker removed": lambda w, r2: _put(w, f"hold:{w.S}".encode(), None),
+    "a forged candidate signature": lambda w, r2: _put(w, evkey(w, w.S, 2, r2.said), watchserving._canonical(
+        {**_doc(w, evkey(w, w.S, 2, r2.said)), "sigers": [KEYS[2].sign(r2.raw, index=0).qb64]})),
+    "an unpinned source": lambda w, r2: _put(w, evkey(w, w.S, 2, r2.said), watchserving._canonical(
+        {**_doc(w, evkey(w, w.S, 2, r2.said)), "sources": [w.X]})),
+}
+
+
+V2_REFUSAL = {"unknown reason": "invalid hold", "a candidate row removed": "does not name its candidates",
+              "a second marker": "two markers", "the marker removed": "two candidates without a marker",
+              "a forged candidate signature": "invalid signatures", "an unpinned source": "invalid event sources"}
+
+
+@pytest.mark.parametrize("name", sorted(V2_TAMPER))
+def test_w2_v10_held_evidence_is_verified_at_startup(rrig, chain3, name):
+    w = rrig.world
+    r2 = _heldStore(rrig, chain3)
+    V2_TAMPER[name](w, r2)
+    rrig.eng.close()
+    w.reopen()
+    with pytest.raises(WatcherPolicyError, match=V2_REFUSAL[name]):
+        WatchService(hby=w.hby, hab=w.hab, diagnostic=rrig.codes.append, clock=rrig.clock.now,
+                     monotonic=rrig.clock.monotonic, rotation=True)
+
+
+def test_w2_v10_a_hold_row_in_a_v1_store_is_refused(rig, histories):
+    w = rig.world
+    _put(w, f"hold:{w.O}".encode(), watchserving._canonical(
+        dict(dt="2026-01-01T00:00:00.000000+00:00", left="E" + "a" * 43, reason="recovery", right="E" + "b" * 43,
+             sn=1)))
+    rig.eng.close()
+    w.reopen()
+    with pytest.raises(WatcherPolicyError) as refused:
+        WatchService(hby=w.hby, hab=w.hab, diagnostic=rig.codes.append, clock=rig.clock.now,
+                     monotonic=rig.clock.monotonic, rotation=True)
+    assert "binding" not in str(refused.value)          # refused for the row, as before W-142
+
+
+def _badR2(w, x1, fault):
+    r2, m2 = cutB1addB3(w, x1.said)
+    if fault == "an invalid extra receipt":
+        dom = _dom(m2)
+        forged = w.rhab("B4").sign(ser=r2.raw, indexed=True, indices=[1])[0]     # B4 is not B3, index 1
+        return bytes(eventing.messagize(r2, sigers=dom.sigers, wigers=list(dom.wigers) + [forged]))
+    if fault == "a duplicate receipt index":
+        dom = _dom(m2)
+        return bytes(eventing.messagize(r2, sigers=dom.sigers, wigers=list(dom.wigers) + [dom.wigers[0]]))
+    if fault == "no ondex":
+        return w.msg(r2, 1, ("B2", 0), ("B3", 1), ondex=False)
+    raise AssertionError(fault)
+
+
+R2_FAULTS = {"an invalid extra receipt": "source:witness signature",
+             "a duplicate receipt index": "source:witness signature",
+             "no ondex": "source:commitment proof"}
+
+
+@pytest.mark.parametrize("fault", sorted(R2_FAULTS))
+def test_w2_v2_an_invalid_rotation_frame_fails_without_promotion_or_latch(rrig, rhist, fault):
+    w = rrig.world
+    x1, m1 = S1(w)
+    bad = _badR2(w, x1, fault)
+    rrig.real("B1", rhist(w.sicp, m1))
+    for tag in ("B2", "B3"):
+        rrig.scripted(tag, lambda head: body(w.sicp, m1, bad))
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S) == R2_FAULTS[fault]
+    assert kel(w, "S")[0] == 0 and not rows(w, b"event:") and not rows(w, b"hold:") and not rows(w, b"conflict:")
+
+
+def test_w2_v3_cutting_every_witness_pauses_and_stays_unavailable(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2 = eventing.rotate(pre=w.S, keys=[KEYS[1].verfer.qb64], dig=x1.said, sn=2, isith="1", ndigs=[H(2)],
+                         nsith="1", toad=0, wits=[w.B1, w.B2], cuts=[w.B1, w.B2], adds=[], kind=Kinds.json)
+    m2 = w.msg(r2, 1)
+    for tag in ("B1", "B2"):
+        rrig.scripted(tag, lambda head: body(w.sicp, m1, m2))
+    rrig.real("B3", rhist())
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.status(w.S) == "paused", limit=2000)
+    assert rrig.eng.cause(w.S) == "paused:no witnesses" and kel(w, "S")[0] == 0 and fresh(rrig, "S") is None
+
+
+def test_w2_v2_a_rotation_below_its_own_receipt_threshold_never_advances(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    r2, m2 = cutB1addB3(w, x1.said, receipts=(("B2", 0),))    # one of bt=2 under [B2, B3]
+    for tag in ("B1", "B2", "B3"):
+        rrig.scripted(tag, lambda head: body(w.sicp, m1, m2))
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+    rrig.until(lambda: rrig.eng.cause(w.S) is not None, limit=2000)
+    assert rrig.eng.cause(w.S) == "threshold" and kel(w, "S")[0] == 0 and not rows(w, b"event:")
