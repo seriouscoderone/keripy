@@ -209,3 +209,246 @@ def test_v5_unchanged_witness_recovery_passes_both_runs_and_still_holds():
 ])
 def test_classification_never_switches_history_and_latches_only_two_complete_rotations(case, expect):
     assert wr.classify(**case) == expect
+
+
+# --- binding v2 and the offline prepareRotation ---------------------------------------------------
+
+import json  # noqa: E402
+
+from keri.app import habbing, watchserving as ws  # noqa: E402
+from keri.core.signing import Salter, Signer  # noqa: E402
+
+from tests.app.test_watch_service import (World, Served, _ingest, _good, _raw, freePort)  # noqa: E402,F401
+
+J = Signer(raw=bytes(range(32)), transferable=False).verfer.qb64     # the fifth disposable pin (#6290)
+
+
+def v2doc(doc, extra):
+    """doc as a v2 binding whose single subject adds extra pins."""
+    out = json.loads(json.dumps(doc))
+    out["v"] = 2
+    for s in out["subjects"]:
+        s["extra"] = sorted(extra, key=lambda x: x["aid"])
+    return out
+
+
+def pinned(*names):
+    ports = dict(A=6101, B=6102, D=6103, F=6104)
+    aids = dict(A=A, B=B, D=D, F=F)
+    return [dict(aid=aids[n], port=ports[n]) for n in names]
+
+
+def g2binding():
+    """A binding over the G-2 world: inception witnesses A and B."""
+    doc = _good()
+    doc["subjects"][0]["witnesses"] = pinned("A", "B")
+    doc["subjects"][0]["oobi"] = f"http://127.0.0.1:6101/oobi/{doc['subjects'][0]['oid']}/witness/{A}"
+    return doc
+
+
+def test_v1_decoding_is_unchanged_and_v2_needs_the_explicit_opt_in():
+    v1 = _raw(g2binding())
+    assert ws.decodeBinding(v1) == ws.decodeBinding(v1, rotation=True)
+    assert ws.decodeBinding(v1).subjects[0].extra == ()
+    v2 = _raw(v2doc(g2binding(), pinned("D", "F")))
+    with pytest.raises(ws.WatcherPolicyError, match="unsupported binding version"):
+        ws.decodeBinding(v2)
+    b = ws.decodeBinding(v2, rotation=True)
+    assert b.v == 2 and b.subjects[0].extra == tuple(ws.Witness(**x) for x in pinned("D", "F"))
+    assert b.subjects[0].pins == tuple(ws.Witness(**x) for x in pinned("A", "B", "D", "F"))
+    assert ws._encodeBinding(b) == ws._canonical(json.loads(v2))
+
+
+def _bad(change):
+    doc = v2doc(g2binding(), pinned("D", "F"))
+    change(doc, doc["subjects"][0])
+    return doc
+
+
+BAD_V2 = {
+    "five pins (J on 6105)": lambda d, s: s.__setitem__("extra", sorted(pinned("D", "F") + [dict(aid=J, port=6105)],
+                                                                         key=lambda x: x["aid"])),
+    "extra not sorted": lambda d, s: s.__setitem__("extra", sorted(pinned("D", "F"), key=lambda x: x["aid"],
+                                                                   reverse=True)),
+    "extra repeats a pin": lambda d, s: s.__setitem__("extra", pinned("A")),
+    "extra port reused": lambda d, s: s.__setitem__("extra", [dict(aid=D, port=6101)]),
+    "extra on the http port": lambda d, s: s.__setitem__("extra", [dict(aid=D, port=d["http_port"])]),
+    "extra is the controller": lambda d, s: s.__setitem__("extra", [dict(aid=d["controller"], port=6103)]),
+    "extra is the subject": lambda d, s: s.__setitem__("extra", [dict(aid=s["oid"], port=6103)]),
+    "extra missing": lambda d, s: s.pop("extra"),
+    "extra field": lambda d, s: s["extra"][0].__setitem__("x", 1),
+    "extra not a list": lambda d, s: s.__setitem__("extra", {}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_V2))
+def test_v2_pins_are_closed_and_separate_and_at_most_four(name):
+    with pytest.raises(ws.WatcherPolicyError) as refused:
+        ws.decodeBinding(_raw(_bad(BAD_V2[name])), rotation=True)
+    assert "unsupported binding version" not in str(refused.value)     # refused for its pins, not its version
+
+
+def test_four_pins_including_the_inception_witnesses_decode():
+    b = ws.decodeBinding(_raw(v2doc(g2binding(), pinned("D", "F"))), rotation=True)
+    assert len(b.subjects[0].pins) == 4
+
+
+# a real provisioned root with one extra pin, B3
+
+def addWitness(world, tag="B3"):
+    """An accepted nontransferable witness with its exact loopback location in W's store."""
+    rhby = habbing.Habery(name=f"r{tag}", temp=True, salt=Salter(raw=b"w142-extra-p%04d" % len(world.remotes)).qb64)
+    world.remotes[tag] = (rhby, rhby.makeHab(name=tag, transferable=False))
+    world.ports[tag] = freePort()
+    _ingest(world.hby.db, world.rhab(tag).msgOwnInception(framed=True))
+    _ingest(world.hby.db, world.rhab(tag).makeLocScheme(url=f"http://127.0.0.1:{world.ports[tag]}/"))
+    return dict(aid=world.rhab(tag).pre, port=world.ports[tag])
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = World(tmp_path)
+    yield w
+    w.close()
+
+
+def prepare(world, extra=None, budget=1000, prior=None):
+    extra = extra if extra is not None else {}
+    subjects = {s.oid: extra.get(s.oid, []) for s in (prior or ws.readWatcherPolicy(world.hby.db)).subjects}
+    return wr.prepareRotation(db=world.hby.db, priorBinding=prior or ws.readWatcherPolicy(world.hby.db),
+                              subjects=subjects, budget=budget)
+
+
+def test_prepare_rotation_stages_the_v2_binding_and_changes_nothing_else(world):
+    world.provision()
+    b1 = ws.readWatcherPolicy(world.hby.db)
+    pin = addWitness(world)
+    before = world.rows()
+    b2 = prepare(world, {world.O: [pin]})
+    after = world.rows()
+    assert set(after) == set(before) and {k for k in after if after[k] != before[k]} == {b"binding"}
+    assert b2.v == 2 and b2.epoch != b1.epoch and ws._Epoch.match(b2.epoch)
+    for old, new in zip(b1.subjects, b2.subjects):
+        assert (new.oid, new.inception_said, new.oobi, new.witnesses) == (old.oid, old.inception_said, old.oobi,
+                                                                         old.witnesses)
+    assert b2.subject(world.O).extra == (ws.Witness(**pin),) and b2.subject(world.O2).extra == ()
+    assert (b2.aid, b2.controller, b2.grant_said, b2.root, b2.http_port) == (b1.aid, b1.controller, b1.grant_said,
+                                                                           b1.root, b1.http_port)
+    with pytest.raises(ws.WatcherPolicyError):                 # older readers refuse v2
+        ws.checkWatcherProvisioned(db=world.hby.db)
+    assert ws.checkWatcherProvisioned(db=world.hby.db, rotation=True) == b2
+    world.reopen()                                               # durable across reopen
+    assert ws.readWatcherPolicy(world.hby.db, rotation=True) == b2
+
+
+def test_prepare_rotation_after_a_cut_keeps_the_cut_row(world):
+    served = Served(world)
+    assert served.add()[0].status == 204 and served.cut(1.0)[0].status == 204
+    cut = world.rows()[world.watchKey()]
+    pin = addWitness(world)
+    prepare(world, {world.O: [pin]})
+    assert world.rows()[world.watchKey()] == cut
+
+
+def _enabled(world):
+    Served(world).add()
+
+
+def _pending(world):
+    world.provision()
+    _put(world, f"pending:{world.O}".encode(), dict(said=world.rhab("O").kever.serder.said, sn=1))
+
+
+def _conflict(world):
+    world.provision()
+    _put(world, f"conflict:{world.O}".encode(), dict(dt="2026-01-01T00:00:00.000000+00:00", left="E" + "a" * 43,
+                                                      right="E" + "b" * 43, sn=1))
+
+
+def _unknown(world):
+    world.provision()
+    _put(world, b"mystery", dict(x=1))
+
+
+def _put(world, key, doc):
+    env = world.hby.db.env
+    with env.begin(write=True) as txn:
+        txn.put(key, ws._canonical(doc), db=env.open_db(b"w1.", txn=txn, create=False))
+
+
+REFUSALS = {"an enabled subscription": (_enabled, "subscription is enabled"),
+            "a pending marker": (_pending, "pending, conflict or hold"),
+            "a conflict latch": (_conflict, "pending, conflict or hold"),
+            "an unknown row": (_unknown, "unknown row")}
+
+
+@pytest.mark.parametrize("name", sorted(REFUSALS))
+def test_prepare_rotation_refuses_and_keeps_everything_on(world, name):
+    setup, reason = REFUSALS[name]
+    setup(world)
+    pin = addWitness(world)
+    prior = ws.readWatcherPolicy(world.hby.db)
+    before = world.rows()
+    with pytest.raises(ws.WatcherPolicyError, match=reason):
+        prepare(world, {world.O: [pin]}, prior=prior)
+    assert world.rows() == before
+
+
+def test_prepare_rotation_refuses_a_stale_prior_binding_a_small_budget_and_bad_pins(world):
+    world.provision()
+    pin = addWitness(world)
+    prior = ws.readWatcherPolicy(world.hby.db)
+    before = world.rows()
+    stale = ws.Binding(**{**prior.__dict__, "epoch": "0" * 32})
+    with pytest.raises(ws.WatcherPolicyError, match="prior binding"):
+        prepare(world, {world.O: [pin]}, prior=stale)
+    with pytest.raises(ws.WatcherPolicyError, match="budget"):
+        prepare(world, {world.O: [pin]}, budget=1)
+    with pytest.raises(ws.WatcherPolicyError, match="location"):          # no accepted location for the pin
+        prepare(world, {world.O: [dict(aid=J, port=6105)]})
+    with pytest.raises(ws.WatcherPolicyError, match="subjects"):
+        wr.prepareRotation(db=world.hby.db, priorBinding=prior, subjects={world.O: [pin]}, budget=1000)
+    more = [addWitness(world, f"B{n}") for n in (4, 5, 6)]
+    with pytest.raises(ws.WatcherPolicyError, match="too many pins"):      # five pins for O
+        prepare(world, {world.O: [pin] + more})
+    assert world.rows() == before
+
+
+def test_prepare_rotation_refuses_a_v2_prior_binding(world):
+    world.provision()
+    pin = addWitness(world)
+    b2 = prepare(world, {world.O: [pin]})
+    with pytest.raises(ws.WatcherPolicyError, match="prior binding"):
+        wr.prepareRotation(db=world.hby.db, priorBinding=b2, subjects={s.oid: [] for s in b2.subjects}, budget=1000)
+
+
+def test_prepare_rotation_revalidates_accepted_history_and_refuses_escrowed_events(tmp_path):
+    from tests.app.test_watch_evidence import EvWorld
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    w = EvWorld(tmp_path / "a")
+    try:
+        w.provision()
+        s1, m1 = w.ixn(sn=1, prior=w.said())
+        s2, m2 = w.ixn(sn=2, prior=s1.said)
+        _ingest(w.hby.db, m1 + m2)
+        assert w.hby.db.kevers[w.O].sn == 2
+        pin = addWitness(w)
+        need = 3 + 1 + len(w.rows())                                     # O's three events, O2's one, each row
+        with pytest.raises(ws.WatcherPolicyError, match="budget"):
+            prepare(w, {w.O: [pin]}, budget=need - 1)
+        assert prepare(w, {w.O: [pin]}, budget=need).v == 2
+    finally:
+        w.close()
+    w = EvWorld(tmp_path / "b")
+    try:
+        w.provision()
+        s1, m1 = w.ixn(sn=1, prior=w.said())
+        s2, m2 = w.ixn(sn=2, prior=s1.said)
+        _ingest(w.hby.db, m2)                                            # out of order: escrowed
+        before = w.rows()
+        with pytest.raises(ws.WatcherPolicyError, match="escrowed"):
+            prepare(w, {w.O: [addWitness(w)]})
+        assert w.rows() == before
+    finally:
+        w.close()

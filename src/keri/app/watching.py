@@ -20,7 +20,7 @@ from .watchserving import (WatchService, WatcherPolicyError, EvidenceDoer, Reply
 logger = ogler.getLogger()
 
 
-def setupWatcher(*, hby, hab, httpHost, httpPort, owner, diagnostic):
+def setupWatcher(*, hby, hab, httpHost, httpPort, owner, diagnostic, rotation=False):
     """Assemble the W1 standalone watcher over admitted, borrowed handles.
 
     Requires the open persistent V2 Habery of one completely provisioned
@@ -31,7 +31,8 @@ def setupWatcher(*, hby, hab, httpHost, httpPort, owner, diagnostic):
     no receipt, query, OOBI resolution, mailbox, registry or TEL component.
     The HTTP servant and wrapper are registered with owner on construction and
     nothing binds here. The driver prepends HaberyDoer; one Doist owns
-    recurrence.
+    recurrence. rotation (default False) opts in to a P8-W v2 binding and its
+    subject rotation; without it a v2 binding is refused.
 
     Returns:
         doers (list): [contained HTTP server doer, EvidenceDoer, ReplyDoer]"""
@@ -48,7 +49,7 @@ def setupWatcher(*, hby, hab, httpHost, httpPort, owner, diagnostic):
         raise ValueError("watcher needs an open persistent V2 Habery")
     if hby.habs.get(getattr(hab, "pre", None)) is not hab:
         raise WatcherPolicyError("hab is not this habery's identifier")
-    service = WatchService(hby=hby, hab=hab, diagnostic=diagnostic)
+    service = WatchService(hby=hby, hab=hab, diagnostic=diagnostic, rotation=rotation)
     checkWatcherStores(hby=hby, binding=service.binding)
     if service.binding.http_port != httpPort:
         raise ValueError("httpPort is not the bound location")

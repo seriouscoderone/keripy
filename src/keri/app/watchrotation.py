@@ -438,3 +438,214 @@ class DualReplay:
         while self.step():
             pass
         return self
+
+
+# --- the offline v1 -> v2 conversion ---------------------------------------------------------------
+
+def prepareRotation(*, db, priorBinding, subjects, budget):
+    """Converts a stopped watcher's v1 binding to P8-W v2, offline, under the
+    caller's existing exclusive watcher lease and full custody fence. Never
+    called at startup and never unattended.
+
+    Requires the stored binding to be exactly priorBinding at v=1, every
+    subscription cut or never enabled, and no pending, conflict, hold or
+    unaccepted evidence, no escrowed event of any subject and no unknown or
+    noncanonical row. Revalidates from zero under the v2 rules: the local
+    identifier, root and grant, every subject's inception and every extra
+    pin's accepted key and exact loopback location, every stored update,
+    query and clock row, and each subject's accepted KEL and FEL from its
+    inception, together with every retained evidence row, within budget.
+    Then, in one Baser transaction that first compares the binding and every
+    scanned row again, replaces only the binding: same fields and subjects,
+    a fresh random epoch and each subject's extra pins sorted by aid. Syncs
+    and revalidates before returning. Any refusal changes nothing.
+
+    Parameters:
+        db (Baser): the open writable Baser of the watcher root
+        priorBinding (Binding): the v1 binding the caller read under custody
+        subjects (dict): oid -> list of {aid, port} extra pins, every oid once
+        budget (int): the most KEL events plus rows to revalidate
+
+    Returns:
+        binding (Binding): the stored v2 binding"""
+    import secrets
+    import lmdb
+    from . import watchserving as ws
+
+    if type(budget) is not int or budget < 1:
+        raise ws.WatcherPolicyError("invalid budget")
+    if not isinstance(priorBinding, ws.Binding) or priorBinding.v != 1:
+        raise ws.WatcherPolicyError("prior binding is not v1")
+    try:
+        priorRaw = ws._encodeBinding(priorBinding)
+    except Exception:
+        raise ws.WatcherPolicyError("prior binding is not v1") from None
+    if not isinstance(subjects, dict) or set(subjects) != {s.oid for s in priorBinding.subjects}:
+        raise ws.WatcherPolicyError("subjects do not match the binding")
+    items = _rows(db)
+    stored = dict(items).get(ws.BindingKey)
+    if stored != priorRaw or ws.readWatcherPolicy(db) != priorBinding:
+        raise ws.WatcherPolicyError("prior binding is not the stored binding")
+
+    doc = json_loads(priorRaw)
+    doc["v"] = 2
+    doc["epoch"] = secrets.token_hex(16)
+    for s in doc["subjects"]:
+        extra = subjects[s["oid"]]
+        if not isinstance(extra, list) or not all(isinstance(x, dict) for x in extra):
+            raise ws.WatcherPolicyError("invalid extra pins")
+        s["extra"] = sorted((dict(x) for x in extra), key=lambda x: str(x.get("aid")))
+    raw = ws._canonical(doc)
+    binding = ws.decodeBinding(raw, rotation=True)
+    raw = ws._encodeBinding(binding)
+
+    spent = 0
+
+    def spend(n=1):
+        nonlocal spent
+        spent += n
+        if spent > budget:
+            raise ws.WatcherPolicyError("budget exhausted")
+
+    ws._checkLocal(db, binding)
+    ws.checkGrant(db, binding)
+    for s in binding.subjects:
+        ws._checkSubject(db, binding, s)
+    shim = _Shim(binding)
+    snaps = {s.oid: _history(db, s, spend) for s in binding.subjects}
+    usage = 0
+    for key, value in items:
+        spend()
+        usage += len(key) + len(value)
+        if key == ws.BindingKey:
+            continue
+        if key == ws.ClockKey:
+            ws.WatchService._decodeClock(shim, value)
+        elif key.startswith(b"watch:"):
+            oid = ws.WatchService._watchOid(shim, key)
+            row = ws.WatchService._decodeRow(value)
+            try:
+                kind, rowOid, us, serder = ws.WatchService._verifyFrame(shim, ws._unb64(row["frame"]))
+            except ws._Refusal:
+                raise ws.WatcherPolicyError("stored update does not verify") from None
+            if (rowOid != oid or serder.said != row["said"] or serder.ked["dt"] != row["dt"]
+                    or (kind == "add") != row["enabled"]):
+                raise ws.WatcherPolicyError("stored update inconsistent")
+            if row["enabled"]:
+                raise ws.WatcherPolicyError("a subscription is enabled")
+        elif key.startswith(b"query:"):
+            ws.WatchService._watchOid(shim, key, b"query")
+            ws.WatchService._decodeQuery(value)
+        elif key.startswith(b"event:"):
+            _retained(db, binding, snaps, key, value)
+        elif key.startswith((b"pending:", b"conflict:", b"hold:")):
+            raise ws.WatcherPolicyError("pending, conflict or hold evidence")
+        else:
+            raise ws.WatcherPolicyError("unknown row")
+    if usage - len(priorRaw) + len(raw) > ws.Quota - ws.Reserve or len(items) > ws.MaxRows:
+        raise ws.WatcherPolicyError("quota")
+
+    env = db.env
+    try:
+        with env.begin(write=True) as txn:
+            wdb = env.open_db(ws.PolicyDb, txn=txn, create=False)
+            if [(bytes(k), bytes(v)) for k, v in txn.cursor(db=wdb)] != items:
+                raise ws.WatcherPolicyError("rows changed")
+            txn.put(ws.BindingKey, raw, db=wdb)
+        env.sync(True)
+    except lmdb.Error:
+        raise ws.WatcherPolicyError("binding not replaced") from None
+    if ws._encodeBinding(ws.checkWatcherProvisioned(db=db, rotation=True)) != raw:
+        raise ws.WatcherPolicyError("binding not durable")
+    return binding
+
+
+def json_loads(raw):
+    import json
+    return json.loads(raw)
+
+
+class _Shim:
+    """The binding and limits WatchService's own row and update verifiers read."""
+
+    def __init__(self, binding):
+        from . import watchserving as ws
+        self.binding = binding
+        self.BodyMax = ws.WatchService.BodyMax
+        self.JsonDepth = ws.WatchService.JsonDepth
+
+
+def _rows(db):
+    import lmdb
+    from . import watchserving as ws
+    try:
+        with db.env.begin() as txn:
+            wdb = db.env.open_db(ws.PolicyDb, txn=txn, create=False)
+            return [(bytes(k), bytes(v)) for k, v in txn.cursor(db=wdb)]
+    except lmdb.Error:
+        raise ws.WatcherPolicyError("reservation unreadable") from None
+
+
+def _history(db, subject, spend):
+    """The verified snapshots of one subject's accepted KEL from its pinned
+    inception: one event per sequence number, FEL in KEL order, inception and
+    interactions only (all a v1 watcher advances), no escrowed event."""
+    from . import watchserving as ws
+    oid = subject.oid
+    kever = db.kevers.get(oid)
+    if kever is None:
+        raise ws.WatcherPolicyError("subject not accepted")
+    for name in _Escrows:
+        if any(True for _ in getattr(db, name).getTopItemIter(keys=(oid,))):
+            raise ws.WatcherPolicyError("escrowed subject events")
+    pins = {x.aid for x in subject.pins}
+    snaps = []
+    for sn in range(kever.sn + 1):
+        spend()
+        digs = [d.decode() if isinstance(d, bytes) else d for d in db.kels.getIter(keys=oid, on=sn)]
+        if len(digs) != 1 or db.fels.get(keys=oid, on=sn) != digs[0]:
+            raise ws.WatcherPolicyError("unsupported history")
+        serder = db.evts.get(keys=(oid, digs[0]))
+        sigers, wigers = db.sigs.get(keys=(oid, digs[0])), db.wigs.get(keys=(oid, digs[0]))
+        if serder is None or not sigers:
+            raise ws.WatcherPolicyError("missing evidence")
+        try:
+            if sn == 0:
+                if serder.said != subject.inception_said:
+                    raise Invalid("inception")
+                snaps.append(snapshotOf(serder, sigers, wigers, pins=pins).snapshot)
+            elif serder.ilk != Ilks.ixn:
+                raise Unsupported(serder.ilk)
+            else:
+                snaps.append(transition(snaps[-1], serder, sigers, wigers, pins=pins).snapshot)
+        except Outcome:
+            raise ws.WatcherPolicyError("unsupported history") from None
+    return snaps
+
+
+def _retained(db, binding, snaps, key, value):
+    """A retained W1 event row: canonical, for an accepted interaction, its
+    signatures and receipts valid under that event's own snapshot."""
+    from . import watchserving as ws
+    try:
+        _, oid, sn, said = key.decode("ascii").split(":")
+        sn = int(sn)
+    except ValueError:
+        raise ws.WatcherPolicyError("unknown row") from None
+    doc = ws._strictJson(value, ws.RowMax)
+    subject = binding.subject(oid)
+    if subject is None or ws._canonical(doc) != value or not 0 < sn < len(snaps[oid]) or snaps[oid][sn].said != said:
+        raise ws.WatcherPolicyError("unaccepted evidence")
+    ws._keys(doc, ("first_dt", "raw", "sigers", "sources", "wigers"))
+    serder = db.evts.get(keys=(oid, said))
+    if serder is None or ws._unb64(doc["raw"]) != bytes(serder.raw):
+        raise ws.WatcherPolicyError("unaccepted evidence")
+    from ..core import Siger
+    try:
+        sigers = [Siger(qb64=t) for t in doc["sigers"]]
+        wigers = [Siger(qb64=t) for t in doc["wigers"]]
+        verifyEvent(snaps[oid][sn - 1], serder, sigers, wigers, pins={x.aid for x in subject.pins})
+    except Exception:
+        raise ws.WatcherPolicyError("invalid evidence") from None
+    if not set(doc["sources"]) <= {x.aid for x in subject.pins}:
+        raise ws.WatcherPolicyError("invalid evidence")

@@ -85,6 +85,12 @@ class Subject:
     inception_said: str
     oobi: str
     witnesses: tuple
+    extra: tuple = ()                 # P8-W v2 only: enrolled pins beyond the inception witnesses
+
+    @property
+    def pins(self):
+        """Every pinned witness of O: the inception witnesses, then extra."""
+        return tuple(self.witnesses) + tuple(self.extra)
 
 
 @dataclass(frozen=True)
@@ -207,18 +213,25 @@ def _unb64(text):
 
 # --- the binding ---------------------------------------------------------------------------
 
-def decodeBinding(raw):
+def decodeBinding(raw, *, rotation=False):
     """Returns an immutable Binding from the strict UTF-8 JSON policy value, or
     raises WatcherPolicyError. The object is closed: exactly the binding keys,
     1–8 subjects unique and ordered by oid, each with 1–4 witnesses in their
     verified inception order, distinct nontransferable witness identifiers
     apart from W, C and every subject, and distinct pinned loopback ports
     (one port per witness everywhere, none equal to the HTTP port). Each oobi
-    is the exact label of a listed witness and is never fetched."""
+    is the exact label of a listed witness and is never fetched.
+
+    Only v=1 decodes unless rotation opts in to P8-W v=2, whose subjects each
+    add a required extra list of {aid,port} pins sorted by aid: 1–4 distinct
+    pins per subject counting the inception witnesses, under the same
+    separation rules. Every other field is v1's."""
     doc = _strictJson(raw, BindingMax)
     _keys(doc, _BindingKeys)
-    if type(doc["v"]) is not int or doc["v"] != 1 or doc["role"] != "watcher":
+    if (type(doc["v"]) is not int or doc["v"] not in ((1, 2) if rotation else (1,))
+            or doc["role"] != "watcher"):
         raise WatcherPolicyError("unsupported binding version or role")
+    v = doc["v"]
     root = _str(doc["root"])
     if not root:
         raise WatcherPolicyError("invalid root")
@@ -234,7 +247,7 @@ def decodeBinding(raw):
         raise WatcherPolicyError("invalid subjects")
     out, ports = [], {}
     for s in subjects:
-        _keys(s, ("oid", "inception_said", "oobi", "witnesses"))
+        _keys(s, ("oid", "inception_said", "oobi", "witnesses") + (("extra",) if v == 2 else ()))
         oid = _str(s["oid"], _Qb64)
         wits = s["witnesses"]
         if type(wits) is not list or not 1 <= len(wits) <= MaxWitnesses:
@@ -243,9 +256,21 @@ def decodeBinding(raw):
         for x in wits:
             _keys(x, ("aid", "port"))
             ws.append(Witness(aid=_str(x["aid"], _Qb64), port=_int(x["port"], 1, 65535)))
-        if len({x.aid for x in ws}) != len(ws) or len({x.port for x in ws}) != len(ws):
+        extra = []
+        if v == 2:
+            if type(s["extra"]) is not list:
+                raise WatcherPolicyError("invalid extra pins")
+            for x in s["extra"]:
+                _keys(x, ("aid", "port"))
+                extra.append(Witness(aid=_str(x["aid"], _Qb64), port=_int(x["port"], 1, 65535)))
+            if [x.aid for x in extra] != sorted({x.aid for x in extra}):
+                raise WatcherPolicyError("extra pins not sorted and unique")
+            if len(ws) + len(extra) > MaxWitnesses:
+                raise WatcherPolicyError("too many pins")
+        pins = ws + extra
+        if len({x.aid for x in pins}) != len(pins) or len({x.port for x in pins}) != len(pins):
             raise WatcherPolicyError("witnesses not distinct")
-        for x in ws:
+        for x in pins:
             if x.aid in (aid, controller) or x.port == httpPort or ports.setdefault(x.aid, x.port) != x.port:
                 raise WatcherPolicyError("witness not separate")
         m = _Oobi.match(_str(s["oobi"]))
@@ -253,7 +278,7 @@ def decodeBinding(raw):
                 or Witness(aid=m.group(3), port=int(m.group(1))) not in ws):
             raise WatcherPolicyError("oobi is not a listed witness label")
         out.append(Subject(oid=oid, inception_said=_str(s["inception_said"], _Qb64), oobi=s["oobi"],
-                           witnesses=tuple(ws)))
+                           witnesses=tuple(ws), extra=tuple(extra)))
     oids = [s.oid for s in out]
     if oids != sorted(set(oids)):
         raise WatcherPolicyError("subjects not sorted and unique")
@@ -261,7 +286,7 @@ def decodeBinding(raw):
         raise WatcherPolicyError("subject not separate")
     if len(set(ports.values())) != len(ports):
         raise WatcherPolicyError("witness ports not distinct")
-    return Binding(v=1, role="watcher", root=root, root_dev=_int(doc["root_dev"]), root_ino=_int(doc["root_ino"]),
+    return Binding(v=v, role="watcher", root=root, root_dev=_int(doc["root_dev"]), root_ino=_int(doc["root_ino"]),
                    name=name, base=base, alias=alias, aid=aid, http_port=httpPort, controller=controller,
                    grant_said=_str(doc["grant_said"], _Qb64), epoch=_str(doc["epoch"], _Epoch),
                    subjects=tuple(out))
@@ -271,7 +296,9 @@ def _encodeBinding(b):
     doc = dict(v=b.v, role=b.role, root=b.root, root_dev=b.root_dev, root_ino=b.root_ino, name=b.name, base=b.base,
                alias=b.alias, aid=b.aid, http_port=b.http_port, controller=b.controller, grant_said=b.grant_said,
                epoch=b.epoch, subjects=[dict(oid=s.oid, inception_said=s.inception_said, oobi=s.oobi,
-                                             witnesses=[dict(aid=x.aid, port=x.port) for x in s.witnesses])
+                                             witnesses=[dict(aid=x.aid, port=x.port) for x in s.witnesses],
+                                             **({"extra": [dict(aid=x.aid, port=x.port) for x in s.extra]}
+                                                if b.v == 2 else {}))
                                         for s in b.subjects])
     raw = _canonical(doc)
     if len(raw) > BindingMax:
@@ -289,7 +316,7 @@ def _present(env, txn, name):
     return True
 
 
-def readWatcherPolicy(db):
+def readWatcherPolicy(db, *, rotation=False):
     """Returns the Binding in db's w1. reservation, or None when the named
     database is absent. Opens with create=False in a read transaction only.
     Presence with a missing, empty or corrupt binding, presence alongside the
@@ -310,7 +337,7 @@ def readWatcherPolicy(db):
         raise WatcherPolicyError("store also carries a mailbox reservation")
     if not raw:
         raise WatcherPolicyError("policy reservation empty")
-    return decodeBinding(raw)
+    return decodeBinding(raw, rotation=rotation)
 
 
 def assertNotWatcher(db):
@@ -439,6 +466,14 @@ def _checkSubject(db, b, s):
         loc = db.locs.get(keys=(x.aid, "http"))
         if loc is None or loc.url != f"http://127.0.0.1:{x.port}/":
             raise WatcherPolicyError("witness location is not the pinned loopback")
+    for x in s.extra:                       # v2: each extra pin as for the inception witnesses
+        try:
+            _soleKey(db, x.aid)
+        except WatcherPolicyError:
+            raise WatcherPolicyError("extra pin has no accepted location") from None
+        loc = db.locs.get(keys=(x.aid, "http"))
+        if loc is None or loc.url != f"http://127.0.0.1:{x.port}/" or db.locs.get(keys=(x.aid, "tcp")) is not None:
+            raise WatcherPolicyError("extra pin location is not the pinned loopback")
 
 
 def _checkStores(db, b):
@@ -496,10 +531,11 @@ def provisionWatcher(*, db, binding):
     return b
 
 
-def checkWatcherProvisioned(*, db):
+def checkWatcherProvisioned(*, db, rotation=False):
     """Returns the Binding of a completely provisioned watcher Baser: the w1.
-    reservation without m1policy., and every piece of binding evidence."""
-    b = readWatcherPolicy(db)
+    reservation without m1policy., and every piece of binding evidence. A v2
+    binding is refused unless rotation opts in."""
+    b = readWatcherPolicy(db, rotation=rotation)
     if b is None:
         raise WatcherPolicyError("not provisioned")
     _checkStores(db, b)
@@ -575,7 +611,9 @@ class WatchService:
         hby (Habery), hab (Hab): the admitted open Habery and bound W
         diagnostic (callable): sink for fixed codes
         clock (callable): UTC microseconds
-        monotonic (callable): monotonic seconds"""
+        monotonic (callable): monotonic seconds
+        rotation (bool): opt in to a P8-W v2 binding and its subject rotation;
+            off, a v2 binding is refused and every subject keeps W1 behavior"""
 
     BodyMax = 32768
     JsonDepth = 12
@@ -584,14 +622,17 @@ class WatchService:
     RepliesMax = 8              # pending state replies, one per tuple
     ReplyTime = 5.0             # seconds from acceptance to a signed reply
 
-    def __init__(self, *, hby, hab, diagnostic, clock=None, monotonic=None):
+    def __init__(self, *, hby, hab, diagnostic, clock=None, monotonic=None, rotation=False):
         if not callable(diagnostic):
             raise TypeError("diagnostic must be callable")
+        if type(rotation) is not bool:
+            raise TypeError("rotation must be a bool")
+        self.rotation = rotation
         self.hby, self.hab, self.db = hby, hab, hby.db
         self.diagnostic = diagnostic
         self.clock = clock if clock is not None else _nowMicros
         self.monotonic = monotonic if monotonic is not None else time.monotonic
-        self.binding = checkWatcherProvisioned(db=self.db)
+        self.binding = checkWatcherProvisioned(db=self.db, rotation=rotation)
         if getattr(hab, "pre", None) != self.binding.aid or hby.habs.get(hab.pre) is not hab:
             raise WatcherPolicyError("hab is not the bound watcher identifier")
         self.raw = _encodeBinding(self.binding)
