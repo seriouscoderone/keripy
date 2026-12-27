@@ -2396,3 +2396,32 @@ def test_w2_v9_an_interaction_against_a_rotation_is_held_in_either_order(rrig, r
     rrig.until(lambda: rrig.eng.status(w.S) == "held", limit=3000)
     assert held(rrig) == watchevidence.Hold(2, first[0].said, second[0].said, "precedence")
     assert rrig.eng.conflict(w.S) is None and kel(w, "S")[0] == 0
+
+
+
+def _ixnPair(rrig, rhist):
+    w = rrig.world
+    x1, m1 = S1(w)
+    xa, ma = w.ixn("S", sn=2, prior=x1.said, key=0, data=[dict(branch="left")], receipts=(("B1", 0), ("B2", 1)))
+    xb, mb = w.ixn("S", sn=2, prior=x1.said, key=0, data=[dict(branch="right")], receipts=(("B1", 0), ("B2", 1)))
+    rrig.real("B1", rhist(w.sicp, m1, ma))
+    rrig.real("B2", rhist(w.sicp, m1, mb))
+    rrig.real("B3", rhist())
+    rrig.real("B4", rhist())
+    rrig.enroll("S")
+
+
+def test_w2_v10_a_hold_may_use_the_reserve(rrig, rhist, monkeypatch):
+    _ixnPair(rrig, rhist)
+    monkeypatch.setattr(watchserving, "Quota", rrig.svc.usage + watchserving.Reserve)   # only the reserve is left
+    rrig.until(lambda: rrig.eng.status(rrig.world.S) == "held", limit=3000)
+    assert rows(rrig.world, b"hold:") and rrig.svc.fault is None
+
+
+def test_w2_v10_a_lost_hold_faults_the_service(rrig, rhist, monkeypatch):
+    _ixnPair(rrig, rhist)
+    monkeypatch.setattr(watchserving, "Quota", rrig.svc.usage + 100)                     # not even the reserve
+    rrig.until(lambda: rrig.svc.fault is not None, limit=3000)
+    assert "watcher.policy.fault" in rrig.codes and not rows(rrig.world, b"hold:")
+    with pytest.raises(WatcherPolicyError):
+        rrig.svc.check()
