@@ -168,9 +168,11 @@ def _group(db, pre):
 def _body(db, pre, said):
     """The stored inception (pre, said), or None, accepted only when it is
     exactly the canonical serialization of its own fields: the stored bytes
-    are copied inside one readonly transaction, parsed without the library's
-    verifier (which logs the body on failure), then rebuilt with every said
-    and the size recomputed. Any difference, a changed field under the
+    are copied inside one readonly transaction, parsed, then rebuilt with
+    every said and the size recomputed. Both steps pass verify=False
+    explicitly: the library verifier logs the whole body on failure, and
+    Serder defaults to verify=True on the sad path too. The byte comparison
+    is the integrity check. Any difference, a changed field under the
     original digest, trailing bytes, or an unparseable row, is an invalid
     state. Coordinates are compared by the caller."""
     from ...core.serdering import SerderKERI
@@ -182,7 +184,7 @@ def _body(db, pre, said):
         return None
     try:
         serder = SerderKERI(raw=bytearray(stored), verify=False)
-        rebuilt = SerderKERI(sad=dict(serder.sad), makify=True)
+        rebuilt = SerderKERI(sad=dict(serder.sad), makify=True, verify=False)
     except (KeriError, ValueError, TypeError, KeyError, IndexError, UnicodeError):
         raise _invalid() from None
     if bytes(rebuilt.raw) != stored or bytes(serder.raw) != stored:
