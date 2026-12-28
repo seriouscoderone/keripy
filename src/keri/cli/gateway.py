@@ -21,12 +21,35 @@ below fails closed with ``TypeError``. Nothing registers capabilities at
 run time.
 
 Binding contract for ``keri.cli.group_capability``. Importing it must open
-and load nothing.
+and load nothing: no store, scheduler or service module, so anything that
+needs ``services.identifiers`` (``KeystoreSelector`` included) is made on
+the first ``bind()``.
 
 * ``DESCRIPTOR``: a ``Descriptor`` whose id is ``groups.inception``.
-* ``bind()``: returns ``(request_type, builder)``. ``request_type`` is a
-  frozen dataclass subclass of ``OperationRequest``.
-  ``builder(request, *, credential, lock_root)`` returns an ``Operation``.
+* ``bind()``: returns ``(request_type, builder)``, the same request type on
+  every call. ``request_type`` is a frozen dataclass subclass of
+  ``OperationRequest`` with a ``keystore`` field holding a
+  ``KeystoreSelector``.
+* ``builder(request, *, credential, lock_root)`` returns an ``Operation``
+  whose claims are exactly the shared read claims of that keystore's
+  Keeper and Baser (``services.identifiers.read_access``).
+
+Every admitted sample is bound to its target. Under the lease, before the
+operation's factory runs, the gateway resolves the keystore's Keeper and
+Baser selections again and compares them with the leased claims. A
+different selection is target drift: the sample is refused as a conflict
+(``INVALID_STATE``, resource type keystore, no path) before any store is
+opened, and nothing is repaired. The path is not pinned atomically:
+``storage.ReadSession.open`` resolves the selection once more when it opens
+each store. Under ADR-015's assumptions (cooperating writers, stable
+trusted directories) nothing can change the selection in between, because
+a writer that would create or replace either store needs an exclusive
+lease on the same claims, which this sample holds shared.
+
+One sample runs at a time in a process (ADR-015). A sample attempted while
+another is running fails fast: busy (``KEYSTORE_BUSY``), or interrupted or
+timed out when its own budget has already stopped. It never waits, and it
+builds and opens nothing. A new sample may follow once the first returns.
 
 Discovery is inert. It imports no store, scheduler, service or adapter
 module, so the manifest is constant metadata. The tests check the list
@@ -34,9 +57,11 @@ descriptor field by field against the typed request it describes
 (``services.identifiers.ListRequest`` and ``LIST_FIELDS``). Store, service
 and runner modules are imported only when an admitted request is invoked.
 """
+import dataclasses
 import importlib
 import importlib.util
 import re
+import threading
 import typing
 from dataclasses import dataclass, fields, is_dataclass
 from types import MappingProxyType
@@ -58,6 +83,13 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 _PRISTINE = Observation(local="unchanged", network="not-started", cleanup="complete", stage="bootstrap",
                         aid=None, sn=None, said=None)
+# The runner reports cleanup itself once it has closed what the sample owned.
+_UNOPENED = Observation(local="unchanged", network="not-started", cleanup="unknown", stage="bootstrap",
+                        aid=None, sn=None, said=None)
+
+# One serialized sample per process (ADR-015): held from operation build to
+# the runner's return, after cleanup and lease release. Never waited on.
+_SAMPLE = threading.Lock()
 
 
 def _plain_int(value):
@@ -222,8 +254,10 @@ def _group_binding(module):
     request_type, builder = bound
     if (not isinstance(request_type, type) or not is_dataclass(request_type)
             or not issubclass(request_type, OperationRequest)
-            or not request_type.__dataclass_params__.frozen or not callable(builder)):
-        raise TypeError("bind() must return a frozen OperationRequest dataclass and a callable builder")
+            or not request_type.__dataclass_params__.frozen or not callable(builder)
+            or "keystore" not in {f.name for f in fields(request_type)}):
+        raise TypeError("bind() must return a frozen OperationRequest dataclass with a keystore field "
+                        "and a callable builder")
     return request_type, builder
 
 
@@ -231,10 +265,52 @@ def _group_binding(module):
 # Invocation
 # ---------------------------------------------------------------------------
 
-def _refusal(code, **details):
-    return ServiceOutcome(value=None, failure=ServiceFailure(kind="invalid_input", code=code,
-                                                             public_details=details),
+def _refusal(code, kind="invalid_input", **details):
+    return ServiceOutcome(value=None, failure=ServiceFailure(kind=kind, code=code, public_details=details),
                           observation=_PRISTINE)
+
+
+def _overlap(budget):
+    """The outcome of a sample attempted while another one runs here: the
+    attempt's own stop comes first, in the runner's preflight order."""
+    if budget.cancel.requested:
+        return _refusal("INTERRUPTED", "interrupted")
+    if budget.expired():
+        return _refusal("OPERATION_TIMEOUT", "deadline")
+    return _refusal("KEYSTORE_BUSY", "busy")
+
+
+def _bound(operation, selector):
+    """The operation with its factory bound to the claimed target. The
+    claims must be exactly the shared reads of the keystore's Keeper and
+    Baser. Under the lease, before the factory runs, both selections are
+    resolved again; any difference from the claims records the drift
+    refusal, and the factory, which is what opens stores, never runs."""
+    from ..app.keeping import Keeper
+    from ..db.basing import Baser
+    from .services.identifiers import KeystoreSelector
+    from .services.locking import lock_identity
+    from .services.storage import resolve_store_path
+    from .services.types import AccessMode, Operation
+    if type(operation) is not Operation or type(selector) is not KeystoreSelector:
+        raise TypeError("a builder must return an Operation for a KeystoreSelector target")
+    claims = operation.access.claims
+    stores = {"ks": Keeper, "db": Baser}
+    if (sorted(c.kind for c in claims) != sorted(stores)
+            or any(c.mode is not AccessMode.READ for c in claims)):
+        raise TypeError("an admitted operation must claim exactly the keystore's Keeper and Baser for reading")
+    factory = operation.factory
+
+    def bound(scope):
+        for claim in claims:
+            path = resolve_store_path(stores[claim.kind], name=selector.name, base=selector.base).path
+            if path != claim.path or lock_identity(path=path) != claim.identity:
+                scope.record(ServiceOutcome(value=None, failure=ServiceFailure(
+                    kind="invalid_state", code="INVALID_STATE", public_details={"resource_type": "keystore"}),
+                    observation=_UNOPENED))
+                return []
+        return factory(scope)
+    return dataclasses.replace(operation, factory=bound)
 
 
 def _declared(field):
@@ -279,7 +355,8 @@ def invoke(*, version, capability, request, credential, policy, budget):
     invalid_input outcome. ``policy`` and ``budget`` come from trusted
     composition, so a wrong type is a TypeError. The budget is passed on
     unchanged, so every attempt of a caller shares one deadline and one
-    cancellation."""
+    cancellation. One sample runs at a time in a process; an overlapping
+    one fails fast without building anything."""
     from .services.types import ExecutionBudget, RunPolicy
     if type(policy) is not RunPolicy:
         raise TypeError("policy must be a RunPolicy")
@@ -309,5 +386,10 @@ def invoke(*, version, capability, request, credential, policy, budget):
     from ..app.keeping import Keeper
     from .common.runtime import installation_lock_root
     from .services import runtime
-    operation = builder(admitted, credential=credential, lock_root=installation_lock_root(Keeper))
-    return runtime.execute(operation, policy=policy, budget=budget)
+    if not _SAMPLE.acquire(blocking=False):
+        return _overlap(budget)
+    try:
+        operation = builder(admitted, credential=credential, lock_root=installation_lock_root(Keeper))
+        return runtime.execute(_bound(operation, admitted.keystore), policy=policy, budget=budget)
+    finally:
+        _SAMPLE.release()

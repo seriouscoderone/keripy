@@ -123,6 +123,16 @@ def _add_identifier(name, alias, pre, member):
         db.close()
 
 
+@pytest.fixture
+def absent(monkeypatch):
+    """The reserved group module is unavailable in this process, whatever
+    the installed tree holds: a None entry in sys.modules is how the import
+    system marks a module as not importable, and find_spec then reports
+    None (the layout before D ships)."""
+    monkeypatch.setitem(sys.modules, BINDING, None)
+    assert importlib.util.find_spec(BINDING) is None
+
+
 # ---------------------------------------------------------------------------
 # Child processes
 # ---------------------------------------------------------------------------
@@ -187,7 +197,7 @@ def _child(root, *argv, src=SRC, mode="kli", env=None, timeout=120):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("offer", [(1,), (1, 2), (3, 2, 1)])
-def test_g2_discovery_selects_version_1_from_any_offer_containing_it(offer):
+def test_g2_discovery_selects_version_1_from_any_offer_containing_it(absent, offer):
     manifest = gateway.discover(versions=offer)
     assert isinstance(manifest, gateway.Manifest) and manifest.version == 1
     assert [d.id for d in manifest.descriptors] == ["identifiers.list"]
@@ -209,7 +219,7 @@ def test_g2_discovery_and_invocation_are_keyword_only():
         gateway.invoke(1, "identifiers.list", request(), None, _policy(), runtime.begin_budget(_policy()))
 
 
-def test_g2_manifest_and_descriptors_are_frozen_constant_records():
+def test_g2_manifest_and_descriptors_are_frozen_constant_records(absent):
     manifest = gateway.discover(versions=(1,))
     (desc,) = manifest.descriptors
     assert (desc.id, desc.revision, desc.effect, desc.view, desc.events, desc.interactions) == \
@@ -223,7 +233,7 @@ def test_g2_manifest_and_descriptors_are_frozen_constant_records():
     assert PASSCODE not in text and "/" not in text.replace("n/a", "")
 
 
-def test_g2_list_descriptor_is_generated_from_the_typed_request():
+def test_g2_list_descriptor_is_generated_from_the_typed_request(absent):
     (desc,) = gateway.discover(versions=(1,)).descriptors
     names = [f.name for f in desc.inputs]
     assert names == ["keystore.name", "keystore.base", "verbose", "limit", "cursor", "fields"]
@@ -258,7 +268,8 @@ def test_g2_invoke_rechecks_the_version_before_any_operation(scratch, counted, v
 
 @pytest.mark.parametrize("capability", ["identifiers.status", "IDENTIFIERS.LIST", "", None, "identifiers.list ",
                                         "keri.cli.commands.list", "groups.inception", 1])
-def test_g2_unknown_or_disabled_capability_is_unsupported_before_any_operation(scratch, counted, capability):
+def test_g2_unknown_or_disabled_capability_is_unsupported_before_any_operation(scratch, counted, absent,
+                                                                                capability):
     build("t")
     assert refused(invoke(request(), capability=capability), "UNSUPPORTED_CAPABILITY") == {}
     assert counted.builds == [] and counted.factories == 0
@@ -334,7 +345,7 @@ def test_g2_policy_and_budget_are_trusted_composition_types(scratch, counted):
     assert counted.builds == []
 
 
-def test_g1_g2_an_admitted_sample_runs_one_operation_equal_to_the_direct_read(scratch, counted):
+def test_g1_g2_an_admitted_sample_runs_one_operation_equal_to_the_direct_read(scratch, counted, absent):
     build("t", aliases=("a1", "a2", "a3"), group=True, interact=1)
     req = request(verbose=True)
     via = invoke(req)
@@ -364,19 +375,16 @@ def test_g2_paging_through_the_gateway_walks_the_view_once(scratch, counted):
 # G2 · the reserved first-party group binding
 # ---------------------------------------------------------------------------
 
+# Importing the binding stays inert like discovery itself: the request type
+# needs services.identifiers (lmdb, hio, keri.app), so it is made on first bind().
 _GOOD_BINDING = '''
+import dataclasses
 from dataclasses import dataclass
 from keri.cli import gateway
 from keri.cli.services.types import OperationRequest
 
 SEEN = []
-
-
-@dataclass(frozen=True, kw_only=True)
-class GroupRequest(OperationRequest):
-    operation: str = "groups.inception"
-    sn: int = 0
-
+_TYPES = []
 
 DESCRIPTOR = gateway.Descriptor(id="groups.inception", summary="fake group observation", view="record",
                                 inputs=(gateway.FieldDef(name="sn", type="integer", default=0),), outputs=())
@@ -386,12 +394,43 @@ class Reached(Exception):
     pass
 
 
+def _request_type():
+    if not _TYPES:
+        from keri.cli.services.identifiers import KeystoreSelector
+
+        @dataclass(frozen=True, kw_only=True)
+        class GroupRequest(OperationRequest):
+            operation: str = "groups.inception"
+            keystore: KeystoreSelector
+            sn: int = 0
+        _TYPES.append(GroupRequest)
+    return _TYPES[0]
+
+
 def bind():
+    GroupRequest = _request_type()
+
     def builder(request, *, credential=None, lock_root=None):
         SEEN.append((request, credential, lock_root))
         raise Reached()
     return GroupRequest, builder
 '''
+
+
+# The same binding, whose builder returns a real Operation over the keystore's
+# read claims, transformed by CLAIMS (an expression over ``claims``).
+_OPERATION_BINDING = _GOOD_BINDING.replace("        raise Reached()\n", '''\
+        from keri.cli.services import identifiers as ids
+        from keri.cli.services.types import AccessMode, AccessProfile, Operation, ResourceClaim
+        claims = ids.read_access(request.keystore, lock_root).claims
+        claims = CLAIMS
+
+        def factory(scope):
+            SEEN.append("factory")
+            return []
+        return Operation(request=request, access=AccessProfile(claims=claims, lock_root=lock_root),
+                         factory=factory, finish=lambda scope: None)
+''')
 
 
 class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -410,14 +449,68 @@ class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         exec(compile(self.source, "<p9 binding>", "exec"), module.__dict__)
 
 
+def _group_request(mod):
+    return mod._request_type()
+
+
 @pytest.fixture
 def binding(monkeypatch):
-    assert BINDING not in sys.modules and importlib.util.find_spec(BINDING) is None   # C ships no group module
+    """Installs a synthetic reserved module in place of whatever the tree
+    holds (absent before D, D's own module after integration), and puts the
+    real state back afterwards, including the package attribute."""
+    import keri.cli as package
+    monkeypatch.delitem(sys.modules, BINDING, raising=False)
+    monkeypatch.delattr(package, "group_capability", raising=False)
+    installed = []
 
     def install(source):
         monkeypatch.setattr(sys, "meta_path", [_Finder(source), *sys.meta_path])
+        installed.append(source)
     yield install
-    sys.modules.pop(BINDING, None)
+    synthetic = sys.modules.pop(BINDING, None)
+    if synthetic is not None and getattr(package, "group_capability", None) is synthetic:
+        delattr(package, "group_capability")
+
+
+@pytest.fixture
+def overlaid(monkeypatch, tmp_path):
+    """Ships a real keri.cli.group_capability file on the package path (a
+    scratch directory, never the tree under test), as D will; restores the
+    package path, the module table and the package attribute afterwards."""
+    import keri.cli as package
+    monkeypatch.delitem(sys.modules, BINDING, raising=False)
+    monkeypatch.delattr(package, "group_capability", raising=False)
+
+    def ship(source):
+        overlay = tmp_path / "overlay"
+        overlay.mkdir()
+        (overlay / "group_capability.py").write_text(source)
+        monkeypatch.setattr(package, "__path__", [str(overlay), *package.__path__])
+        importlib.invalidate_caches()
+    yield ship
+    shipped = sys.modules.get(BINDING)
+    if shipped is not None and str(tmp_path) in (getattr(shipped, "__file__", "") or ""):
+        del sys.modules[BINDING]
+        if getattr(package, "group_capability", None) is shipped:
+            delattr(package, "group_capability")
+
+
+def test_g2_a_shipped_group_module_is_published_and_simulated_absence_still_wins(scratch, counted, monkeypatch,
+                                                                                  overlaid):
+    build("t")
+    overlaid(_GOOD_BINDING)
+    assert importlib.util.find_spec(BINDING) is not None
+    assert [d.id for d in gateway.discover(versions=(1,)).descriptors] == ["identifiers.list", "groups.inception"]
+    mod = importlib.import_module(BINDING)
+    with pytest.raises(mod.Reached):
+        invoke(_group_request(mod)(keystore=sel()), capability="groups.inception")
+    with monkeypatch.context() as m:              # the absent layout, simulated over a real module
+        m.setitem(sys.modules, BINDING, None)
+        assert [d.id for d in gateway.discover(versions=(1,)).descriptors] == ["identifiers.list"]
+        assert refused(invoke(request(), capability="groups.inception"), "UNSUPPORTED_CAPABILITY") == {}
+        assert len(listed(invoke(request()))["identifiers"]) == 1
+    assert sys.modules[BINDING] is mod and len(mod.SEEN) == 1 and len(counted.builds) == 1
+    _free(scratch)
 
 
 def test_g1_the_capability_table_is_closed():
@@ -429,13 +522,12 @@ def test_g1_the_capability_table_is_closed():
     assert [n for n in dir(gateway) if re.search(r"regist|plugin|^add_|^load_|^enable", n, re.I)] == []
 
 
-def test_g2_without_the_group_module_only_group_is_disabled(scratch, counted):
-    assert importlib.util.find_spec(BINDING) is None
+def test_g2_without_the_group_module_only_group_is_disabled(scratch, counted, absent):
     build("t")
     assert refused(invoke(request(), capability="groups.inception"), "UNSUPPORTED_CAPABILITY") == {}
     assert counted.builds == []
     listed(invoke(request()))
-    assert len(counted.builds) == 1 and BINDING not in sys.modules
+    assert len(counted.builds) == 1 and sys.modules[BINDING] is None
 
 
 def test_g2_a_present_group_module_adds_its_fixed_descriptor_and_dispatch(scratch, counted, binding):
@@ -444,12 +536,13 @@ def test_g2_a_present_group_module_adds_its_fixed_descriptor_and_dispatch(scratc
     assert [d.id for d in gateway.discover(versions=(1,)).descriptors] == ["identifiers.list", "groups.inception"]
     mod = importlib.import_module(BINDING)
     with pytest.raises(mod.Reached):
-        invoke(mod.GroupRequest(sn=0), capability="groups.inception")
+        invoke(_group_request(mod)(keystore=sel(), sn=0), capability="groups.inception")
     ((req, credential, lock_root),) = mod.SEEN
-    assert type(req) is mod.GroupRequest and req.sn == 0 and credential is None and lock_root == scratch.lock_root
+    assert type(req) is mod._request_type() and req.sn == 0 and credential is None and lock_root == scratch.lock_root
     assert refused(invoke(request(), capability="groups.inception"), "INVALID_REQUEST") == {}
-    assert refused(invoke(mod.GroupRequest(), capability="identifiers.list"), "INVALID_REQUEST") == {}
+    assert refused(invoke(_group_request(mod)(keystore=sel()), capability="identifiers.list"), "INVALID_REQUEST") == {}
     assert len(mod.SEEN) == 1 and counted.builds == []
+    assert len(listed(invoke(request()))["identifiers"]) == 1     # a builder that raised left no sample held
 
 
 def test_g2_a_broken_group_module_is_never_swallowed(scratch, counted, binding):
@@ -469,7 +562,8 @@ def test_g2_a_broken_group_module_is_never_swallowed(scratch, counted, binding):
     ("discover", _GOOD_BINDING.replace("DESCRIPTOR = ", "UNUSED = ")),
     ("invoke", _GOOD_BINDING.replace("return GroupRequest, builder", "return dict, builder")),
     ("invoke", _GOOD_BINDING.replace("return GroupRequest, builder", "return GroupRequest, None")),
-    ("invoke", _GOOD_BINDING.replace("def bind():", "def unbound():"))])
+    ("invoke", _GOOD_BINDING.replace("def bind():", "def unbound():")),
+    ("invoke", _GOOD_BINDING.replace("            keystore: KeystoreSelector\n", ""))])
 def test_g2_a_malformed_group_binding_fails_closed(scratch, counted, binding, stage, source):
     build("t")
     binding(source)
@@ -481,8 +575,69 @@ def test_g2_a_malformed_group_binding_fails_closed(scratch, counted, binding, st
     else:
         assert [d.id for d in gateway.discover(versions=(1,)).descriptors][-1] == "groups.inception"
         with pytest.raises(TypeError):
-            invoke(importlib.import_module(BINDING).GroupRequest(), capability="groups.inception")
+            mod = importlib.import_module(BINDING)
+            kw = {"keystore": sel()} if "keystore" in {f.name for f in dataclasses.fields(mod._request_type())} else {}
+            invoke(mod._request_type()(**kw), capability="groups.inception")
     assert counted.builds == [] and len(getattr(sys.modules.get(BINDING), "SEEN", [])) == 0
+
+
+def test_g2_a_bound_operation_runs_under_the_keystore_read_claims(scratch, counted, binding):
+    build("t")
+    binding(_OPERATION_BINDING.replace("CLAIMS", "claims"))
+    mod = importlib.import_module(BINDING)
+    outcome = invoke(_group_request(mod)(keystore=sel()), capability="groups.inception")
+    assert len(mod.SEEN) == 2 and mod.SEEN[1] == "factory"     # built once, rechecked under lease, entered
+    assert refused(outcome, "NO_TERMINAL_RESULT", "internal") == {}
+    _free(scratch)
+
+
+_SWAPPED = "tuple(dataclasses.replace(c, kind={'ks': 'db', 'db': 'ks'}[c.kind]) for c in claims)"
+_FORGED = "tuple(dataclasses.replace(c, identity=c.identity[::-1]) for c in claims)"
+
+
+@pytest.mark.parametrize("claims", [
+    "tuple(dataclasses.replace(c, mode=AccessMode.WRITE) for c in claims)",
+    "claims[:1]",
+    "()",
+    "claims + (dataclasses.replace(claims[0], kind='reg', path=claims[0].path + '-reg', identity='0' * 64),)",
+    _SWAPPED,
+    _FORGED])
+def test_g2_a_bound_operation_must_claim_exactly_the_keystore_for_reading(scratch, counted, binding, claims):
+    """A builder breaking the contract fails closed: a wrong claim set is a
+    TypeError before anything is leased; claims whose paths are not the
+    keystore's own selections, or whose lock identities are not those
+    paths' own (a lease that would not exclude the keystore's writers), are
+    refused under the lease as drift."""
+    build("t")
+    binding(_OPERATION_BINDING.replace("CLAIMS", claims))
+    mod = importlib.import_module(BINDING)
+    if claims in (_SWAPPED, _FORGED):
+        outcome = invoke(_group_request(mod)(keystore=sel()), capability="groups.inception")
+        assert refused(outcome, "INVALID_STATE", "invalid_state") == {"resource_type": "keystore"}
+    else:
+        with pytest.raises(TypeError):
+            invoke(_group_request(mod)(keystore=sel()), capability="groups.inception")
+    assert len(mod.SEEN) == 1 and "factory" not in mod.SEEN and counted.builds == []
+    assert len(listed(invoke(request()))["identifiers"]) == 1
+    _free(scratch)
+
+
+def test_g2_the_installed_layout_publishes_what_it_ships():
+    """No simulation: the manifest of the tree under test. Before D ships
+    only list is published; once keri.cli.group_capability exists, its
+    descriptor must be published after list, through a valid binding, and
+    its import must stay inert (the headless test checks that)."""
+    present = importlib.util.find_spec(BINDING) is not None
+    manifest = gateway.discover(versions=(1,))
+    ids_ = [d.id for d in manifest.descriptors]
+    if not present:
+        assert ids_ == ["identifiers.list"]
+        return
+    mod = importlib.import_module(BINDING)
+    assert ids_ == ["identifiers.list", "groups.inception"]
+    assert manifest.descriptors[1] is mod.DESCRIPTOR
+    request_type, builder = gateway._group_binding(mod)
+    assert "keystore" in {f.name for f in dataclasses.fields(request_type)} and callable(builder)
 
 
 # ---------------------------------------------------------------------------
@@ -526,8 +681,12 @@ def test_g1_static_import_boundaries():
     ui = ("keri.cli.commands", "keri.cli.kli", "keri.cli.common.catalog", "keri.cli.common.outputting",
           "keri.cli.common.terming", "keri.cli.common.displaying", "keri.cli.common.parsing",
           "keri.cli.common.existing", "keri.cli.common.secrets", "argparse", "curses", "tty", "termios",
-          "readline", "getpass", "socket", "subprocess", "threading", "signal", "os.environ")
+          "readline", "getpass", "socket", "subprocess", "signal", "os.environ", "multiprocessing",
+          "concurrent", "asyncio", "_thread")
     assert [m for m, _ in names if _under(m, ui)] == []
+    # threading supplies only the one process-wide sample lock: no thread is ever started
+    assert {m for m, _ in names if _under(m, ("threading",))} <= {"threading", "threading.Lock"}
+    assert "Thread(" not in source.read_text() and "Timer(" not in source.read_text()
     tree = ast.parse(source.read_text())
     top = [m for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom))
            for m, _ in _imports_of(node, "keri.cli")]
@@ -565,7 +724,13 @@ class Closed:
     def __getattr__(self, name):
         raise AssertionError("stdin touched")
 sys.stdin = Closed()
-root, result = sys.argv[1], sys.argv[2]
+root, result, layout = sys.argv[1], sys.argv[2], sys.argv[3]
+BINDING = "keri.cli.group_capability"
+if layout == "absent":
+    sys.modules[BINDING] = None
+elif layout == "present":                  # a real module file on the package path, as D would ship it
+    import keri.cli
+    keri.cli.__path__.insert(0, sys.argv[4])
 # importing the keri package itself loads keri.kering and hio.help (baseline); the scheduler is hio.base
 heavy = ("lmdb", "hio.base", "hio.core", "keri.app", "keri.db", "keri.core", "keri.vdr", "keri.cli.services.identifiers",
          "keri.cli.services.runtime", "keri.cli.common")
@@ -614,20 +779,26 @@ with open(result, "w") as f:
 """
 
 
-def test_g1_headless_invocation_needs_no_ui_tty_stdin_network_or_output(scratch, tmp_path):
+@pytest.mark.parametrize("layout", ["absent", "present", "installed"])
+def test_g1_headless_invocation_needs_no_ui_tty_stdin_network_or_output(scratch, tmp_path, layout):
     build("t", aliases=("a1", "a2"))
-    result = tmp_path / "headless.json"
-    proc = subprocess.run([sys.executable, "-B", "-c", HEADLESS, str(tmp_path), str(result)], cwd=str(tmp_path),
-                          env=_env(tmp_path, SRC), stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
-                          start_new_session=True)
+    result, overlay = tmp_path / "headless.json", tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "group_capability.py").write_text(_GOOD_BINDING)
+    proc = subprocess.run([sys.executable, "-B", "-c", HEADLESS, str(tmp_path), str(result), layout, str(overlay)],
+                          cwd=str(tmp_path), env=_env(tmp_path, SRC), stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=120, start_new_session=True)
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"", b"")
     got = json.loads(result.read_text())
     assert got["source"].startswith(os.path.realpath(SRC) + os.sep)
-    assert got["descriptors"] == ["identifiers.list"]
+    group = layout == "present" or (layout == "installed" and importlib.util.find_spec(BINDING) is not None)
+    assert got["descriptors"] == ["identifiers.list", *(["groups.inception"] if group else [])]
     assert got["after_discovery"] == []             # discovery imports no store, scheduler, service or adapter
     assert got["ui"] == [] and got["events"] == []
     assert got["count"] == 2 and got["admitted"] == 1 and got["after_denied"] == 1
-    assert got["denied"] == ["INCOMPATIBLE_VERSION", "UNSUPPORTED_CAPABILITY", "INVALID_REQUEST"]
+    # a list request offered to the group capability: disabled without the module, the wrong type with it
+    assert got["denied"] == ["INCOMPATIBLE_VERSION", "INVALID_REQUEST" if group else "UNSUPPORTED_CAPABILITY",
+                             "INVALID_REQUEST"]
 
 
 # ---------------------------------------------------------------------------
@@ -898,9 +1069,113 @@ def test_g5_a_shell_stopped_while_blocked_leaves_no_lease_and_no_change(scratch,
     assert scratch.snapshot("t") == before
 
 
+@pytest.fixture
+def held_open(monkeypatch):
+    """Pauses the first admitted readonly open until released, so a second
+    sample can be attempted while the first one holds its stores."""
+    from keri.cli.services import storage
+    gate = types.SimpleNamespace(entered=threading.Event(), release=threading.Event(), opens=[])
+    real = storage.ReadSession.open
+
+    def open_(self, klas, **kw):
+        gate.opens.append((threading.get_ident(), klas.__name__))
+        if len(gate.opens) == 1:
+            gate.entered.set()
+            assert gate.release.wait(30)
+        return real(self, klas, **kw)
+    monkeypatch.setattr(storage.ReadSession, "open", open_)
+    return gate
+
+
+@pytest.mark.parametrize("stop", [None, "cancelled", "expired"])
+def test_g5_one_sample_per_process_a_concurrent_one_fails_fast(scratch, counted, held_open, stop):
+    build("t", aliases=("a1", "a2"))
+    box = {}
+    worker = threading.Thread(target=lambda: box.setdefault("first", invoke(request(), policy=_policy(
+        lock_timeout_s=0.0))))
+    worker.start()
+    try:
+        assert held_open.entered.wait(30)
+        policy = _policy(lock_timeout_s=30.0)
+        budget = runtime.begin_budget(policy)
+        if stop == "cancelled":
+            budget.cancel.mark()
+        elif stop == "expired":
+            now = time.monotonic()
+            budget = ExecutionBudget(started=now, deadline=now, cancel=Cancellation())
+        started = time.monotonic()
+        second = invoke(request(), policy=policy, budget=budget)
+        assert time.monotonic() - started < 5.0                      # fails fast; never waits on the first
+        code, kind = {None: ("KEYSTORE_BUSY", "busy"), "cancelled": ("INTERRUPTED", "interrupted"),
+                      "expired": ("OPERATION_TIMEOUT", "deadline")}[stop]
+        assert refused(second, code, kind) == {}
+        assert second.observation.local == "unchanged" and second.observation.cleanup == "complete"
+        assert len(counted.builds) == 1 and counted.factories == 1   # the second built and entered nothing
+    finally:
+        held_open.release.set()
+        worker.join(30)
+    assert not worker.is_alive() and len(listed(box["first"])["identifiers"]) == 2
+    assert {ident for ident, _ in held_open.opens} == {worker.ident}
+    assert len(listed(invoke(request()))["identifiers"]) == 2         # a later fresh sample succeeds
+    assert len(counted.builds) == 2 and counted.factories == 2
+    _free(scratch)
+
+
 # ---------------------------------------------------------------------------
 # G7 · security and data
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("moved", ["Keeper", "Baser", "both"])
+def test_g7_target_drift_under_the_lease_is_refused_before_any_open(scratch, counted, monkeypatch, tmp_path,
+                                                                    moved):
+    """Simulates a different canonical selection appearing between the
+    claim and the open (ADR-015: check the selected paths still match the
+    claims under lease, reject drift, never repair)."""
+    from keri.app.keeping import Keeper
+    from keri.cli.services import storage
+    from keri.db.basing import Baser
+    build("t")
+    before = scratch.snapshot("t")
+    elsewhere = str(tmp_path / "elsewhere")
+    opens = []
+    real_open, real_acquire = storage.ReadSession.open, Lease.acquire
+
+    def acquire(self, *args, **kwargs):
+        result = real_acquire(self, *args, **kwargs)
+        for klas in {"Keeper": (Keeper,), "Baser": (Baser,), "both": (Keeper, Baser)}[moved]:
+            monkeypatch.setattr(klas, "HeadDirPath", elsewhere)
+        return result
+
+    def open_(self, klas, **kw):
+        opens.append(klas.__name__)
+        return real_open(self, klas, **kw)
+    monkeypatch.setattr(Lease, "acquire", acquire)
+    monkeypatch.setattr(storage.ReadSession, "open", open_)
+    outcome = invoke(request())
+    assert refused(outcome, "INVALID_STATE", "invalid_state") == {"resource_type": "keystore"}
+    assert outcome.observation.local == "unchanged" and outcome.observation.cleanup == "complete"
+    assert opens == [] and len(counted.builds) == 1 and counted.factories == 0
+    assert not os.path.exists(elsewhere)                              # nothing repaired or created
+    monkeypatch.setattr(Lease, "acquire", real_acquire)
+    for klas in (Keeper, Baser):
+        monkeypatch.setattr(klas, "HeadDirPath", scratch.primary)
+    _free(scratch)                                                    # the lease was released
+    assert scratch.snapshot("t") == before
+    assert len(listed(invoke(request()))["identifiers"]) == 1
+
+
+def test_g7_drift_reaches_the_shell_as_a_conflict(scratch, cli, monkeypatch, tmp_path):
+    from keri.app.keeping import Keeper
+    build("t")
+    real_acquire = Lease.acquire
+
+    def acquire(self, *args, **kwargs):
+        result = real_acquire(self, *args, **kwargs)
+        monkeypatch.setattr(Keeper, "HeadDirPath", str(tmp_path / "elsewhere"))
+        return result
+    monkeypatch.setattr(Lease, "acquire", acquire)
+    rc, out, err = cli("list", "--name", "t", "--output", "json")
+    assert rc == 5 and json.loads(out)["error"]["code"] == "INVALID_STATE" and "elsewhere" not in out + err
 
 def test_g7_credentials_are_checked_by_the_service_and_never_echoed(scratch, counted):
     build("enc", bran=PASSCODE)
