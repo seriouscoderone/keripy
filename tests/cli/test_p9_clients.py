@@ -694,6 +694,8 @@ USAGE = [
     ("base-up", ["--name", "n", "--base", "..", "--pre", "P", "--said", "P"], "INVALID_ARGUMENT"),
     ("control", ["--name", "n\x1b[2J", "--pre", "P", "--said", "P"], "INVALID_ARGUMENT"),
     ("missing-value", ["--name", "n", "--pre", "P", "--said"], "INVALID_ARGUMENT"),
+    ("samples-huge", ["--name", "n", "--pre", "P", "--said", "P", "--samples", "9" * 5000], "INVALID_ARGUMENT"),
+    ("fd-huge", ["--name", "n", "--pre", "P", "--said", "P", "--passcode-fd", "9" * 5000], "INVALID_ARGUMENT"),
 ]
 PRE = "EKYLUMmNPZeEs77Zvclf0bSN5IN-mLfLpx2ySb-HDlk4"     # a well-formed digest; no store is ever reached
 
@@ -708,10 +710,22 @@ def test_g2_malformed_shell_input_is_usage_2_with_a_fixed_line_and_nothing_echoe
     assert out == b""
     m = ERR.match(err.decode())
     assert m and m.group(1) == code, err
-    for value in (WRONG, "not-a-digest", "\x1b", "/abs", "/x"):
+    for value in (WRONG, "not-a-digest", "\x1b", "/abs", "/x", "99999"):
         assert value not in err.decode()
     assert (counted.builds, counted.factories) == (0, 0)
     assert not os.path.exists(os.path.join(world.home, ".keri", "ks"))
+
+
+@pytest.mark.parametrize("value", ["9" * 5000, "0" * 5000, "1" + "0" * 4300])
+def test_g2_the_terminal_refuses_an_overlong_descriptor_number_as_usage_without_echo(value, world, capsysbinary,
+                                                                                     counted):
+    from keri.cli import terminal
+    assert terminal.main(["--name", "n", "--passcode-fd", value]) == 2
+    out, err = capsysbinary.readouterr()
+    assert out == b""
+    assert re.fullmatch(r"keri\.cli\.terminal: INVALID_ARGUMENT: [^\n]+\n", err.decode())
+    assert "0000" not in err.decode() and "9999" not in err.decode()
+    assert (counted.builds, counted.factories) == (0, 0)
 
 
 def test_g2_failure_kinds_map_to_the_frozen_exit_table():
@@ -993,6 +1007,54 @@ def crowded(world):
     return group
 
 
+STALE_CURSOR = "the listing is stale: type refresh to start again from page one"
+
+
+def test_g5_a_transient_failure_discards_the_list_cursor_until_a_fresh_first_page(world, crowded, ttys):
+    target = crowded.target
+    t = attach(ttys, world, "--name", target.name)
+    first = t.command("list")
+    assert "more: type next for the following page" in first
+    with crowded.hold():                                       # a failed refresh of page one
+        seen = t.command("refresh")
+        assert "busy:" in seen and "stale: view 1, sample 1, at " in seen
+    assert STALE_CURSOR in t.command("next")                   # the cursor from before the gap is gone
+    again = t.command("refresh")                               # a manual refresh takes page one again
+    assert "view 1, sample 3, at " in again and "more: type next for the following page" in again
+    assert "end of list" in t.command("next")                  # and only then the next page
+    second = t.command("list")
+    assert "view 2, sample 1" in second and "more: type next" in second
+    with crowded.hold():                                       # a failed next
+        seen = t.command("next")
+        assert "busy:" in seen and "stale: view 2, sample 1, at " in seen
+    assert STALE_CURSOR in t.command("next")
+    page = t.command("refresh")
+    assert "view 2, sample 3, at " in page and "more: type next for the following page" in page
+    assert "end of list" in t.command("next")                  # page two, then a failed refresh of it
+    with crowded.hold():
+        assert "busy:" in t.command("refresh")
+    page = t.command("refresh")
+    assert "view 2, sample 6, at " in page and "more: type next for the following page" in page   # page one
+    assert quit_(t) == 0
+
+
+def test_g5_a_new_view_whose_first_sample_fails_marks_the_previous_good_view_stale(world, crowded, ttys):
+    target = crowded.target
+    t = attach(ttys, world, "--name", target.name)
+    assert observed(t, group_cmd(target))["view"] == "1"
+    with crowded.hold():
+        seen = t.command("list")                               # a new view, busy before its first sample
+        assert "busy:" in seen
+        assert "stale: view 1, sample 1, at " in seen          # what is still on screen is marked stale
+        assert "no sample of this view has succeeded yet" in seen
+    page = t.command("refresh")                                # the refresh is of the new request
+    assert "identifiers of " in page and "view 2, sample 2, at " in page
+    with crowded.hold():
+        seen = t.command(group_cmd(target))
+        assert "stale: view 2, sample 2, at " in seen
+    assert quit_(t) == 0
+
+
 def test_g5_a_changed_target_starts_a_new_view_and_discards_the_old_cursor_and_eof_detaches(world, crowded, ttys):
     target = crowded.target
     t = attach(ttys, world, "--name", target.name)
@@ -1086,6 +1148,39 @@ def test_g2_a_capability_the_installation_does_not_offer_is_refused_by_both_clie
     assert "offered by this installation: identifiers.list (interface v1)" in help_
     assert "this installation does not offer groups.inception" in t.command(group_cmd(target))
     assert "identifiers of " in t.command("list")              # the list capability is unaffected
+    assert quit_(t) == 0
+
+
+@pytest.mark.parametrize("supply", ["a-line", "an-empty-open-pipe"])
+def test_g7_a_capability_not_offered_never_touches_the_borrowed_descriptor(world, pending, ttys, supply):
+    absent = {"P9_ABSENT": "keri.cli.group_capability"}
+    target = pending.target
+    line = b"disposable-line-that-must-stay-unread\n"
+    r, w = os.pipe()
+    if supply == "a-line":
+        os.write(w, line)
+        os.close(w)
+        w = None
+    try:
+        start = time.monotonic()
+        proc = subprocess.Popen([sys.executable, "-B", "-m", OBSERVE, *target_args(target), "--passcode-fd", str(r)],
+                                cwd=world.root, env=world.env(**absent), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=[r],
+                                start_new_session=True)
+        out, err = proc.communicate(timeout=DEADLINE)
+        assert time.monotonic() - start < FAST                 # refused at once: no wait on an empty pipe
+        assert (proc.returncode, out) == (2, b"")
+        assert ERR.match(err.decode()).group(1) == "UNSUPPORTED_CAPABILITY"
+        if w is None:
+            assert os.read(r, 4096) == line                    # the parent still holds the whole line
+    finally:
+        os.close(r)
+        if w is not None:
+            os.close(w)
+    t = attach(ttys, world, "--name", target.name, secret="disposable", env=absent)
+    assert "this installation does not offer groups.inception" in t.command(group_cmd(target))
+    os.set_blocking(t.secret_r, False)
+    assert os.read(t.secret_r, 4096) == b"disposable\n"       # the terminal did not read it either
     assert quit_(t) == 0
 
 
@@ -1288,6 +1383,26 @@ def test_g7_wrong_and_missing_credentials_are_refused_and_the_secret_never_appea
     logs = json.dumps(world.logged())
     for text in seen + [logs]:
         assert PASSCODE not in text and WRONG not in text
+
+
+def test_g7_an_untrusted_display_prefix_is_escaped_in_both_layouts(world, pending, ttys):
+    import dataclasses
+    target = pending.target
+    hostile = "malformed\x1b[31mPREFIX\u202eevil\x07"
+
+    def pin(db):
+        db.habs.pin(keys=target.pre, val=dataclasses.replace(db.habs.get(keys=target.pre), hid=hostile))
+    pending.tamper(pin)
+    t = attach(ttys, world, "--name", target.name, cols=120)
+    escaped = "malformed\\x1b[31mPREFIX\\u202eevil\\x07"
+    wide = t.command("list")
+    assert "  #  alias" in wide and escaped in wide
+    t.resize(40, 40)
+    narrow = t.command("list")
+    assert "prefix: " + escaped in narrow
+    for page in (wide, narrow):
+        assert not set(page) & {"\x1b", "\u202e", "\x07"}
+    assert quit_(t) == 0
 
 
 def test_g7_paths_node_roots_aliases_injected_controls_and_damaged_records(world, ttys):

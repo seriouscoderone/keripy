@@ -132,7 +132,9 @@ Three of those aliases were planted to attack the screen. One holds an ANSI
 colour sequence, one a Unicode line separator, and one a backslash. They are
 printed as the escapes `\x1b`, `\u2028` and `\\` rather than acted on. Bidi
 overrides, zero-width characters, tabs and every other control or format
-character are escaped the same way. Identifiers are never shortened. On a
+character are escaped the same way, in every displayed value, prefixes
+included. A valid prefix contains none of these characters, so it is shown
+unchanged. Identifiers are never shortened. On a
 narrow terminal a long prefix wraps onto the next screen line, but it is still
 the complete value.
 
@@ -148,8 +150,12 @@ it, so `next` then answers "no further page".
 When a sample fails for a transient reason (busy, timed out or interrupted),
 the failure is printed as `busy: … [KEYSTORE_BUSY]`. The last good view stays
 on screen and is marked `stale: view G, sample S, at T is the last good
-sample`. Type `refresh` to try again; nothing is retried for you. Any other
-failure is printed as `refused: … [CODE]` and clears the view. Output already
+sample`. Type `refresh` to try again; nothing is retried for you. After such
+a failure in a listing, the list cursor is gone: `next` answers "the listing is
+stale", and `refresh` starts again from page one. When the first sample of a
+new `list` or `group` fails this way, the previous view still on screen is
+named as stale, and `refresh` retries the new request. Any other failure is printed
+as `refused: … [CODE]` and clears the view. Output already
 printed to the terminal cannot be taken back.
 
 An interrupt (Ctrl-C) during a sample cancels only that sample. An interrupt
@@ -189,6 +195,9 @@ its input.
   is read once, for one sample, and the credential is not kept afterwards.
   - The shell program refuses `--samples` above 1 together with
     `--passcode-fd`.
+  - Both programs check that the installation offers the requested
+    capability before they read the descriptor, so a refused request leaves
+    it unread.
   - The terminal lets you use `help` and `quit` without touching the
     descriptor. It reads it only when you enter a valid `list` or `group`, and
     that one sample ends the session with its exit status.

@@ -143,8 +143,10 @@ class _Once(argparse.Action):
 
 
 def _plain(text, low, high):
-    """A plain decimal integer in [low, high], or None."""
-    if not isinstance(text, str) or not text.isascii() or not text.isdigit() or text != str(int(text)):
+    """A plain decimal integer in [low, high], or None. The length is
+    checked first, so an overlong string never reaches int()."""
+    if not isinstance(text, str) or not text.isascii() or not text.isdigit() or len(text) > len(str(high)) \
+            or text != str(int(text)):
         return None
     value = int(text)
     return value if low <= value <= high else None
@@ -242,6 +244,9 @@ def sample(capability, request, *, cancel, fd=None):
     from .services.types import RunPolicy
     policy = RunPolicy(timeout_s=TIMEOUT_S, lock_timeout_s=LOCK_TIMEOUT_S)
     budget = runtime.begin_budget(policy, cancel=cancel)
+    offered = gateway.discover(versions=(gateway.VERSION,))
+    if offered.version != gateway.VERSION or capability not in {d.id for d in offered.descriptors}:
+        return _refused("invalid_input", "UNSUPPORTED_CAPABILITY")    # before any secret intake
     credential = None
     if fd is not None:
         from .services import secrets

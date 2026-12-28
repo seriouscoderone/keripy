@@ -33,11 +33,13 @@ Each view is labelled ``view G, sample S, at HH:MM:SS``. These numbers
 belong to this process only and mean nothing to another client. A list
 cursor lives only in its view and is discarded with it. When a sample fails
 for a transient reason (busy, deadline, interrupt), the last good view
-stays on screen and is marked stale with its sample and time. Any other
-failure clears the view.
+stays on screen and is marked stale with its sample and time; a listing
+also loses its cursor, so ``next`` is refused and ``refresh`` takes page one
+again. When a new view's first sample fails that way, the previous view
+still on screen is named as stale. Any other failure clears the view.
 
 Display. Plain text only: no cursor control, colour or pointer. Untrusted
-text (aliases above all) is escaped: backslash, control, format, bidi,
+text (aliases and stored prefixes alike) is escaped: backslash, control, format, bidi,
 line-separator and unassigned characters are shown as ``\\xNN``,
 ``\\uNNNN`` or ``\\UNNNNNNNN``. Identifiers are never truncated. When the
 terminal is too narrow for the table, each field gets its own line and a
@@ -99,6 +101,9 @@ class View:
         self.samples = 0
         self.data = None
         self.good = None                # (sample, local time) of the last good sample
+        self.first = request            # a list view's first page, taken again after any gap
+        self.stale = False              # a sample failed since the last good one: no cursor is offered
+        self.before = None              # the stamp of the previous view's last good sample, still on screen
 
 
 class Session:
@@ -162,7 +167,7 @@ class Session:
     def render_list(self, view, sample, at):
         items = view.data["identifiers"]
         text = self.header(f"identifiers of {safe(self.keystore.name)}", view, sample, at)
-        rows = [(str(n), safe(item.get("alias", "")), item["prefix"], safe(item.get("kind", "")))
+        rows = [(str(n), safe(item.get("alias", "")), safe(item["prefix"]), safe(item.get("kind", "")))
                 for n, item in enumerate(items, start=1)]
         alias_w = max([len("alias")] + [len(r[1]) for r in rows])
         prefix_w = max([len("prefix")] + [len(r[2]) for r in rows])
@@ -200,7 +205,7 @@ class Session:
         view.samples += 1
         at = time.strftime("%H:%M:%S")
         if outcome.failure is None:
-            view.data, view.good = observe.thaw(outcome.value), (view.samples, at)
+            view.data, view.good, view.stale = observe.thaw(outcome.value), (view.samples, at), False
             (self.render_list if view.capability == LIST else self.render_group)(view, view.samples, at)
             status = 0
         else:
@@ -208,10 +213,15 @@ class Session:
             label = TRANSIENT.get(failure.kind, "refused")
             text = f"{label}: {observe.message(failure.code)} [{failure.code}]\n"
             if failure.kind in TRANSIENT and view is self.view:
+                view.stale = True               # a gap: discard the cursor; refresh takes page one again
+                if view.capability == LIST:
+                    view.request = view.first
                 if view.good is not None:
                     text += f"stale: {self.stamp(view, *view.good)} is the last good sample; " \
                             "type refresh to sample again\n"
                 else:
+                    if view.before is not None:
+                        text += f"stale: {view.before} is the last good sample on screen\n"
                     text += "no sample of this view has succeeded yet; type refresh to try again\n"
             else:
                 self.view = None
@@ -227,8 +237,11 @@ class Session:
         if capability not in self.offered:
             self.write(f"this installation does not offer {capability}\n")
             return None
+        previous = self.view
         self.generation += 1
         self.view = View(self.generation, capability, request)
+        if previous is not None:
+            self.view.before = self.stamp(previous, *previous.good) if previous.good else previous.before
         return self.take(self.view)
 
     # -- commands -----------------------------------------------------------
@@ -260,6 +273,9 @@ class Session:
             return self.new_view(GROUP, request)
         if verb == "next" and not rest:
             view = self.view
+            if view is not None and view.capability == LIST and view.stale:
+                self.write("the listing is stale: type refresh to start again from page one\n")
+                return None
             cursor = view.data.get("next_cursor") if view is not None and view.capability == LIST and \
                 view.data is not None else None
             if not cursor:
