@@ -43,6 +43,8 @@ Public API for the proof (P9-D tests, P9-E clients):
 """
 import contextlib
 import os
+import signal
+import threading
 import time
 from dataclasses import dataclass
 
@@ -122,10 +124,42 @@ def lease(root, name, base="", *, mode=AccessMode.WRITE, timeout_s=DEADLINE_S):
 
 
 @contextlib.contextmanager
-def writable(root, name, base="", **kwa):
+def bounded(timeout_s, what):
+    """One deadline over a whole writer step, armed before its lease is
+    requested and yielded for the cooperative checks between steps. On the
+    main thread of a POSIX process an ITIMER_REAL interval timer also
+    interrupts a step that never returns (the Parser, a processor, the
+    writer's close or the lease release), raising FixtureError there; the
+    timer is disarmed and the previous SIGALRM handler restored on every
+    exit. Refuses to run over a timer someone else armed."""
+    deadline = time.monotonic() + timeout_s
+    armed = hasattr(signal, "setitimer") and threading.current_thread() is threading.main_thread()
+    if not armed:
+        yield deadline
+        return
+    if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+        raise FixtureError("an interval timer is already armed in this process")
+    live = [True]
+
+    def expire(signum, frame):
+        if live[0]:
+            raise FixtureError(f"the writer did not finish {what} before its deadline")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, max(timeout_s, 0.001))
+    try:
+        yield deadline
+    finally:
+        live[0] = False                         # a late signal is now harmless
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+@contextlib.contextmanager
+def writable(root, name, base="", *, timeout_s=DEADLINE_S, **kwa):
     """One member's writable Habery, opened under its exclusive lease and
     closed before the lease is released."""
-    with lease(root, name, base):
+    with lease(root, name, base, timeout_s=timeout_s):
         hby = habbing.Habery(name=name, base=base, temp=False, free=True, **kwa)
         try:
             yield hby
@@ -192,12 +226,14 @@ class GroupFixture:
     def _counselor(self, hby):
         return Counselor(hby=hby, version=self.version, kind=self.kind)
 
-    def propose(self):
+    def propose(self, *, timeout_s=DEADLINE_S):
         """The proposer creates the group and starts the Counselor on its
         partially signed inception; returns the public Target after the
-        matching escrow row is committed and the writer has released."""
+        matching escrow row is committed and the writer has released. One
+        deadline (``bounded``) covers the lease, the step and cleanup."""
         name = self.names[self.proposer]
-        with writable(self.root, name, self.base, version=self.version, bran=self.bran) as hby:
+        with bounded(timeout_s, "the proposal"), \
+                writable(self.root, name, self.base, timeout_s=timeout_s, version=self.version, bran=self.bran) as hby:
             mhab = hby.habByName("member")
             ghab = hby.makeGroupHab(group=GROUP, mhab=mhab, **self._group_kwa())
             pre = ghab.pre
@@ -209,11 +245,14 @@ class GroupFixture:
         self.target = Target(name=name, base=self.base, pre=pre, sn=0, said=pre)
         return self.target
 
-    def cosign(self, target):
+    def cosign(self, target, *, timeout_s=DEADLINE_S):
         """The cosigner independently builds the same group in its own
         keystore and signs the identical inception. Returns the framed,
-        signed event bytes, after checking version, kind and signer index."""
-        with writable(self.root, self.names[self.cosigner], self.base, version=self.version, bran=self.bran) as hby:
+        signed event bytes, after checking version, kind and signer index.
+        One deadline (``bounded``) covers the lease, the step and cleanup."""
+        name = self.names[self.cosigner]
+        with bounded(timeout_s, "the cosignature"), \
+                writable(self.root, name, self.base, timeout_s=timeout_s, version=self.version, bran=self.bran) as hby:
             ghab = hby.makeGroupHab(group=GROUP, mhab=hby.habByName("member"), **self._group_kwa())
             if ghab.pre != target.pre:
                 raise FixtureError("the cosigner derived a different group")
@@ -230,11 +269,17 @@ class GroupFixture:
         (unless the inception is already accepted, when resuming from an
         earlier stop), then advance the existing escrow machinery to ``stop``
         by calling its processors directly (advisor W-151/Q1 A4: no Doist, so
-        no witness, mailbox or delegation I/O). Bounded by a deadline, never a
-        tick count. The writer is closed and released on every exit."""
+        no witness, mailbox or delegation I/O). One outer deadline
+        (``bounded``), armed before the lease is requested, bounds the lease
+        wait, the parse, every escrow step, the final evidence checks and
+        cleanup; never a tick count. The writer is closed and released on
+        every exit."""
         if stop not in STOPS:
             raise ValueError(f"stop must be one of {STOPS}")
-        with writable(self.root, target.name, target.base, version=self.version, bran=self.bran) as hby:
+        with bounded(timeout_s, f"acceptance to {stop}") as deadline, \
+                writable(self.root, target.name, target.base, timeout_s=timeout_s,
+                         version=self.version, bran=self.bran) as hby:
+            self._before(deadline, "its writer")
             db, pre, said = hby.db, target.pre, target.said
             body = db.evts.get(keys=(pre, said))
             accepted = db.kels.get(keys=pre, on=0)
@@ -244,22 +289,24 @@ class GroupFixture:
             if not accepted:                    # resuming after an earlier stop feeds nothing again
                 Parser(version=self.version).parse(ims=bytearray(signed), kvy=kvy, local=True)
             counselor = self._counselor(hby)
-            deadline = time.monotonic() + timeout_s
             while db.kels.getLast(keys=pre, on=0) != said:
                 self._before(deadline, "acceptance")
                 kvy.processEscrows()
             if stop == ACCEPTED_ONLY:
+                self._before(deadline, "its acceptance checks")
                 return
             if stop == WITNESS_ESCROW:
                 counselor.processPartialSignedEscrow()
                 if self._escrow(db.gpwe, pre) != [(0, said)] or db.cgms.get(keys=(pre, Number(sn=0).qb64)):
                     raise FixtureError("the witness escrow stop point was not reached")
+                self._before(deadline, "its witness escrow checks")
                 return
             while db.cgms.get(keys=(pre, Number(sn=0).qb64)) is None:
                 self._before(deadline, "completion")
                 counselor.processEscrows()
             if self._escrow(db.gpse, pre) or self._escrow(db.gpwe, pre):
                 raise FixtureError("an escrow row survived completion")
+            self._before(deadline, "its completion checks")
 
     @staticmethod
     def _before(deadline, what):
@@ -313,4 +360,3 @@ class GroupFixture:
                 change(db)
             finally:
                 db.close()
-

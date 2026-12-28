@@ -23,6 +23,7 @@ import ast
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -229,6 +230,47 @@ def test_g4_accept_refuses_a_target_that_changed_and_stops_on_its_deadline(scrat
     assert state(sample(target)) == go.PENDING            # the failed writer left the target as it was
 
 
+def _spin(*args, **kwargs):
+    while True:                                   # a step that never returns
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("step", ["parse", "propose", "cosign", "cleanup"])
+def test_g4_one_writer_deadline_interrupts_a_step_that_never_returns(scratch, step):
+    """The deadline is armed before the lease: a Parser, Counselor, signer
+    or writer close that never returns ends in FixtureError within the
+    bound, the lease is released, the previous SIGALRM handler and a
+    disarmed timer are restored, and the observed keystore is unchanged."""
+    import signal
+    from keri.app import habbing
+    from keri.core import parsing
+    group = fx.GroupFixture(scratch.root, "spin" + step)
+    target = signed = None
+    if step != "propose":
+        target = group.propose()
+    if step in ("parse", "cleanup"):
+        signed = group.cosign(target)
+    sentinel = signal.getsignal(signal.SIGALRM)
+    patched = {"parse": (parsing.Parser, "parse"), "propose": (fx.Counselor, "start"),
+               "cosign": (habbing.Habery, "makeGroupHab"), "cleanup": (habbing.Habery, "close")}[step]
+    began = time.monotonic()
+    with pytest.MonkeyPatch.context() as local, pytest.raises(fx.FixtureError, match="deadline"):
+        local.setattr(*patched, _spin)            # scoped: the scratch store patches stay in force
+        {"parse": lambda: group.accept(target, signed, timeout_s=0.5),
+         "propose": lambda: group.propose(timeout_s=0.5),
+         "cosign": lambda: group.cosign(target, timeout_s=0.5),
+         "cleanup": lambda: group.accept(target, signed, stop=fx.ACCEPTED_ONLY, timeout_s=0.5)}[step]()
+    assert time.monotonic() - began < 10
+    assert signal.getsignal(signal.SIGALRM) is sentinel and signal.getitimer(signal.ITIMER_REAL)[0] == 0
+    if target is not None:
+        with group.hold(target, timeout_s=1):     # the writer's lease was released
+            pass
+    if step in ("parse", "cosign"):               # the interrupted step left the observed target as it was
+        assert state(sample(target)) == go.PENDING
+    # cleanup: the interrupted close leaves that writer's LMDB environment open in
+    # this test process, so a second open of it here proves nothing; propose: no target
+
+
 def test_g4_the_fixture_refuses_to_run_outside_its_scratch_root(scratch, tmp_path):
     elsewhere = tmp_path.parent / (tmp_path.name + "-not-the-root")
     with pytest.raises(fx.FixtureError, match="outside the scratch root"):
@@ -312,6 +354,32 @@ def _zero():
     return Number(sn=0)
 
 
+def _stored(db, t):
+    """The stored inception bytes, read directly (negative fixtures only)."""
+    return bytes(db.evts.get(keys=(t.pre, t.said)).raw)
+
+
+def _store(db, t, raw):
+    """Overwrite the stored inception bytes without any check (negative fixtures only)."""
+    db.setVal(db.evts.sdb, db.evts._tokey((t.pre, t.said)), raw)
+
+
+def _rethreshold(db, t):
+    raw = _stored(db, t)
+    changed = raw.replace(b'"kt":"2"', b'"kt":"1"')
+    assert changed != raw and len(changed) == len(raw)     # same size, same said field, different body
+    _store(db, t, changed)
+
+
+def _group_record(db, t, **changes):
+    db.habs.pin(keys=t.pre, val=dataclasses.replace(db.habs.get(keys=t.pre), **changes))
+
+
+def _member_record(db, t, **changes):
+    mid = db.habs.get(keys=t.pre).mid
+    db.habs.pin(keys=mid, val=dataclasses.replace(db.habs.get(keys=mid), **changes))
+
+
 CONTRADICTIONS_PENDING = {
     "cgms before acceptance": lambda db, t: db.cgms.put(keys=(t.pre, _zero().qb64), val=Diger(qb64=t.said)),
     "gpwe before acceptance": lambda db, t: db.gpwe.add(keys=(t.pre,), val=(_zero(), Diger(qb64=t.said))),
@@ -324,6 +392,16 @@ CONTRADICTIONS_PENDING = {
                                         if m != db.habs.get(keys=t.pre).mid])),
     "body of another identifier": lambda db, t: db.evts.pin(
         keys=(t.pre, t.said), val=db.evts.get(keys=(db.habs.get(keys=t.pre).mid,) * 2)),
+    # architect review of c92edabf: the whole stored body, not its said field
+    "a threshold changed under the original digest": _rethreshold,
+    "trailing bytes after the body": lambda db, t: _store(db, t, _stored(db, t) + b"junk"),
+    "an unparseable body": lambda db, t: _store(db, t, b"not an event"),
+    # architect review of c92edabf: a distinct local member
+    "the group as its own member": lambda db, t: _group_record(db, t, mid=t.pre, smids=[t.pre]),
+    "the group among its own signing members": lambda db, t: _group_record(
+        db, t, smids=list(db.habs.get(keys=t.pre).smids) + [t.pre]),
+    "an external member record": lambda db, t: _member_record(db, t, sid=db.habs.get(keys=t.pre).mid),
+    "a member record that is itself a group": lambda db, t: _member_record(db, t, mid=t.pre),
     # no accepted key state while pending, so these reach the observation itself (Q2 case B)
     "a KEL entry without the body": lambda db, t: (db.evts.rem(keys=(t.pre, t.said)),
                                                    db.kels.add(keys=t.pre, on=0, val=t.said)),
@@ -361,6 +439,25 @@ def test_contradictions_on_a_complete_group_are_invalid_state(scratch, case):
     assert state(sample(target)) == go.COMPLETE
     group.tamper(lambda db: CONTRADICTIONS_COMPLETE[case](db, target))
     invalid(sample(target))
+
+
+def test_a_changed_body_is_refused_without_its_contents_in_logs_or_output(pending, capfd):
+    """The integrity check never goes through the library verifier that logs
+    a failing body: no log record at any level, no terminal output and no
+    outcome field carries the stored event."""
+    target = pending.target
+    pending.tamper(lambda db: _rethreshold(db, target))
+    capfd.readouterr()
+    records = []
+    with pytest.MonkeyPatch.context() as local:
+        local.setattr(logging.Logger, "isEnabledFor", lambda self, level: True)
+        local.setattr(logging.Logger, "handle", lambda self, record: records.append(record))
+        outcome = sample(target)
+    invalid(outcome)
+    out, err = capfd.readouterr()
+    texts = [record.getMessage() for record in records] + [out, err, repr(outcome)]
+    for marker in ('"kt"', '"k":', target.pre[:20], target.said):
+        assert not [text for text in texts if marker in text], marker
 
 
 def test_accepted_state_without_its_body_is_refused_by_the_admitted_open(scratch):
@@ -534,13 +631,14 @@ def _code(path):
 def test_g1_static_import_boundaries():
     top, nested = _imports(SRC / "keri/cli/services/group_observation.py")
     assert sorted(top) == [".identifiers", ".types", "dataclasses", "types"]
-    allowed = {"...core.coring", "...kering", "hio.base"}
+    allowed = {"...core.coring", "...core.serdering", "...kering", "hio.base"}   # serdering: body integrity
     assert set(nested) <= allowed, set(nested) - allowed
     top, nested = _imports(SRC / "keri/cli/group_capability.py")
     assert top == [".gateway"] and nested == [".services"]
     text = _code(SRC / "keri/cli/services/group_observation.py")
     for banned in ("Habery", "Kevery", "Counselor", "Manager", "processEscrow", "Parser", ".rem(", ".put(",
-                   ".pin(", ".add(", "gateway", "common", "commands", "argparse", "print(", "input("):
+                   ".pin(", ".add(", "write=True", "setVal", "delVal", "remVal", "verify=True",
+                   "gateway", "common", "commands", "argparse", "print(", "input("):
         assert banned not in text, banned
     library = [p for p in (SRC / "keri").rglob("*.py") if p.relative_to(SRC / "keri").parts[0] != "cli"]
     reverse = [str(p) for p in library if any(m.startswith(("keri.cli", ".cli", "..cli"))

@@ -148,17 +148,46 @@ def _read(read):
 
 
 def _group(db, pre):
-    """The local group record for pre with a present local member."""
+    """The local group record for pre, linked to a distinct local member:
+    the member is one of the group's signing members, is not the group, and
+    has its own single (not external) habitat record keyed by its prefix."""
     habord = _read(lambda: db.habs.get(keys=pre))
     if habord is None:
         raise _Refusal("GROUP_NOT_FOUND", resource_type="aid")
     if record_kind(habord) != "group":
         raise _Refusal("GROUP_UNSUPPORTED", resource_type="aid")
-    if habord.hid != pre or habord.mid not in (habord.smids or ()):
-        raise _invalid()
-    if _read(lambda: db.habs.get(keys=habord.mid)) is None:
-        raise _invalid()
+    mid, smids = habord.mid, list(habord.smids or ())
+    if habord.hid != pre or mid == pre or pre in smids or mid not in smids:
+        raise _invalid()                       # not a group of distinct members
+    member = _read(lambda: db.habs.get(keys=mid))
+    if member is None or record_kind(member) != "single" or member.hid != mid:
+        raise _invalid()                       # no distinct local member
     return habord
+
+
+def _body(db, pre, said):
+    """The stored inception (pre, said), or None, accepted only when it is
+    exactly the canonical serialization of its own fields: the stored bytes
+    are copied inside one readonly transaction, parsed without the library's
+    verifier (which logs the body on failure), then rebuilt with every said
+    and the size recomputed. Any difference, a changed field under the
+    original digest, trailing bytes, or an unparseable row, is an invalid
+    state. Coordinates are compared by the caller."""
+    from ...core.serdering import SerderKERI
+    from ...kering import KeriError
+    key = _read(lambda: db.evts._tokey((pre, said)))
+    with db.env.begin(db=db.evts.sdb, write=False, buffers=False) as txn:
+        stored = txn.get(key)                  # bytes owned by the caller, not a borrowed buffer
+    if stored is None:
+        return None
+    try:
+        serder = SerderKERI(raw=bytearray(stored), verify=False)
+        rebuilt = SerderKERI(sad=dict(serder.sad), makify=True)
+    except (KeriError, ValueError, TypeError, KeyError, IndexError, UnicodeError):
+        raise _invalid() from None
+    if bytes(rebuilt.raw) != stored or bytes(serder.raw) != stored:
+        raise _invalid()                       # not the body its digest commits to
+    return serder
 
 
 def _matching(rows, said):
@@ -196,7 +225,7 @@ def observe(db, pre, said):
     from ...core.coring import Number
     from ...kering import Ilks
     _group(db, pre)
-    serder = _read(lambda: db.evts.get(keys=(pre, said)))
+    serder = _body(db, pre, said)
     kels = _read(lambda: db.kels.get(keys=pre, on=0))
     fon = _read(lambda: db.fons.get(keys=(pre, said)))
     gpse = _read(lambda: db.gpse.get(keys=(pre,)))
