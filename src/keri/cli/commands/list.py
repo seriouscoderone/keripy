@@ -4,8 +4,9 @@ KERI
 keri.kli.commands.list module
 
 ``kli list`` (W-23 / P2-T1-reads): the local identifiers of a keystore in a
-deterministic (record-key) order, read through the typed readonly service
-``keri.cli.services.identifiers.list_operation``. ``--verbose`` adds each
+deterministic (record-key) order, read through the common admission gateway
+(``keri.cli.gateway``, capability ``identifiers.list``; W-150) and its typed
+readonly service ``keri.cli.services.identifiers.list_operation``. ``--verbose`` adds each
 identifier's current accepted event (B7; explicitly none when there is no
 accepted event). ``--limit``/``--cursor`` bound the listing and ``--fields``
 projects each row (the prefix is always kept); without them the output is
@@ -34,12 +35,11 @@ parser.add_argument("--fields", default=None,
 
 def run_cli(parsed, *, flags, budget, renderer):
     """Resolve input, run the typed read once, render once."""
-    from ..services import identifiers
     from ..common import catalog
     spec = catalog.describe(PATH)
     values, selector, credential, warnings = _inputs(spec, parsed, flags, budget, renderer)
     request = _request(values, selector)
-    data, more, error = _run(identifiers.list_operation, request, credential, flags=flags, budget=budget)
+    data, more, error = _run(request, credential, flags=flags, budget=budget)
     warnings += more
     if error is not None:
         return renderer.error(error)
@@ -172,28 +172,31 @@ def _selector(values):
         raise errors.usage_error("INVALID_ARGUMENT", argument="--name") from None
 
 
-def _run(builder, request, credential, *, flags=None, budget=None):
-    """Execute the typed operation under the original budget, finalize once
-    after cleanup, then give a recognized domain failure this command's
-    fixed wording (architect W-25/A2); code, category, observation and
-    warnings are kept, and unknown codes keep the central fallback."""
+def _run(request, credential, *, flags=None, budget=None):
+    """Hand each attempt to the common admission gateway (ADR-015, W-150)
+    under the original budget, finalize once after cleanup, then give a
+    recognized domain failure this command's fixed wording (architect
+    W-25/A2); code, category, observation and warnings are kept, and
+    unknown codes keep the central fallback. The legacy doer supplies no
+    budget, so one is begun here exactly as the runner would begin it."""
+    from .. import gateway
     from ..common import catalog, errors
-    from ..common.runtime import installation_lock_root
     from ..services import runtime
     from ..services.types import RunPolicy
-    from ...app.keeping import Keeper
     policy = RunPolicy() if flags is None else RunPolicy(timeout_s=flags.timeout, lock_timeout_s=flags.lock_timeout,
                                                          once=flags.once)
+    if budget is None:
+        budget = runtime.begin_budget(policy)
     prompted = isinstance(credential, _Prompted)
     if prompted:
         credential = credential.credential
     attempts = 1
     while True:
-        # each attempt is a fresh operation; execute() has closed every store
-        # and released the lease before it returns, so nothing is held while
-        # the next passcode is read (W-25/A5)
-        operation = builder(request, credential=credential, lock_root=installation_lock_root(Keeper))
-        outcome = runtime.execute(operation, policy=policy, budget=budget)
+        # each attempt is a fresh gateway sample; the runner has closed every
+        # store and released the lease before it returns, so nothing is held
+        # while the next passcode is read (W-25/A5)
+        outcome = gateway.invoke(version=gateway.VERSION, capability=gateway.LIST, request=request,
+                                 credential=credential, policy=policy, budget=budget)
         data, warnings, error = errors.finalize_outcome(outcome, public_flags=catalog.public_flags(PATH))
         if not (prompted and attempts < _PROMPT_ATTEMPTS and error is not None
                 and error.code == "KEYSTORE_AUTH_FAILED"):
@@ -232,7 +235,7 @@ def ids(tymth, tock=0.0, **opts):
     values.update({k: getattr(args, k) for k in ("limit", "cursor", "fields") if getattr(args, k, None) is not None})
     catalog.validate_input(catalog.describe(PATH), values)
     request = _request(values, _selector(values))
-    data, _, error = _run(identifiers.list_operation, request, credential)
+    data, _, error = _run(request, credential)
     if error is not None:
         raise error
     _human(data["identifiers"], request.verbose, sys.stdout)
